@@ -26,6 +26,7 @@ typedef struct {
     float phase_robust;             /* Cauchy scale in turns (0: plain 1 - cos) */
     float dens_huber, init_huber;   /* Huber scales: log density, turns */
     float reg_r, reg_t, reg_z, reg_0, reg_a;   /* elastic energy on g (first differences per axis, g^2) and A (second differences) */
+    float init_reg;                 /* the energy's scale in the init-fit stage (the lattice first reproduces the init W) */
     float conf_min;
     int threads, verbose;
     const fit_model *init;          /* nullptr: the ideal spiral (rho0 from the density, A from the phase) */

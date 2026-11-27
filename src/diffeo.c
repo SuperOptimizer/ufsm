@@ -13,7 +13,7 @@ dfo_cfg dfo_cfg_default(void) {
     return (dfo_cfg){.dir = 1, .dr = 1, .arc = 1, .Lr = 2, .Lt = 8, .Lz = 8, .steps = 300, .init_steps = 150, .nstage = 2,
                      .lr_g = 0.02f, .lr_a = 0.01f, .lr_rho = 0.002f, .w_phase = 1, .w_normal = 0.5f, .w_density = 0.05f, .w_init = 0,
                      .phase_robust = 0.2f, .dens_huber = 0.3f, .init_huber = 0.25f,
-                     .reg_r = 0.3f, .reg_t = 3, .reg_z = 3, .reg_0 = 0.01f, .reg_a = 3, .conf_min = 0.05f, .threads = 0, .verbose = 1,
+                     .reg_r = 0.3f, .reg_t = 3, .reg_z = 3, .reg_0 = 0.01f, .reg_a = 3, .init_reg = 0.01f, .conf_min = 0.05f, .threads = 0, .verbose = 1,
                      .init = nullptr, .init_s = 1, .init_off = {0, 0, 0}};
 }
 
@@ -23,7 +23,7 @@ typedef struct {
                                                                                          radial density, init U (NaN: none), T local x127 */
     double wsum, isum;
     int lz, lt, lr, nparam; double Lzn, dtl, Lrn;                                    /* lattice: z (native), theta (rad), r (native) */
-    double *U, *dU, *Gz;
+    double *U, *dU, *Gz, *E;
     int dir, nth; const dfo_cfg *c;
     double *tg; double *tl;                                                           /* per thread: gradient (nparam), loss parts (8) */
 } dgrid;
@@ -59,16 +59,17 @@ static double row_g(const dgrid *G, const double *P, const rowc *q, double *g) {
     }
     return A;
 }
-static void row_U(const dgrid *G, double A, double rho0, const double *g, double *U) {
+static void row_U(const dgrid *G, double A, double rho0, const double *g, double *U, double *E) {   /* E: exp(g) per segment (kept for the adjoint) */
     const int kc = G->kc; U[kc] = A;
-    for (int k = kc + 1; k < G->nr; k++) U[k] = U[k - 1] + rho0 * G->dr * exp(g[k - 1]);
-    for (int k = kc - 1; k >= 0; k--) U[k] = U[k + 1] - rho0 * G->dr * exp(g[k]);
+    for (int k = 0; k + 1 < G->nr; k++) E[k] = exp(g[k]);
+    for (int k = kc + 1; k < G->nr; k++) U[k] = U[k - 1] + rho0 * G->dr * E[k - 1];
+    for (int k = kc - 1; k >= 0; k--) U[k] = U[k + 1] - rho0 * G->dr * E[k];
 }
 
 typedef struct { dgrid *G; const double *P; int mode; } evctx;
 static void ev_fwd(void *v, int z0, int z1, int t) {
     (void)t; evctx *e = v; dgrid *G = e->G; double *g = malloc(G->nr * sizeof *g); const double rho0 = exp(e->P[G->nparam - 1]);
-    for (int iz = z0; iz < z1; iz++) for (int j = 0; j < G->nt; j++) { const rowc q = row_corners(G, iz, j); const double A = row_g(G, e->P, &q, g); row_U(G, A, rho0, g, G->U + NI(G, iz, j, 0)); }
+    for (int iz = z0; iz < z1; iz++) for (int j = 0; j < G->nt; j++) { const rowc q = row_corners(G, iz, j); const double A = row_g(G, e->P, &q, g); row_U(G, A, rho0, g, G->U + NI(G, iz, j, 0), G->E + NI(G, iz, j, 0)); }
     free(g);
 }
 static inline double huber(double x, double d, double *dx) { const double a = fabs(x); if (a <= d) { *dx = x; return 0.5 * x * x; } *dx = x > 0 ? d : -d; return d * (a - 0.5 * d); }
@@ -131,19 +132,19 @@ static void ev_zadj(void *v, int z0, int z1, int t) {   /* dU of plane iz += the
 static void ev_rows(void *v, int z0, int z1, int t) {
     evctx *e = v; dgrid *G = e->G; const dfo_cfg *c = G->c; double *gr = G->tg + (size_t)G->nparam * t, *tl = G->tl + 8 * t;
     const double rho0 = exp(e->P[G->nparam - 1]), lr0 = e->P[G->nparam - 1], iw = G->wsum > 0 ? 1 / G->wsum : 0;
-    double *g = malloc(G->nr * sizeof *g), *dg = malloc(G->nr * sizeof *dg);
+    double *dg = malloc(G->nr * sizeof *dg);
     for (int iz = z0; iz < z1; iz++) for (int j = 0; j < G->nt; j++) {
-        const rowc q = row_corners(G, iz, j); const double A = row_g(G, e->P, &q, g); (void)A;
-        const size_t i0 = NI(G, iz, j, 0); const double *dU = G->dU + i0, *U = G->U + i0; const int nr = G->nr, kc = G->kc;
+        const rowc q = row_corners(G, iz, j); const size_t i0 = NI(G, iz, j, 0); const double *dU = G->dU + i0, *U = G->U + i0, *E = G->E + i0; const int nr = G->nr, kc = G->kc;
         double dA = 0, dl = 0;
         for (int k = 0; k < nr; k++) { dA += dU[k]; dl += dU[k] * (U[k] - U[kc]); }
         double s = 0;   /* outward segments j >= kc: de_j = rho0 dr sum_{k > j} dU_k */
-        for (int k = nr - 1; k > kc; k--) { s += dU[k]; dg[k - 1] = rho0 * G->dr * s * exp(g[k - 1]); }
+        for (int k = nr - 1; k > kc; k--) { s += dU[k]; dg[k - 1] = rho0 * G->dr * s * E[k - 1]; }
         s = 0;          /* inward segments j < kc: de_j = -rho0 dr sum_{k <= j} dU_k */
-        for (int k = 0; k < kc; k++) { s += dU[k]; dg[k] = -rho0 * G->dr * s * exp(g[k]); }
+        for (int k = 0; k < kc; k++) { s += dU[k]; dg[k] = -rho0 * G->dr * s * E[k]; }
+        dg[nr - 1] = 0;
         if (e->mode == 0 && c->w_density > 0) for (int k = 0; k + 1 < nr; k++) {
             const size_t i = i0 + k; if (!G->in[i] || !(G->wg[i] > 0) || !(G->rho[i] > 0)) continue;
-            double dx; const double wv = c->w_density * G->wg[i] * iw; tl[3] += wv * huber(lr0 + g[k] - log(G->rho[i]), c->dens_huber, &dx);
+            double dx; const double wv = c->w_density * G->wg[i] * iw; tl[3] += wv * huber(lr0 + log(E[k]) - log(G->rho[i]), c->dens_huber, &dx);
             dg[k] += wv * dx; dl += wv * dx;
         }
         for (int u = 0; u < 4; u++) gr[AI(G, q.a[u >> 1], q.b[u & 1])] += rc_w(&q, u) * dA;
@@ -154,11 +155,11 @@ static void ev_rows(void *v, int z0, int z1, int t) {
             for (int u = 0; u < 4; u++) { const int b = GI(G, q.a[u >> 1], q.b[u & 1], 0); const double w = rc_w(&q, u) * dg[k]; gr[b + c0] += (1 - ct) * w; if (G->lr > 1) gr[b + c0 + 1] += ct * w; }
         }
     }
-    free(g); free(dg);
+    free(dg);
 }
 /* the elastic energy (lattice means) and its gradient */
-static double ev_reg(const dgrid *G, const dfo_cfg *c, const double *P, double *grad) {
-    const int lz = G->lz, lt = G->lt, lr = G->lr; const double ng = (double)lz * lt * lr, na = (double)lz * lt; double E = 0;
+static double ev_reg(const dgrid *G, const dfo_cfg *c, const double *P, double *grad, double sc) {   /* sc: the energy scaled (the init fit) */
+    const int lz = G->lz, lt = G->lt, lr = G->lr; const double ng = (double)lz * lt * lr / sc, na = (double)lz * lt / sc; double E = 0;
     for (int a = 0; a < lz; a++) for (int b = 0; b < lt; b++) for (int k = 0; k < lr; k++) {
         const int i = GI(G, a, b, k); const double v = P[i];
         E += c->reg_0 * v * v / ng; if (grad) grad[i] += 2 * c->reg_0 * v / ng;
@@ -189,7 +190,7 @@ static double dfo_eval(dgrid *G, const double *P, double *grad, int mode, double
     double p[6] = {0};
     for (int t = 0; t < G->nth; t++) for (int q = 1; q < 5; q++) p[q] += G->tl[8 * t + q];
     if (grad) { memset(grad, 0, G->nparam * sizeof(double)); for (int t = 0; t < G->nth; t++) { const double *s = G->tg + (size_t)G->nparam * t; for (int q = 0; q < G->nparam; q++) grad[q] += s[q]; } }
-    p[5] = ev_reg(G, G->c, P, grad); p[0] = p[1] + p[2] + p[3] + p[4] + p[5];
+    p[5] = ev_reg(G, G->c, P, grad, mode == 1 ? G->c->init_reg : 1); p[0] = p[1] + p[2] + p[3] + p[4] + p[5];
     if (parts) memcpy(parts, p, sizeof p);
     return p[0];
 }
@@ -325,8 +326,8 @@ static dgrid *grid_new(const dfo_src *src, int nsrc, const dfo_cfg *c) {
     G->kc = (int)lrint((hypot(Yn / 2 - G->cy[D / 2], Xn / 2 - G->cx[D / 2]) - G->r0) / G->dr); if (G->kc < 0) G->kc = 0; if (G->kc > G->nr - 1) G->kc = G->nr - 1;
     G->n = (size_t)G->nz * G->nt * G->nr;
     G->in = malloc(G->n); G->wg = malloc(G->n * 4); G->pa = malloc(G->n * 4); G->pb = malloc(G->n * 4); G->rho = malloc(G->n * 4); G->Ui = malloc(G->n * 4); G->T = malloc(G->n * 6);
-    G->U = malloc(G->n * sizeof(double)); G->dU = malloc(G->n * sizeof(double)); G->Gz = malloc(G->n * sizeof(double));
-    if (!G->in || !G->wg || !G->pa || !G->pb || !G->rho || !G->Ui || !G->T || !G->U || !G->dU || !G->Gz) { fprintf(stderr, "spiral-diffeo: out of memory (%zu nodes)\n", G->n); return nullptr; }
+    G->U = malloc(G->n * sizeof(double)); G->dU = malloc(G->n * sizeof(double)); G->Gz = malloc(G->n * sizeof(double)); G->E = malloc(G->n * sizeof(double));
+    if (!G->in || !G->wg || !G->pa || !G->pb || !G->rho || !G->Ui || !G->T || !G->U || !G->dU || !G->Gz || !G->E) { fprintf(stderr, "spiral-diffeo: out of memory (%zu nodes)\n", G->n); return nullptr; }
     setctx s = {G, src, nsrc, c}; fit_par(G->nz, set_nodes, &s);
     for (size_t i = 0; i < G->n; i++) { G->wsum += G->in[i] ? G->wg[i] : 0; G->isum += G->in[i] && !isnan(G->Ui[i]); }
     G->nth = fit_par_threads(G->nz); if (G->nth < 1) G->nth = 1;
@@ -334,7 +335,7 @@ static dgrid *grid_new(const dfo_src *src, int nsrc, const dfo_cfg *c) {
 }
 static void grid_free(dgrid *G) {
     if (!G) return;
-    free(G->cy); free(G->cx); free(G->in); free(G->wg); free(G->pa); free(G->pb); free(G->rho); free(G->Ui); free(G->T); free(G->U); free(G->dU); free(G->Gz); free(G->tg); free(G->tl); free(G);
+    free(G->cy); free(G->cx); free(G->in); free(G->wg); free(G->pa); free(G->pb); free(G->rho); free(G->Ui); free(G->T); free(G->U); free(G->dU); free(G->Gz); free(G->E); free(G->tg); free(G->tl); free(G);
 }
 static void grid_lattice(dgrid *G, const dfo_cfg *c, double fac) {
     lattice_dims(G, c, fac); free(G->tg); free(G->tl);
@@ -517,7 +518,7 @@ int cmd_spiral_diffeo(int argc, char **argv) {
 #define II(name, field) if (dopt(argc, argv, name, nullptr)) c.field = opt_atoi(name, dopt(argc, argv, name, "0"))
     F("--w-phase", w_phase); F("--w-normal", w_normal); F("--w-density", w_density); F("--w-init", w_init); F("--phase-robust", phase_robust);
     F("--reg-r", reg_r); F("--reg-t", reg_t); F("--reg-z", reg_z); F("--reg-0", reg_0); F("--reg-a", reg_a); F("--lr-g", lr_g); F("--lr-a", lr_a); F("--lr-rho", lr_rho);
-    F("--conf-min", conf_min); F("--dens-huber", dens_huber); F("--init-huber", init_huber);
+    F("--conf-min", conf_min); F("--init-reg", init_reg); F("--dens-huber", dens_huber); F("--init-huber", init_huber);
     DD("--lr", Lr); DD("--lt", Lt); DD("--lz", Lz); DD("--dr", dr); DD("--arc", arc);
     II("--steps", steps); II("--init-steps", init_steps); II("--stages", nstage); II("--threads", threads); II("--verbose", verbose);
 #undef F
@@ -538,6 +539,7 @@ int cmd_spiral_diffeo(int argc, char **argv) {
         long long mo[3] = {init->origin[0], init->origin[1], init->origin[2]}; const double mum = init->um > 0 ? init->um : 2.4, s = b1.um / mum;
         c.init = init; c.init_s = s; for (int d = 0; d < 3; d++) c.init_off[d] = b1.origin[d] * s - mo[d];
         c.dir = init->dir;
+        if (!dopt(argc, argv, "--stages", nullptr)) c.nstage = 1;   /* (an init model carries detail a coarse first stage would smooth away) */
     }
     c.dir = dopt(argc, argv, "--dir", nullptr) ? opt_atoi("--dir", dopt(argc, argv, "--dir", "1")) : c.dir;
     if (!init && !dopt(argc, argv, "--dir", nullptr)) fprintf(stderr, "spiral-diffeo: DEFAULTED: no --init and no --dir: dir +1\n");
