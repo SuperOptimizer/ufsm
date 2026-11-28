@@ -375,7 +375,7 @@ wrap-align (unrollrun/sh/cmpviz.sh, area-weighted share of the snapped wraps fol
 
 The C21 middle slice with every arm's wraps (A red, B green, C blue): unrollrun/cmp/viz/c21_ABC.jpg.
 
-## ATLAS-15k as extra labels: import, inventory, CPU quality audit; 58 % of its area passes a gate (2026-11-27, branch atlas-20261127, atlas)
+## ATLAS-15k as extra labels: import, audit, gate, recto A/B; rejected, no gain on GT (2026-11-27/28, branch atlas-20261127, atlas)
 
 **Dataset.** huggingface.co/datasets/Qualzz20/ATLAS-15k (rev ac4b982a, CC BY-NC 4.0): 14,678 recto patches on 28 scrolls, 2,306 cm².
 - Each patch is an x / y / z float32 node grid at a 2-voxel spacing, -1 = no node. The mean grid is 221 x 221 nodes (~440 voxels).
@@ -542,6 +542,63 @@ atlas-mini-h baseline (measurement only, NC licence, isolated venv /vesuvius/ufs
 surface band within 2 voxels of the GT sheets over the known-phase region, best threshold: 139-5 (0139 in ATLAS: in-distribution) 0.78,
 Paris4 HOLD 0.69, 1667 C2 0.67, C10 0.59. Peak 2.4 GB per window, 75-126 s per box on card 1. Its from_pretrained pulls unpinned weights;
 run offline from the pinned local files.
+
+### Recto-detection A/B result: ATLAS rejected (2026-11-28, card 0)
+
+**Verdict: no gain; ATLAS stays out of training.** B2 − A2 balanced side accuracy is negative on all 7 GT boxes (−0.006 to −0.017).
+B2 gains only on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035 to +0.058), which are in-distribution for its new labels.
+Surface F2 is mixed within ±0.02. The ATLAS sources json stays an opt-in file; nothing is on by default.
+
+Recipe 1 (80 steps = 8 updates with --accum 10, lr 3e-4, no warmup) damaged the control: A vs base side balanced 139-5 0.58 vs 0.83,
+C2 0.51 vs 0.70 (gnorm 426 by step 20 without warmup, 130 with it). Discarded. Recipe 2, used for the table:
+- from try9cool cooled-33333, try9's flags at P 640, seed 3: lr 3e-5 / muon-lr 3e-4, warmup 300 steps (30 updates), 800 steps (80 updates);
+- ~45 min per arm at 0.34 windows/s;
+- P 640: at 768 the 16 GB 5060 Ti plan (lean 2, 7.74 of 7.99 GB) left no room for the 0.96 GB first-step buffer. The onfly ink budget
+  from free memory does not count that buffer; UFSM_INKFLY_GPU_MB=1024 pinned.
+- A2 = try9's sources, B2 = + 21 gated ATLAS sources at the base's total weight. Realised ATLAS share of B2's windows:
+  51 / 44 / 48 % (--mix-every 250 blocks), ~380 of 800.
+- A2 missed the ±0.02 "A ≈ base" gate narrowly (139-5 −0.014, C2 −0.026); B2 was trained anyway on the lead's call, since B2 vs A2 is
+  the comparison.
+
+Scoring: `ufsm atlas-rvscore` (CPU, all models alike). Side bal = balanced recto / verso accuracy on papyrus where the GT phase is known.
+F2 = surface F1 within 2 voxels of the GT sheets on the prediction grid, at the best threshold [t] and at 0.5. For rv heads the surface is
+the recto face (rv ≥ t, inward neighbour < t). A0* rows are held ATLAS patches: "both" = outer side reads recto and inner side verso;
+recall2 = nodes within 2 voxels of the predicted surface. mini = atlas-mini-h, measurement only: side and "both" need an rv head.
+
+| box | metric | base | A2 | B2 | mini | B2-A2 |
+|---|---|---|---|---|---|---|
+| 139-5 | side bal | 0.8253 | 0.8118 | 0.7978 | - | -0.014 |
+| 139-5 | F2 best [thr] | 0.738 [0.6] | 0.741 [0.6] | 0.745 [0.6] | 0.809 [0.3] | +0.004 |
+| 139-5 | F2 @0.5 | 0.549 | 0.558 | 0.549 | 0.804 | -0.009 |
+| 139-2 | side bal | 0.7675 | 0.7676 | 0.7568 | - | -0.011 |
+| 139-2 | F2 best [thr] | 0.747 [0.6] | 0.766 [0.6] | 0.776 [0.6] | 0.828 [0.3] | +0.010 |
+| 139-2 | F2 @0.5 | 0.706 | 0.711 | 0.706 | 0.819 | -0.005 |
+| HOLD | side bal | 0.7947 | 0.7895 | 0.7721 | - | -0.017 |
+| HOLD | F2 best [thr] | 0.720 [0.6] | 0.735 [0.6] | 0.726 [0.6] | 0.692 [0.5] | -0.009 |
+| HOLD | F2 @0.5 | 0.691 | 0.677 | 0.657 | 0.692 | -0.020 |
+| C2 | side bal | 0.6987 | 0.6729 | 0.6581 | - | -0.015 |
+| C2 | F2 best [thr] | 0.656 [0.5] | 0.639 [0.5] | 0.652 [0.5] | 0.667 [0.3] | +0.013 |
+| C2 | F2 @0.5 | 0.656 | 0.639 | 0.652 | 0.651 | +0.013 |
+| C10 | side bal | 0.7914 | 0.7728 | 0.7644 | - | -0.008 |
+| C10 | F2 best [thr] | 0.545 [0.6] | 0.544 [0.6] | 0.567 [0.6] | 0.589 [0.6] | +0.023 |
+| C10 | F2 @0.5 | 0.423 | 0.412 | 0.412 | 0.587 | +0.000 |
+| C20 | side bal | 0.7857 | 0.7793 | 0.7736 | - | -0.006 |
+| C20 | F2 best [thr] | 0.305 [0.5] | 0.310 [0.5] | 0.310 [0.5] | 0.319 [0.1] | +0.000 |
+| C20 | F2 @0.5 | 0.305 | 0.310 | 0.310 | 0.283 | +0.000 |
+| C23 | side bal | 0.7751 | 0.7569 | 0.7512 | - | -0.006 |
+| C23 | F2 best [thr] | 0.202 [0.6] | 0.198 [0.5] | 0.198 [0.5] | 0.232 [0.1] | +0.000 |
+| C23 | F2 @0.5 | 0.200 | 0.198 | 0.198 | 0.214 | +0.000 |
+| A0800 | both | 0.5129 | 0.4949 | 0.5258 | - | +0.031 |
+| A0800 | recall2 | 0.7014 | 0.6607 | 0.6957 | 0.9921 | +0.035 |
+| A0306a | both | 0.6404 | 0.6281 | 0.6448 | - | +0.017 |
+| A0306a | recall2 | 0.7617 | 0.8128 | 0.8645 | 0.9938 | +0.052 |
+| A0306b | both | 0.5446 | 0.5716 | 0.5977 | - | +0.026 |
+| A0306b | recall2 | 0.7023 | 0.7784 | 0.8367 | 0.9840 | +0.058 |
+
+atlas-mini-h's surface F2 beats base on 139-5 (0.81 vs 0.74), 139-2 (0.83 vs 0.75) and C10 (0.59 vs 0.55), and it finds ~99 % of ATLAS
+patch nodes. It was trained on ATLAS, so the slab rows are in-distribution for it, and 0139 is one of its training scrolls. Measurement only:
+upstream models are not fine-tuned (user rule 11-26). Where a surface detector sits ahead of ours is noted for our own rv / papyrus heads.
+
 
 ## Density uncertainty and the min-gap rule from upstream villa: opt-in train / predict / count-field paths (2026-11-27, branch densvar-20261127, densvar)
 
