@@ -706,12 +706,46 @@ mostly compute halo.
 
 **phase-near `--min-comp N[,N..]`.** The survey's first pick (topo.md #6) is a no-retraining post-filter. This option drops predicted sheet
 components (26-connected) smaller than N voxels before the distances. `--conf` takes a list too, giving one row per pair from one GT read.
-test_phase_near covers it: a spurious blob is counted, then dropped exactly. Numbers on C10 / C12 / C19 / C2: pending (the CPU pair rule
-for the GT exceeded 1 h per box; it reruns on a card).
+test_phase_near covers it: a spurious blob is counted, then dropped exactly.
 
-**A/B** (card-0 slot n2; /vesuvius/ufsm/topoloss/ab): the arms resume w24 snap/4000 → 5000 with w24's command and seed, UFSM_LAT_FUSE=0:
-A control, B `--topo-lambda 1`, C / D densvar's density arms, E hardspot's hard-spot sampling. Scoring: phase-near on C10 / C12 / C19 / C2
-and wb24's wbench ids. Pending.
+The post-filter fails on w24: its extra sheets are large connected surfaces, not fragments. Fields of w24 snap/2000 and try9; pred → GT
+p50 um (predicted sheet voxels), conf 0.3, centre 512^3:
+
+| box | w24 | w24, drop < 10k vox | w24, drop < 50k vox | try9 | try9, drop < 50k |
+|---|---|---|---|---|---|
+| C10 | 21.6 (611k) | 19.6 (549k) | 19.3 (539k) | 7.2 (259k) | 7.2 (255k) |
+| C12 | 28.0 (523k) | 27.5 (512k) | 25.2 (452k) | 12.0 (224k) | 12.0 (223k) |
+| C19 | 5.4 (6k) | - | - (0) | 5.4 (105k) | 2.4 (9k) |
+| C2 | 15.9 (556k) | - | 15.4 (378k) | 12.0 (731k) | 10.7 (522k) |
+
+- On C10 / C12, w24 has ~2.5k components and 99 % are small, yet dropping all under 50k voxels removes only 6-18 % of the sheet voxels.
+- On C19 / C2 the filter removes real sheets too (try9 C19 loses 92 %): it is not usable as a default.
+
+**A/B on w24** (card-0 slot n2, 11-27; /vesuvius/ufsm/topoloss/ab). Each arm resumes w24 snap/4000 → 5000 with w24's command and seed,
+UFSM_LAT_FUSE=0; replay gates rc 0 for densvar's and hardspot's binaries. w24 is undertrained (stopped at 6000), so this reads relative to A
+only. wbench, the 20 clean boxes (wb24: DLV -2), **arm − A**, paired, 10000 bootstrap:
+
+| arm | ids, all 20 | packed 4 | control 16 | ids0, all | p05x, all |
+|---|---|---|---|---|---|
+| B `--topo-lambda 1` | +0.000 [−0.025, +0.026] | +0.012 [−0.015, +0.031] | −0.003 [−0.034, +0.028] | **+0.022 [+0.004, +0.046]** | +0.004 [−0.007, +0.016] |
+| C `--density-nll 1` | **−0.183 [−0.262, −0.112]** | −0.279 | −0.159 | −0.166 | −0.178 |
+| D `--density-min-gap-um 38.4 --density-packed 0` | −0.014 [−0.037, +0.007] | −0.039 [−0.092, +0.013] | −0.008 | −0.010 | +0.002 |
+| E hard-spot sampling | −0.004 [−0.023, +0.012] | −0.013 [−0.040, +0.016] | −0.002 | −0.002 | −0.004 [−0.012, +0.005] |
+
+phase-near (conf 0, all sheets), A → B: pred → GT p50 um, GT → pred p50 um, predicted sheet voxels:
+
+| box | pred → GT | GT → pred | pred sheet voxels |
+|---|---|---|---|
+| C10 | 21.0 → 16.1 | 12.2 → 12.9 | 1.01M → 0.77M (−23 %) |
+| C12 | 38.2 → 33.7 | 19.9 → 19.5 | 0.84M → 0.68M (−19 %) |
+| C19 | 8.7 → 5.4 | 8.0 → 22.6 | 0.38M → 0.13M (−65 %) |
+| C2 | 18.9 → 18.1 | 18.7 → 24.0 | 1.65M → 1.08M (−35 %) |
+
+- B's topo term on its training windows fell from 0.146 (count errors 0.22, dT +0.27 turn) at step 4050 to 0.034 (0.06) at 5000.
+- On holdouts, B removes extra sheets on C10 / C12 (pred → GT −4.5 to −5 um), but it also drops real ones where the field is weak
+  (C19 / C2 GT → pred +5 to +15 um). ids is flat, ids0 is +0.022.
+- C is clearly worse. D and E are within noise, both slightly below A.
+- Next: the same arms on try9 (the 9.6 um production net, lead 11-28; C dropped), below.
 
 ## w24 eval at step 2000, phase-near, and the w11 (1.1 um) prep (2026-11-27, branches phasenear-20261127 / w11prep-20261127, unrollperf)
 
