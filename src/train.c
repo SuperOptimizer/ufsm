@@ -5070,7 +5070,11 @@ int cmd_train(int argc, char **argv) {
                         "(use a smaller --P, fewer GPUs, or UFSM_MG_HEADROOM_GB)\n", fmin / 1e9, ng, mg_head / 1e9, (minc >= 0 ? min_need : need) / 1e9);
                 return 2;
             }
-            if (pick < 0) { pick = minc >= 0 ? minc : auto16 ? nc - 1 : 8; pick_hoff = minc >= 0 ? min_hoff : 1; fprintf(stderr, "memory: no mode fits %.2f GB free (smallest needs %.2f GB); trying %s\n", fmin / 1e9, (minc >= 0 ? min_need : need) / 1e9, cand[pick].what); }
+            if (pick < 0) {   /* (one GPU: try the smallest anyway, said as DEFAULTED, lead 2026-11-28: atlas P 768 needed 11.49 of 7.99 GB and OOMed in its first step) */
+                pick = minc >= 0 ? minc : auto16 ? nc - 1 : 8; pick_hoff = minc >= 0 ? min_hoff : 1;
+                UFSM_DEFAULTED("memory mode = %s: no mode fits %.2f GB free (smallest needs %.2f GB); trying it anyway (an out-of-memory stops the run: use a smaller --P)",
+                               cand[pick].what, fmin / 1e9, (minc >= 0 ? min_need : need) / 1e9);
+            }
             else {   /* the mode, its device bytes per level-0 voxel of the window and its PCIe traffic per step */
                 const size_t vox = (size_t)B * p3, upb = (size_t)B * (g_gpu_want && unet_input_converted() ? 1 : (size_t)g_xc) * p3 * xbytes()
                                    + (g_pack ? (size_t)B * p3 : (size_t)B * (g_tc + 1) * p3) + (g_gpu_want ? (size_t)B * NN_RAD_REC(g_Pw) : 0);

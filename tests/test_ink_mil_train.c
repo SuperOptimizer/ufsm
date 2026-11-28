@@ -194,6 +194,9 @@ int main(int argc, char **argv) {
     CHECK(!sh("UFSM_TEST_INKFLY_KEEP_MB=1000000 %s train %s/fx/sources-mil.json --out %s/k --steps 2 --ink-mil 1 --ink-mil-mode 0 %s > %s/k.log 2>&1", U, d, d, common, d),
           "train with a keep larger than the card (%s/k.log)", d);
     CHECK(!sh("grep -q '^DEFAULTED: inkfly budget = [0-9.]* GB on GPU 0, below the planned' %s/k.log", d), "a budget below the planned one printed no DEFAULTED (%s/k.log)", d);
+    /* (lead 2026-11-28) a window no mode fits: the one-GPU try-anyway is a DEFAULTED line, not a plain one (the dry plan only) */
+    sh("UFSM_MEM_DRY=1 %s train %s/fx/sources-mil.json --out %s/n --P 2048 --steps 1 %s > %s/n.log 2>&1", U, d, d, common, d);
+    CHECK(!sh("grep -q '^DEFAULTED: memory mode = .*: no mode fits [0-9.]* GB free' %s/n.log", d), "no DEFAULTED for the try-anyway plan (%s/n.log)", d);
     /* the loss bookkeeping: lr 0, same seed: the step-1 loss of --ink-mil 1 = that of --ink-mil 0 + the mil term */
     CHECK(!sh("UFSM_GRAD_MX8=1 %s train %s/fx/sources-mil.json --out %s/b1 --steps 1 --lr 0 --muon-lr 0 --ink-mil 1 --ink-mil-mode 0 %s > %s/b1.log 2>&1", U, d, d, common, d), "b1");
     CHECK(!sh("UFSM_GRAD_MX8=1 %s train %s/fx/sources-mil.json --out %s/b0 --steps 1 --lr 0 --muon-lr 0 %s > %s/b0.log 2>&1", U, d, d, common, d), "b0");
