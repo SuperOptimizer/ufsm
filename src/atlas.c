@@ -983,7 +983,8 @@ int cmd_atlas_face(int argc, char **argv) {
         if (!strcmp(argv[i], opt_n("--fib-h"))) { hr = argv[i + 1]; hk = argv[i + 2]; }
         if (!strcmp(argv[i], opt_n("--fib-v"))) { vr = argv[i + 1]; vk = argv[i + 2]; }
     }
-    if (!idx || !idsf || !axf || !cr || !hr != !vr) { fprintf(stderr, "usage: ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--fib-h ROOT KEY --fib-v ROOT KEY] [--tag T] [--out F]\n"); return 2; }
+    if (!idx || !idsf || !axf || !cr || !hr != !vr) { fprintf(stderr, "usage: ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--fib-h ROOT KEY --fib-v ROOT KEY [--fib-band 1,3]] [--tag T] [--out F]\n"); return 2; }
+    int fb0 = 1, fb1 = 3; if (sscanf(at_opt(argc, argv, "--fib-band", "1,3"), "%d,%d", &fb0, &fb1) != 2 || fb0 < 0 || fb1 < fb0) { fprintf(stderr, "atlas-face: --fib-band B0,B1 (0 <= B0 <= B1)\n"); return 2; }
     const int fib = hr != nullptr;   /* --fib-h / --fib-v: H / V fibre masks (prob254, 255 unknown) on the same grid: per patch, the mean H and V in a
                                         band 1..3 voxels on the papyrus side (CT-bright: the sheet the patch lies on) and on the other side */
     const double dd = atof(at_opt(argc, argv, "--d", "2")); const int ev = atoi(at_opt(argc, argv, "--every", "4")); const char *tag = at_opt(argc, argv, "--tag", "-");
@@ -1007,7 +1008,8 @@ int cmd_atlas_face(int argc, char **argv) {
         for (int a = 0; a < 3; a++) { snprintf(d, sizeof d, "%s/%s/%s.tifxyz/%s", dir, tok[1], tok[0], nm[a]); X[a] = img_read_f32(d, a ? &w2 : &w, a ? &h2 : &h); }
         if (!X[0] || !X[1] || !X[2] || w2 != w || h2 != h) { fprintf(stderr, "atlas-face: cannot read %s\n", tok[0]); for (int a = 0; a < 3; a++) free(X[a]); rc = 1; continue; }
         int64_t o[3], n[3]; const double lo[3] = {atof(tok[12]), atof(tok[11]), atof(tok[10])}, hi[3] = {atof(tok[15]), atof(tok[14]), atof(tok[13])};
-        for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - dd - 2); n[k] = (int64_t)ceil(hi[k] + dd + 2) - o[k] + 1; }
+        const double mg = (dd > fb1 ? dd : fb1) + 2;   /* (the fibre band reaches fb1 voxels) */
+        for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - mg); n[k] = (int64_t)ceil(hi[k] + mg) - o[k] + 1; }
         rs_vol ct = {0}, fh = {0}, fv = {0};
         if (rs_load(&ct, cr, ck, o, n) || (fib && (rs_load(&fh, hr, hk, o, n) || rs_load(&fv, vr, vk, o, n)))) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&ct); rs_free(&fh); rs_free(&fv); rc = 1; continue; }
         uint64_t nn = 0, nout = 0; double diff = 0;
@@ -1025,7 +1027,7 @@ int cmd_atlas_face(int argc, char **argv) {
             int s[2];
             for (int k = 0; k < 2; k++) { const double sg = k ? -dd : dd;
                 s[k] = rs_at(&ct, (int64_t)floor(X[2][i] + sg * nr[2] / l + 0.5), (int64_t)floor(X[1][i] + sg * nr[1] / l + 0.5), (int64_t)floor(X[0][i] + sg * nr[0] / l + 0.5)); }
-            if (fib) for (int k = 0; k < 2; k++) for (int b = 1; b <= 3; b++) {
+            if (fib) for (int k = 0; k < 2; k++) for (int b = fb0; b <= fb1; b++) {
                 const double sg = k ? -b : b; const int64_t pz = (int64_t)floor(X[2][i] + sg * nr[2] / l + 0.5), py = (int64_t)floor(X[1][i] + sg * nr[1] / l + 0.5), px = (int64_t)floor(X[0][i] + sg * nr[0] / l + 0.5);
                 const int h_ = rs_at(&fh, pz, py, px), v_ = rs_at(&fv, pz, py, px);
                 if (h_ >= 0 && h_ != 255) { fs[k][0] += h_ / 254.0; fc[k][0]++; }
