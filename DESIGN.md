@@ -707,6 +707,21 @@ scanned source bytes, record and z-score aside (nn_aug_keep, 1 B/vox), and every
 rv / ink / fibre heads, 8-plane slabs, --det): 7 steps + 21 validation lines equal to the run without it; UFSM_LAT_XSLAB=check: 0 of 140 M
 rewritten slab bytes differ from the uploaded channel. Plan: -1.07 GB at P 1024, -0.70 at 896, -0.45 at 768.
 
+Card-0 timing (11-27/28, w24 args, init try9, seed 3, 200 steps; smi peak includes the planner's spare, which greedy users fill):
+
+| arm | Mvox/s (last log) | device peak |
+|---|---|---|
+| P 640, head slab z 32 (as run: gpudec, 3 GB slot) | 64.5 | 14.92 GB |
+| P 640, z 16 | 66.0 | 14.59 GB |
+| P 640, z 8 | 61.9 | 14.26 GB |
+| P 768 recipe (gpudec off, 1.5 GB slot, z 8) | 75.2 | 13.45 GB (plan 9.54) |
+| same + UFSM_LAT_XSLAB=1 | 73.8 | 13.74 GB (plan 9.06) |
+
+All arms waited 17-28 % on the sampler: z 8 costs <= ~4 %, inside the noise. Replay of w24's windows (last.ckpt, --det 1, lr 0,
+20 steps, P 640) at z 32 vs z 8: 19 of 19 windows with identical logged losses on every head. The first P 768 run died at a 64 GB
+host memcap (memcg OOM at 66 GB: 38 anon + 28 shmem), not on the GPU; rerun at 96 GB. XSLAB's 0.48 GB plan saving went to the
+planner's spare (more device-kept label planes / workspace), so the smi peak rose 0.3 GB.
+
 Open --det leak (not chased; for a later agent): two runs WITHOUT UFSM_LAT_XSLAB, same command (test_lat_xslab's C array: --det 1, lat 4,
 lat-guide 3, fstem 16, rv / ink / fib heads, muon, gpu-aug 3, lean 2 via UFSM_MEM_FREE_GB=0.05, UFSM_HEAD_SLAB_Z=8), UFSM_DET_TRACE=1: the
 step-1 start hashes (x, labels, params) agree; at step 2's start x and labels agree and the params hash differs (8afeb7f4.. vs abcd2cfb..),
