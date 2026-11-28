@@ -4,7 +4,7 @@ PHercParis4	1	published	seghand.py, 3 open-data segments on 20260411134726 (2026
 PHerc0814	-1	published	seghand.py, 2 open-data segments on 20250804134230 (20250926051122, 20250928235953): rows -1 24 / 27 vs +1 1 / 2; the 11-12 u1 unroll ran on a default +1 (no ref log kept): REDO
 PHerc1451	+1?	published, scan unverified	seghand.py, open-data segments/raw/z_dbg_gen_04971 (scan frame not checked against 20250521151225): rows +1 67 vs 0
 PHercMAN5	+1?	published, scan unverified	seghand.py, segments/20260321025901-MAN5_outer_3 tifxyz_flattened (a flattened-mesh product; frame not checked): rows +1 128 vs 9
-PHerc1299	?	unknown	no open-data segments on 20260309130042; phase loops: no loop with >= 1/2 confident cells (pitch ~5 field cells); u1 ref ran dir +1 (default)
+PHerc1299	?	unknown	no open-data segments on 20260309130042; phase loops: no loop with >= 1/2 confident cells (pitch ~5 field cells); u1 ref ran dir +1 (default); u2 (11-28, try9 fields): DIRCOH +1 0.0076 / -1 0.0040 < margin 0.05, REFUSED; +1 assumed (weak DIRCOH, u1) via SPIRALDIR for u2 only, not evidence
 PHerc0009B	?	unknown	18 segments on 20250521125136, none covers >= 0.8 turn per row
 PHerc0257	?	unknown	no segments
 PHerc0332	-1	estimator	u1 unroll 2026-11-17, both hands: DIRCOH coherence -1 0.0604 vs +1 0.0437 (under the 0.05 margin); unroll-qa -1 better on pw48 (16 vs 24 tiles over) / w4 (14 vs 17) / z drift (1.84 vs 1.95 turns), conf_lo tied; wrap-check identical. Weak: replace with GT when it exists
