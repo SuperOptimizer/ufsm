@@ -3968,8 +3968,14 @@ int cmd_train(int argc, char **argv) {
     {   /* --aux-input 1: a fifth input channel from each source's aux volume (src/sources.h; e.g. the papyrus void fraction pooled
            from 2.4 um, which keeps the packed gaps a 9.6 um CT averages away); the checkpoint's cin decides on resume */
         g_xc = opt_atoi("--aux-input", opt(argc, argv, "--aux-input", "0")) ? 5 : g_cond ? 7 : 4;
-        if (resume) { unet_cfg pc; int st; if (!unet_peek(resume, &pc, &st) && !pc.half_res) g_xc = pc.cin == 5 || pc.cin == 7 ? pc.cin : 4; }
-        if (g_xc == 5) {
+        if (resume) { unet_cfg pc; int st; if (!unet_peek(resume, &pc, &st) && !pc.half_res) g_xc = pc.cin == 5 || pc.cin == 7 ? pc.cin : 4;
+                      else if (!unet_peek(resume, &pc, &st) && pc.half_res == 3) g_xc = pc.aux_lat ? 5 : 4; }
+        if (g_xc == 5 && g_lat) {   /* (2026-11-28, the mini-input A/B) a latent net: the aux plane as the second 32-channel input block (unet_cfg.aux_lat,
+                                       nn_auxlat_mx: the plane's 4^3 values per cell on the CT's cell transform), from the --gpu-input aux boxes */
+            if (g_lat_c + 3 != 32 || g_cnd || g_lsplit || split) { fprintf(stderr, "--aux-input with --lat 4: a 32-input latent net (--lat-basis, --lat-c 29), not with --cond-fields or --split\n"); return 2; }
+            cfg.aux_lat = 1; cfg.cin += unet_cond_cin(&cfg);
+            fprintf(stderr, "inputs: latent cells (%d), the sources' \"aux\" plane as input block 2 (%d inputs)\n", g_lat_c + 3, cfg.cin);
+        } else if (g_xc == 5) {
             if (g_half || split || g_sheet || g_cond) { fprintf(stderr, "--aux-input: not with --half-res, --split, --cond or winding geometry\n"); return 2; }
             cfg.cin = 5; fprintf(stderr, "inputs: CT, radial (3), aux (sources' \"aux\" volumes)\n");
         }
@@ -4291,7 +4297,7 @@ int cmd_train(int argc, char **argv) {
            radial pass. Needs the 16-bit -> MX input conversion, whole windows, the plain 4 inputs and write_x samples; --gpu-input 0 or
            UFSM_DUMP_BATCH (it shows the 4 channels): the host-built 4 channels as before */
         const int want = opt_atoi("--gpu-input", opt(argc, argv, "--gpu-input", "1"));
-        g_gpu_want = want && g_xfmt && unet_act_mx() && (!split || g_lsplit) && (!g_half || g_pkf) && (g_xc == 4 || (g_xc == 5 && sc.aux_nc > 0 && !split && !g_half && !g_lat)) && sample_gpu_input_ok(&sc) && !getenv("UFSM_DUMP_BATCH");
+        g_gpu_want = want && g_xfmt && unet_act_mx() && (!split || g_lsplit) && (!g_half || g_pkf) && (g_xc == 4 || (g_xc == 5 && sc.aux_nc > 0 && !split && !g_half && (!g_lat || cfg.aux_lat))) && sample_gpu_input_ok(&sc) && !getenv("UFSM_DUMP_BATCH");
         if (g_lat && !g_gpu_want) { fprintf(stderr, "--lat 4: needs the device-built input (--gpu-input 1, MX activations, 16-bit batches)\n"); return 2; }
         g_gpu_asked = opt_atoi("--gpu-input", opt(argc, argv, "--gpu-input", "0"));   /* (an explicit request: say when it cannot apply) */
         g_gpu_aug_asked = opt(argc, argv, "--gpu-aug", nullptr) != nullptr;
