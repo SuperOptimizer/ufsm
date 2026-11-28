@@ -6,6 +6,15 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Latent nets: head slabs of 8 planes by default (2026-11-28, branch vram3-20261128, vramperf)
+
+`--lat` runs now default to UFSM_HEAD_SLAB_Z=8 (was 32; the voxel nets keep 32; the env still overrides). Evidence (the section
+"Predict at WIN 1152 / 1280", training-memory part): w24's windows replayed from its last.ckpt at P 640 (--det 1, lr 0, 20 steps) gave
+19 of 19 windows with identical logged losses on every head at 32 and 8; plan -1.95 GB at P 768, -2.66 at 896, -3.48 at 1024; step
+<= ~4 % slower at P 640, inside the sampler-bound noise (all arms waited 17-28 %). Side effect: lab_early (the next batch's label warp
+under the forward) needs hs_lg >= one window plane, which 8-plane slabs never give, so the warp runs at the step boundary (the P 1024
+split A/B of 11-14 measured lab_early at +3.7 %, noisy; w24's P 768 runs had it at the step boundary anyway: no free memory).
+
 ## Research checks on the 1667 arm-C unroll: SLIM flattening (already ours), the layer-spacing diagnostic -> wrap-spacing QC (2026-11-27, branch physdiag-20261127, unrollperf)
 
 Two CPU validations from /vesuvius/ufsm/research (lead 11-27), on /vesuvius/ufsm/unrollrun/cmp (1667, the comparison unrolls).

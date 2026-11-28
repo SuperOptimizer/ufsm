@@ -4851,7 +4851,9 @@ int cmd_train(int argc, char **argv) {
         if (g_fibn && !g_head_slab) { fprintf(stderr, "--fib-normal-lambda needs the head-slab loss path (B 1, no --split / --deep-sup, MX activations, level-0 width 16 or 32; UFSM_HEAD_SLAB on)\n"); return 2; }
         if (g_fibh && !g_head_slab) { fprintf(stderr, "--fib-head needs the head-slab loss path (task unwrap2, B 1, no --split / --deep-sup, MX activations; UFSM_HEAD_SLAB on)\n"); return 2; }
         if (g_ink2 && !g_head_slab) { fprintf(stderr, "--ink-head needs the head-slab loss path (task unwrap2, B 1, no --split / --deep-sup, MX activations, level-0 width 16 or 32; UFSM_HEAD_SLAB on)\n"); return 2; }
-        g_hs_z = getenv("UFSM_HEAD_SLAB_Z") ? atoi(getenv("UFSM_HEAD_SLAB_Z")) : 32;
+        /* --lat: 8 planes per slab by default (2026-11-28, vramperf: w24's windows replayed at 32 and 8 gave identical logged losses on
+           every head; -3.5 GB in the P 1024 plan, <= ~4 % step inside the sampler-bound noise); the voxel nets keep 32 */
+        g_hs_z = getenv("UFSM_HEAD_SLAB_Z") ? atoi(getenv("UFSM_HEAD_SLAB_Z")) : g_lat ? 8 : 32;
         if (g_hs_z < 1) g_hs_z = 1;
         if (g_hs_z > g_Pz) g_hs_z = g_Pz;
         if (g_pg_lambda > 0 && g_head_slab) {   /* pgrad pairs need both ends in one slab (the partner's logits live in another slab's buffer): say how many it costs */
