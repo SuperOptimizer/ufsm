@@ -6,6 +6,42 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## ScribblePU's Brier-nnPU ink loss: train --ink-loss brier-nnpu (2026-11-28, branch inkpu-20261128, inklabelfix)
+
+The positive-unlabelled ink loss of ScribblePU (github.com/DomRusso2/scribble-pu, MIT; README sections 1-2; villa_pr/brier_nnpu.py
+VillaBrierNNPULoss with batch_neg_risk). Reader V4 was trained with it plus 0.25 BCE. It is ported here as an opt-in loss on the ink
+head's voxels (src/nn_inkpu.cu); the default stays BCE.
+
+- **Classes over the window's known ink voxels** (the slab mask after every target step: holdouts, --ink-neg-*, surf_only):
+  - P: label >= 127, confirmed ink.
+  - B: the --ink-air lattice (label 255, known), certain blank.
+  - U: the other known voxels (label < 127), unlabelled rather than negative.
+- **Loss** (theirs, verbatim): p = sigmoid(z), l_pos = (p - y_hi)^2, l_neg = (p - y_lo)^2, a = max(1.05, alpha rho), nV = nP + nU:
+  - pi_u = min(0.55, max(0, (a - 1) nP / nU)), pi_tot = min(0.65, max(0.01, a nP / nV));
+  - R = mean_U l_neg - pi_u mean_P l_neg;
+  - L_pu = pi_tot mean_P l_pos + (nU / nV) max(R, 0), counted only when nP >= 30 and nU >= 50;
+  - L = (1 - w_blank) L_pu + w_blank mean_B l_neg when B is not empty.
+  - max(R, 0) replaces nnPU's gradient ascent: with R < 0 the U terms and the P-negative term carry no gradient, as torch.clamp's.
+- **Flags.** `--ink-loss brier-nnpu`, with their defaults: `--ink-pu-alpha 7 --ink-pu-rho 0.96 --ink-pu-ylo 0.25 --ink-pu-yhi 0.82
+  --ink-pu-wblank 1/6 --ink-pu-min-pos 30 --ink-pu-min-u 50`. `--ink-pu-bce W` adds W x our BCE (+ --ink-dice); Reader V4's recipe is 0.25.
+  The MIL ray loss and the surface head are unchanged. alpha is the true ink per labelled ink: about 1 for our full masks, 14.5 for
+  their 3-px spines.
+- **Head-slab mapping.**
+  - The stats pass sums nP, nU, nB and the four l sums per slab over a fixed grid, so the order is deterministic.
+  - Between the passes, fin turns the sums into the loss and four per-class coefficients on the device (no sync).
+  - The gradient pass writes dL/dz = 2 c (p - y) p (1 - p) x lambda x source weight x gradient scale into the 16-bit plane. With W > 0
+    the slab's logits are first copied, so that the BCE can overwrite them and the PU term is then added from the copy.
+  - The head plane scale (hgs) is off under this loss, because its bound does not know the PU term. --split is refused.
+- **Off path.** With `--ink-loss bce` (the default), nothing new runs and no buffer is allocated.
+- **Tests.**
+  - test_ink_pu: the host reference matches central differences to 3e-12 of max |g|. The GPU matches the host on the loss within 1e-7
+    relative, and on the gradient within fp16 / bf16 rounding (write, add and in-place modes, 3 slabs). Cases: plain, clamped
+    (R < 0), no blank voxels, too few positives.
+  - test_ink_pu_ref.py transcribes their forward into numpy float64. The device loss is within 8e-8 relative of it, and the gradient
+    is within 2e-8 of central differences of their formula (max |g| 8e-5).
+- **A/B** (/vesuvius/ufsm/inklabelfix/abpu.sh, card 1). E2D2-avg + 2000 steps, seeds 3 and 4, muon lr 0.001 / cooldown 0.5, full
+  masks. Arms: A = BCE (smoothing 0.1); P = brier-nnpu, alpha 1.25, + 0.25 BCE. Results below once scored.
+
 ## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
 
 microc main 9cd6a55 has `MCC_MVPHI=N` (default 0 = off): a many-way join keeps its early moves unless it has ≥ N used phis. Off: all
@@ -859,6 +895,28 @@ Mapped onto our losses:
    net's prediction instead of the live one. That costs a second forward too, so we defer it until the plain gate shows a gain.
 7. **Guards.** The holdouts (0841, 1447, the HOLD boxes) see no correction (validation runs ungated). Per cycle, the gate must not lower
    HOLD AUC; that is the confirmation-bias check from ink-labels.md #6.
+
+**A/B (11-27, card 0 / 1).** E2D2-avg fine-tuned 2000 steps on DEV2h per arm. Scored on clean 1447 / 0841 (inkeval ab.sh: plain maps,
+w288, no TTA), paired by crop against the arm's control (mean +- SE):
+
+| seed / setup | arm | 1447 | 0841 |
+|---|---|---|---|
+| E2D2-avg itself (no fine-tune) | | 0.645 | 0.823 |
+| 3, muon lr 0.003, cooldown 0.2 | A control | 0.637 | 0.815 |
+| | B --ink-neg-guard 2 (1.5 % of negatives dropped) | -0.001 +- 0.006 | +0.015 +- 0.013 |
+| | C --ink-neg-gate 0.8 (1.25 % dropped) | +0.013 +- 0.006 | +0.017 +- 0.013 |
+| 4, muon lr 0.001, cooldown 0.5 | A control | 0.637 | 0.829 |
+| | C --ink-neg-gate 0.8 (0.2 % dropped) | -0.000 +- 0.006 | +0.002 +- 0.008 |
+| | S --ink-smooth 0.25 --ink-dice 1 (the paper's 2.5-D recipe) | +0.000 +- 0.005 | -0.003 +- 0.004 |
+
+- PICKS3's E2D2 0.682 on 1447 comes from the TTA 8 pipeline. On the plain pipeline E2D2-avg scores 0.645, so the seed-3 control
+  lost only 0.008 to its fine-tune, not 0.045.
+- At seed 3's re-heated lr (0.003 for 1600 steps on a net cooled to 0), the control drifts. The gate damps that drift: C stays above
+  its init, A falls below it.
+- At the gentle lr of seed 4 the control does not drift, the gate drops 6x fewer voxels, and C ties A. The seed-3 gain was the drift,
+  not label noise.
+- Verdict: --ink-neg-gate and --ink-neg-guard stay opt-in; smoothing 0.25 + Dice is null, and 0.1 stays.
+- Scripts: /vesuvius/ufsm/inklabelfix/ab.sh, ab4.sh; logs in ab/ and ab2-s4/.
 
 ## ink-proto: prototype x teacher 3-D ink labels (arXiv 2606.29085 stage 2) with our own features lose to the teacher on HOLD (2026-11-27, branch inkproto-20261127, inkproto)
 
