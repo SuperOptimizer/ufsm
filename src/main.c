@@ -237,7 +237,7 @@ static int usage(void) {
         "  ufsm tifxyz-sfc <src-dir> <dst-dir> [--error 0.25] [--every K]   tifxyz wraps -> surface-compressor .sfc (readers take .sfc wraps directly)\n"
         "  ufsm sheet-cut <wraps-dir> <out-dir> [--tol 0.3] [--min-cm2 0.25] [--max 8]   square flat sheets: largest isometric rectangles of each wrap\n"
         "  ufsm ct-shell-list ROOT KEY OUT --level L --box B   the CT shell list of a predict box (latvol --exact 1, predict --ct-shell)\n"
-        "  ufsm ink-ext --model v8in|hecate24|hecate96|reader3|ink9um --weights W --surface TIFXYZ --ct ROOT KEY --out DIR   external ink networks on a surface\n"
+        "  ufsm ink-ext --model v8in|hecate24|hecate96|reader3|reader4|ink9um|.. --weights W --surface TIFXYZ --ct ROOT KEY --out DIR   external ink networks on a surface\n"
         "  ufsm ink-ensemble <out.tif> --ink [W:]INK.tif ..   per-model percentile-stretched weighted mean of ink renders\n"
         "  ufsm ink-splat <out-group> --surface TIFXYZ --labels L [--mask M] --ct ROOT KEY --ct-um U --iso I [--band -4,4] ..   published 2D ink labels -> sparse 3D label zarr\n"
         "  ufsm ink-audit SEGS.json --ct ROOT KEY --ct-um U [--pred ROOT KEY] [--holdouts H]   onfly ink labels per split: positives, face offsets, band CT, AUC per band shift\n"

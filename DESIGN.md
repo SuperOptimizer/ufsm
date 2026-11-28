@@ -744,12 +744,46 @@ mostly compute halo.
 
 **phase-near `--min-comp N[,N..]`.** The survey's first pick (topo.md #6) is a no-retraining post-filter. This option drops predicted sheet
 components (26-connected) smaller than N voxels before the distances. `--conf` takes a list too, giving one row per pair from one GT read.
-test_phase_near covers it: a spurious blob is counted, then dropped exactly. Numbers on C10 / C12 / C19 / C2: pending (the CPU pair rule
-for the GT exceeded 1 h per box; it reruns on a card).
+test_phase_near covers it: a spurious blob is counted, then dropped exactly.
 
-**A/B** (card-0 slot n2; /vesuvius/ufsm/topoloss/ab): the arms resume w24 snap/4000 → 5000 with w24's command and seed, UFSM_LAT_FUSE=0:
-A control, B `--topo-lambda 1`, C / D densvar's density arms, E hardspot's hard-spot sampling. Scoring: phase-near on C10 / C12 / C19 / C2
-and wb24's wbench ids. Pending.
+The post-filter fails on w24: its extra sheets are large connected surfaces, not fragments. Fields of w24 snap/2000 and try9; pred → GT
+p50 um (predicted sheet voxels), conf 0.3, centre 512^3:
+
+| box | w24 | w24, drop < 10k vox | w24, drop < 50k vox | try9 | try9, drop < 50k |
+|---|---|---|---|---|---|
+| C10 | 21.6 (611k) | 19.6 (549k) | 19.3 (539k) | 7.2 (259k) | 7.2 (255k) |
+| C12 | 28.0 (523k) | 27.5 (512k) | 25.2 (452k) | 12.0 (224k) | 12.0 (223k) |
+| C19 | 5.4 (6k) | - | - (0) | 5.4 (105k) | 2.4 (9k) |
+| C2 | 15.9 (556k) | - | 15.4 (378k) | 12.0 (731k) | 10.7 (522k) |
+
+- On C10 / C12, w24 has ~2.5k components and 99 % are small, yet dropping all under 50k voxels removes only 6-18 % of the sheet voxels.
+- On C19 / C2 the filter removes real sheets too (try9 C19 loses 92 %): it is not usable as a default.
+
+**A/B on w24** (card-0 slot n2, 11-27; /vesuvius/ufsm/topoloss/ab). Each arm resumes w24 snap/4000 → 5000 with w24's command and seed,
+UFSM_LAT_FUSE=0; replay gates rc 0 for densvar's and hardspot's binaries. w24 is undertrained (stopped at 6000), so this reads relative to A
+only. wbench, the 20 clean boxes (wb24: DLV -2), **arm − A**, paired, 10000 bootstrap:
+
+| arm | ids, all 20 | packed 4 | control 16 | ids0, all | p05x, all |
+|---|---|---|---|---|---|
+| B `--topo-lambda 1` | +0.000 [−0.025, +0.026] | +0.012 [−0.015, +0.031] | −0.003 [−0.034, +0.028] | **+0.022 [+0.004, +0.046]** | +0.004 [−0.007, +0.016] |
+| C `--density-nll 1` | **−0.183 [−0.262, −0.112]** | −0.279 | −0.159 | −0.166 | −0.178 |
+| D `--density-min-gap-um 38.4 --density-packed 0` | −0.014 [−0.037, +0.007] | −0.039 [−0.092, +0.013] | −0.008 | −0.010 | +0.002 |
+| E hard-spot sampling | −0.004 [−0.023, +0.012] | −0.013 [−0.040, +0.016] | −0.002 | −0.002 | −0.004 [−0.012, +0.005] |
+
+phase-near (conf 0, all sheets), A → B: pred → GT p50 um, GT → pred p50 um, predicted sheet voxels:
+
+| box | pred → GT | GT → pred | pred sheet voxels |
+|---|---|---|---|
+| C10 | 21.0 → 16.1 | 12.2 → 12.9 | 1.01M → 0.77M (−23 %) |
+| C12 | 38.2 → 33.7 | 19.9 → 19.5 | 0.84M → 0.68M (−19 %) |
+| C19 | 8.7 → 5.4 | 8.0 → 22.6 | 0.38M → 0.13M (−65 %) |
+| C2 | 18.9 → 18.1 | 18.7 → 24.0 | 1.65M → 1.08M (−35 %) |
+
+- B's topo term on its training windows fell from 0.146 (count errors 0.22, dT +0.27 turn) at step 4050 to 0.034 (0.06) at 5000.
+- On holdouts, B removes extra sheets on C10 / C12 (pred → GT −4.5 to −5 um), but it also drops real ones where the field is weak
+  (C19 / C2 GT → pred +5 to +15 um). ids is flat, ids0 is +0.022.
+- C is clearly worse. D and E are within noise, both slightly below A.
+- Next: the same arms on try9 (the 9.6 um production net, lead 11-28; C dropped), below.
 
 ## w24 eval at step 2000, phase-near, and the w11 (1.1 um) prep (2026-11-27, branches phasenear-20261127 / w11prep-20261127, unrollperf)
 
@@ -1009,6 +1043,24 @@ box bootstrap 95 % CI:
   `--model-only 1`, CFX for extra flags) on the box's fields, then fit `--ref-model --ref-snap 1`; boxes only, its own fitter config
   tag. Needs U = a build with count-field (the pinned b29b1bda predates it), and the plain arm scored with the same U. Smoke: C19
   bl-t9 0.7617, the same as arm bl-t9.snap.
+- **Layered min-cut (research/graph.md idea 1), tested 11-27 evening on branch globcut-20261127: no gain, code removed.** Built as
+  count-field `--cf-cut 1` on top of the L1 solve. Each solve cell got an integer turn shift s. The energy was convex
+  piecewise-linear in s_b - s_a, so the src/l1pot PUMA cuts reach the exact optimum an Ishikawa layered cut would. Two terms:
+  - smoothness votes s_b - s_a = 0 on every edge, weighted by the count weight;
+  - one-sided spacing arcs along each cell's outward normal: the cell D solve cells out (D ~ 3 median turns) must lie at least
+    D / (1.25 sp_prior) turns outward. sp_prior is the median over +-2 blocks of each 8-cell block's 25 % spacing quantile, so a
+    merge's ~1.5x-wide spacing is lifted by integer jumps where the cut is cheapest.
+  - Synthetic (test lens merge4): error inside the lens 0.474 -> 0.217, beyond the lens and the other lenses unchanged. A
+    neighbourhood minimum instead of the median broke the extra-sheet lens (0.000 -> 0.508 beyond it).
+  - 20 wbench boxes, try9, REFSNAP-style (fit --ref-snap 1 to the ref), paired against `--cf-robust 8` alone. ids, cut - robust:
+    - all: +0.0004 [-0.0045, +0.0067]; p05x +0.0005 [-0.0017, +0.0029];
+    - packed C19/21/22/24: +0.010 [-0.008, +0.037];
+    - PH1-3: -0.009 [-0.018, -0.001];
+    - worst boxes: PH2 -0.018, C4 -0.018, C21 -0.011.
+  - On C19 it ran 27 k lift arcs over 2.1 M cells, 45 s, and stopped at l1pot's work budget after 3 moves.
+  - Why it fails: the spacing prior comes from the same density head, which regresses toward a typical spacing (pseudolab 11-18).
+    The arcs then lift as many correct cells as merged ones, and the evidence for touching sheets is still missing. Rows:
+    /vesuvius/ufsm/globwind/res/bl-t9.cut1.tsv; the code is commit 4fe9da75 (reachable through this merge's history; not on master's tree).
 
 ## try9 + w24 at fit time: a phase mean helps the packed boxes; train --cond-fields for a try9-conditioned 2.4 um net (2026-11-27, branch condnet-20261127, condnet)
 
