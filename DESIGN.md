@@ -6,6 +6,44 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
+
+**Checkpoints (lead / user request).**
+- Reader V4: hf domenicor046/reader-v4 @56c942fe, MIT, sha256 d3bf96b9... (matches). The README calls it Reader V3's koine_machines
+  network, PU-trained from scratch on 3-px centrelines.
+  - It loads as V3: 508 tensors, 0 key or shape differences.
+  - Its config differs from V3's only in loss and optimiser: BrierNNPU + 0.25 BCE, adamw. Patch 17 x 384, robust_mad p1 / p99, and the
+    same 99 training segments.
+- ScribblePU (hf domenicor046/scribble-pu @5990815f, MIT): reader-pu-deconly-soup50 and reader-pu-bhand, both V3 retunes. They load as
+  reader3 (508 tensors, same shapes) and run as `--model reader3`.
+- `ink-ext --model reader4`: reader3's spec, opt-in. test_ink_ext_inksdk_koine has a V4 case against the torch reference (max |dprob|
+  .005). Weights are in /vesuvius/ufsm/inksdk/weights/ink_9um@reader-v4 and @reader-pu-*.
+
+**Clean sets.** The ctx2d protocol: source segment + ~512 px context, TTA 8 median, lossless CT (pullct rootm). Paired by crop against
+reader3 on the same binary (rv4-r3):
+
+| model | 0841 AUC (8) | vs reader3 (crops up) | 1447 AUC (28) | vs reader3 (crops up) |
+|---|---|---|---|---|
+| reader3 | .8832 | | .8057 | |
+| reader4 | .8619 | -.0213 ± .0110 (1/8) | .8094 | +.0038 ± .0140 (11/28) |
+| pu-deconly-soup50 | .8524 | -.0308 ± .0106 (0/8) | .7970 | -.0087 ± .0055 (10/28) |
+| pu-bhand | .8462 | -.0370 ± .0102 (1/8) | .7813 | -.0243 ± .0079 (8/28) |
+
+- None wins on both clean scrolls, so the unroll default ink stays reader3.
+- Rows: clean/picks2.tsv (tags rv4-*). Drivers: /vesuvius/ufsm/inksdk/r4/{go.sh, table.sh}. The dev-set rows (99 crops) come in a
+  later addendum.
+
+**0841 reader3 maps changed between binaries (930f6f44 → master): explained, by design.**
+- The 1447 maps were byte-identical to the 11-25 reader3-ctx-m8-ll baseline. All 8 0841 maps differed (max |d| 23-43 LSB).
+- The 0841 clean crops are w00_transformed (originally traced on the 4.681 um scan). Their meta has no voxel_size_um.
+- Before 43a419ee (11-26) such a surface was read at a silent 2.399 um. Now ink-ext takes the explicit --ct-um, here 2.403, the scan's
+  voxel size: a 0.17 % scale change.
+- Master with `--surf-um 2.399` reproduces all 8 11-25 maps byte for byte, so 43a419ee is the whole change.
+- The AUC shift is -.0075 ± .0062 over 8 crops (n.s.), mostly one crop: w00_11 at -.049.
+- Not affected:
+  - every 1447 crop and every dev crop, which carry voxel_size_um;
+  - every unroll, whose wraps always carry voxel_size_um (wraps refuses a meta without it) and whose logs show no fallback line.
+
 ## Research checks on the 1667 arm-C unroll: SLIM flattening (already ours), the layer-spacing diagnostic -> wrap-spacing QC (2026-11-27, branch physdiag-20261127, unrollperf)
 
 Two CPU validations from /vesuvius/ufsm/research (lead 11-27), on /vesuvius/ufsm/unrollrun/cmp (1667, the comparison unrolls).
