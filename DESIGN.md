@@ -6,6 +6,172 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
+
+microc main 9cd6a55 has `MCC_MVPHI=N` (default 0 = off): a many-way join keeps its early moves unless it has ≥ N used phis. Off: all
+178 PTX-bearing ufsm units are byte-identical to 3db3c25, verify flags included (nn_s2 / nn_sysinfo have no kernels). At N = 16, 21 units'
+PTX changes, but SASS (ptxas 13, sm_120a) barely moves: lp_mx_conv1 962544 → 962536 instructions, MMA hot loops 395099 → 395095; f4 / f8
+wgrad, lp_s2 and nn_vwt_fast within ±0.2 %, no kernel's hot loop shrinks ≥ 5 %. Under the ≥ 5 % bar for a card-0 A/B, so none was run.
+
+## Ink augmentation audit; SA_FOURIER, a low-band Fourier amplitude op (`--aug-fourier-p`) (2026-11-27, branch inkaug-20261127, inkaug)
+
+**Question.** Do the ink recipes' scanner ops erase the ink signal, which is a thin, high-frequency surface cue (Bukreeva 2016, Angelotti
+2026)? Every current ink recipe (R11d / R11P, E0 / E2D2, R1E, lad base.argv) carries the winding runs' block unchanged: `--aug none`,
+strength 1, blur p .7 s 1.6 (sigma .3-1.42 voxels per axis), lowres .1 / .6 (cells 1-1.9 voxels), paganin .2 / 1 (lambda .4-1.6),
+tone .3, gin .15, noise .15, cnoise .1, sharpen .03, ring .1, slice .1, quant .1, bias .15, cupping .1. That is, 82 % of windows get at
+least one low-pass op.
+
+**Tool.** `ufsm ink-augaudit` (src/inkaugaudit.c; CPU, 6 threads) runs the training's own CPU executor (scan_aug_plan / scan_aug_exec)
+on 256^3 CT tiles around ink-devcrops crops. Each condition is one op at p 1 with the recipe's strength, or a whole recipe, 3 seeds.
+Per 4 x 4 label-px cell (ink share >= .75 = ink, 0 = no ink) it reads the window's z-scored CT along the surface normal, t = -8..8, raw
+and high-passed (f - G_2 f). Three statistics per scan:
+- dHP: the standardised ink − no-ink difference of the HP energy over |t| <= 3 (the lead's statistic).
+- aHP: the AUC of that energy.
+- aLDA: the out-of-fold AUC of a ridge LDA on the 34 profile features.
+Runs: A, the coarse dev crops (inksdk/dev/crops, 7.9-9.4 um, 7 scans, 91 tiles); B, the 2.4 um evcrops of 0139 / 1667 at level 0
+(48 tiles); C, the same at level 1 (4.8 um). TSVs are in /vesuvius/ufsm/inkaug/audit/.
+
+| condition | A dHP | A aHP | A aLDA | B dHP | B aLDA |
+|---|---|---|---|---|---|
+| none | .451 | .633 | .581 | .061 | .541 |
+| blur (s 1.6) | .415 (−8 %) | .625 | .588 | .053 | .542 |
+| blur s .8 | .442 (−2 %) | .630 | .586 | .067 | .541 |
+| paganin (s 1) | .397 (−12 %) | .621 | .592 | .059 | .541 |
+| gin | .353 (−22 %) | .624 | .553 | .090 | .533 |
+| lowres | .441 | .628 | .584 | .062 | .541 |
+| noise / cnoise / quant / sharpen / ring / slice / cupping | .440-.452 | .630-.633 | .578-.582 | ~.06 | ~.540 |
+| recipe (the mixture) | .376 (−17 %) | .615 | .593 | .070 | .547 |
+| recipeB (blur p .3 s .8, paganin s .5) | .419 | .633 | .584 | .035 | .542 |
+| fourier (cut .03) | .436 (−3 %) | .631 | .586 | .081 | .541 |
+| fourier cut .06 / .12 | .419 / .436 | .626 / .630 | .567 / .583 | .058 / .030 | .546 / .543 |
+
+- **Coarse scans:** blur, paganin, gin and the recipe lower the high-pass contrast by 8-22 %, but the linearly readable signal (aLDA)
+  does not fall. Only gin drops it, by .028. Blur s .8 keeps dHP within 2 % of clean.
+- **2.4 / 4.8 um:** the per-cell profile statistic hardly separates ink at all (B aLDA .54, C .50; 1667's dHP is ~0 or negative). The
+  proxy cannot resolve these ops at the fine scans: no evidence for or against.
+- **Recommendation (small, for an A/B, not a default change yet):** blur s 1.6 -> 0.8 (sigma .3-.86). It keeps the blur augmentation
+  but halves the high-pass loss. gin: p .15 stays; it is the only op that costs linear separability (−.028) on coarse scans. Leave the
+  rest. The proxy is weak (a 34-feature linear read on a few-voxel profile), so only a fine-tune A/B decides.
+
+**SA_FOURIER** (scan_augment.h, opt-in `--aug-fourier-p P --aug-fourier-cut C`, cycles per voxel, default .03; needs `--gpu-aug`).
+- **What it does:** it computes the window's DFT coefficients for 0 < |k| < C P (integer cycles per window, box |k_d| <= K = floor(C P),
+  at most 48) and multiplies them by a real, even, positive gain m(k) = exp(g(|k| / C P) + b (3 k_z^2 / |k|^2 − 1)). g is piecewise
+  linear through 3 knots ~U(±.7 s) and is 0 at the edge; b ~U(±.35 s) is a scan-axis anisotropy. Phase, DC and every coefficient above
+  the cut are kept. Air reads as the material mean during the transform. This is random amplitude scaling; FDA mixing with another
+  scroll's window is not implemented (it needs a device bank of other windows' spectra).
+- **Draws and record:** its own seed-derived stream (scan_aug_plan_fourier), so with it on every other op's plan is byte-identical
+  (paired arms). Its decisions live in their own scan_four record, not in scan_plan. With the op configured, that is a separate
+  batch array (batch.four), handed to the device by nn_aug_set_fourier. scan_plan and scan_ct_rec keep master's layout (sizeof 1051488
+  / 1051536). With p 0 nothing is drawn or allocated. bench_sampler's batch hash (12 batches, preset all, det, P 128, aug records included), merge
+  base vs branch: --gpu-aug 835ca01062dbbc69 = 835ca01062dbbc69, CPU aug de8a2eeceb2c537a = de8a2eeceb2c537a.
+- **Device:** a partial DFT by plane chunks. x is a GEMM of the window rows against a [P x 2 (K+1)] twiddle matrix, then y, then z
+  accumulated in double. Then the gain, the inverse z and y, and x as a GEMM added into F. Split windows sum the band across ranks
+  (zc_sum). Extra device memory is reserved only when the op is on (nn_aug_fourier_reserve, ≤ ~20 MB at K 48).
+- **Host reference:** scan_augment.c fourier_ref, in double.
+- **Tests:** test_scan_augment: DC and the coefficients above the cut are unchanged within byte rounding; strong band coefficients are
+  scaled by exactly the plan's real gain (phase kept); the other ops' plans are unchanged. test_gpu_aug (P 96, K 2): the device matches
+  the host, 92 cases, worst mean |d| .073 bytes, max 2.
+- **Bug on the way:** the first device version built its twiddle table with double sincospi. mcc's device library has no double
+  sinpi, so the kernel failed to launch ("device code calls sinpi, which nothing defines") without an error through KCHECK, and the
+  table stayed uninitialised (fourier cases mean |d| 0.9-54 bytes). The tables are now built on the host in double. Reported to
+  mccdecl, who is adding the double functions to microc.
+- **Audit:** cut .03 costs the coarse HP contrast 3 % and nothing in aLDA; cuts .06 / .12 cost more (aLDA −.014 at .06). The A/B uses .03.
+
+**A/B (queued, card-0 slot n3):** /vesuvius/ufsm/inkaug/ab2.sh. E2D2-avg is fine-tuned 2000 steps on inklabelfix's recipe; arm A is
+the control, F adds `--aug-fourier-p .3 --aug-fourier-cut .03`, G sets `--aug-gin-p 0`, B sets `--aug-blur-s 0.8` (G / B change the
+argv's own value: opt() takes the first occurrence). inkeval's ab.sh scores 1447 / 0841 per scroll, F − A paired by crop
+(LEVEL_0841 2, PWIN 288). Results will be added here.
+## Ink ensembles and the predict CT shell: reader3 + E2D2 mean loses on 1447, ties on 0841; shell quality auto (≤ 100 GB lossless), predict --ct-shell (2026-11-27, branch shellq-20261127, inkeval)
+
+**Ensemble (lead).** reader3 and E2D2-avg probability maps, weighted mean on the pixels both maps cover (`ink-score --fuse mean
+--weights`), paired by crop against each model alone on the same pixels. These are existing maps only:
+- 1447: reader3-ctx-m8 on lossless CT, and E2D2 on lossless CT (the q20 store);
+- 0841: reader3-ctx-m8 and E2D2-t8 (PICKS2 / PICKS3).
+
+| vs reader3 (± paired SE, crops up) | 1447 (28) | 0841 (8) |
+|---|---|---|
+| reader3 / E2D2 alone | .8057 / .7092 | .8908 / .8578 |
+| mean 0.5 / 0.5 | -.0255 ± .0076 (8/28) | +.0116 ± .0079 (6/8) |
+| 0.7 reader3 / 0.3 E2D2 | -.0114 ± .0049 (12/28) | +.0112 ± .0049 (6/8) |
+| 0.3 reader3 / 0.7 E2D2 | -.0443 ± .0104 (7/28) | +.0068 ± .0119 (6/8) |
+
+- No weighting beats reader3 on both scrolls. 1447 loses at every weight; on 0841 the best arm (0.7 / 0.3) is 2.3 SE up on 8 crops.
+- 1-view reader3 + E2D2 on lossless 1447 also loses at every weight (0.7 / 0.3: -.0096 ± .0064).
+- This repeats the 11-25 E0 / S2 fusion result. No ensemble goes into the unroll, so no cost estimate was written.
+- Rows: /vesuvius/ufsm/inkeval/{ens.sh, ens/rows.tsv}.
+
+**Shell quality, automatic (lead).**
+- `--shell-q auto` (the default, in ink-ext --shell-list and ct-shell-list) writes q 0 (lossless) while the estimate is ≤
+  `--shell-max-gb` 100. The estimate is chunks x 128^3 x 0.70 B: 1447 w058 measured 0.69 B per voxel lossless.
+- Above the limit it writes q 2 and prints `DEFAULTED: ctshell q2 (lossless est N GB > 100)`. The quality goes into the list header
+  (`# level L shard 1024 q Q`); unroll's ctshell reads it for latvol and logs the DEFAULTED line.
+- A quality change against `--shell-prev` puts every old shard into .redo, so a shell never mixes qualities.
+- SHELLQ (a number) overrides the rule; SHELLMAXGB sets the limit.
+- Why: /vesuvius has ~300 GB free, and a whole-scroll lossless shell (1447 ~240 GB) would starve the other runs.
+
+**predict --ct-shell ROOT (lead: 3-D ink is the goal net, and its lossless gain, +.0075 over q2, is the larger one).**
+- `ufsm ct-shell-list ROOT KEY OUT --level L --box B --shard 512 --pad 1024` lists every stored 128^3 chunk of the box, rounded to
+  predict's output shards and grown by the windows' reach. The list code is shared with ink-ext in src/ctshell.c.
+- predict reads ROOT/KEY/<level> instead of the main level only if its shell.boxes holds every stored main chunk within the
+  shard-rounded box ± (window + halo). Otherwise it prints `DEFAULTED: predict: --ct-shell ROOT: not used (N of M chunks ...)` and
+  reads the main level.
+- In the unroll, inkcal and ink run `ctshell --box $box $LV` into the same $SHD store as reader3: the lists merge and the quality is
+  decided over the union. CTSHELL auto turns it on for coarse scans; PSHELL=0 turns off the predict part.
+- Real check on 1447 w058_0, E2D2-avg tta 8: ct-shell-list + lossless latvol from S3 took 138 s for 3226 chunks (4.60 GB). predict read
+  all 3240 reach chunks from the shell, and the AUC was .6541 = the q20 lossless row, exactly.
+  - The first try padded only window + halo and missed the shard rounding: predict refused it (2426 of 3240 chunks missing) and fell
+    back to q8 (.6253). That is the failure the check exists for.
+- Whole-box cost: the 3-D ink box of a full 1447 unroll is ~1.7 Tvox at level 0. That is far over 100 GB lossless, so it gets q2 by the
+  rule: ~0.086 B per voxel over the stored chunks, and some hours of S3 reads at the 50-75 Mvox/s measured. This runs once per run.
+- Test: test_predict_shell (gpu, ~30 s). A lossless shell gives a byte-identical prediction; a q8 shell is read (the output differs); a
+  shell that misses reach chunks is refused with DEFAULTED and gives the same output as the main store; ct-shell-list picks q 0 / q 2
+  around the limit. test_ink_shell also checks the q header, the auto DEFAULTED line, explicit --shell-q, and the full .redo on a
+  quality change.
+
+## Lossless CT shell, chunk-exact: lossless beats q2 by +.0056 ± .0031 reader3 AUC on clean 1447, the shell 2.2x smaller per quality (2026-11-27, branch shellbox-20261127, inkeval)
+
+Lead: score q2 against lossless on 1447's 28 clean crops, paired; if q2 falls short by more than 1 SE, the shell goes lossless. Also cut the
+2.2x bounding-box overencoding of the q2 shell section below.
+
+**Paired, same crops, same settings.** Two box stores of 1447 level 0 from the S3 original over the 28 crops' boxes + 384 voxels: q2
+(2.06 GB, 410 s) and lossless q0 (16.96 GB, 467 s, 8.2x q2). reader3 ran 1 view, no context, --batch 8, as in the q2 section (its q8 and
+q2 rows reproduce exactly). E2D2-avg ran vox, window 288, halo 16, --tta 8, rendered at depth 2 (its PICKS2 / PICKS3 settings).
+
+| reader3, 28 crops | AUC | vs q2 (± SE, crops up) |
+|---|---|---|
+| q8 | .7637 | -.0275 ± .0069 (4/28) |
+| q2 | .7912 | |
+| lossless | .7968 | **+.0056 ± .0031 (19/28)** |
+
+- lossless − q2 is 1.8 SE: by the rule the shell is now lossless (unroll.sh `SHELLQ` default 0; `SHELLQ=2` keeps q2).
+- E2D2-avg on the same box stores: q8 .6822, q2 .7017, lossless .7092; lossless − q2 **+.0075 ± .0028 (20/28)**, 2.7 SE, so the same
+  sign and size as reader3. E2D2 does not read the shell, but a 3-D ink predict on a coarse scan should read lossless CT too.
+
+**Chunk-exact shells.**
+- `ink-ext --shell-list` writes the chunks as x runs of 128^3 chunks (128 x 128 x 128k boxes, each inside one 1024^3 shard), not one
+  bounding box per shard. `--shell-prev` merges chunk sets; a shard the old shell had that gains a chunk goes into .redo.
+- `latvol --exact 1` reads and writes only the 128^3 chunks its boxes touch, one chunk per task on --threads workers. `--boxes` takes
+  any number of boxes (was 4096). Without `--exact` the per-shard bounding region is read as before.
+- `ink-ext --ct-shell` builds a one-byte-per-chunk mask from any box file (old bounding-box shells read the same way). A box off the
+  128^3 grid is refused.
+- unroll.sh ctshell passes `--exact 1`. test_ink_shell adds a zarr v2 source with 1024^3 shards: `--exact 1` writes exactly the listed
+  chunks (11, read back through --ct-shell), the bounding region 16.
+
+| 1447 w058 (22 cm², 3590 chunks = 7.5 Gvox, S3, 6 threads) | encoded | shell | latvol |
+|---|---|---|---|
+| q2, bounding box per shard (before) | 16.7 Gvox | 1.43 GB | 236 s |
+| q2, exact | 7.5 Gvox | 0.64 GB | 179 s |
+| lossless, exact (the new default) | 7.5 Gvox | 5.19 GB | 131 s |
+| + w060 lossless (`--shell-prev`, 49 shards rewritten) | 8.6 Gvox | 5.94 GB | 163 s |
+
+- S3 read dominates (113-172 s for the same 7.5 Gvox: internet noise); encoding is 7 s (q2) / 18 s (lossless).
+- A segment-scale ink pass now costs ~0.24 GB and ~6 s per cm² lossless (q2 exact: 0.03 GB).
+- **Full-scroll cost at lossless.** A whole unroll's shell tends to the material-touched part of level 0: ~0.3 B/vox read (this store)
+  against q2's 0.037, so ~8x the q2 estimates below: 1447 ~240 GB, 0139 ~190 GB, 0172 ~570 GB, all 31 coarse scans ~6 TB. Such a run
+  should pass `SHELLQ=2` (or the lead picks per run); the gain over q2 is .0056.
+
+Files: /vesuvius/ufsm/inkeval/{q20.sh, q20b.sh, q20.out, q20/rows.tsv, shellmeas2.sh / .out (q2 exact), shellmeas3.sh / .out (lossless)}.
+
 ## q2 CT shell for coarse-scan ink: built from S3 around the inked surfaces, reader3 +0.028 on clean 1447 (2026-11-27, branch ctshell-20261127, inkeval)
 
 Lead decision after the lossless addendum (per-scroll ink eval section): the unroll's ink stage on a coarse scan builds a q2 copy of
@@ -179,7 +345,37 @@ Decision (lead's rule: adopt if the CI excludes 0):
   `CFROBUST=` gives the old L2 ref. Test: tests/test_unroll_cfrobust.sh.
 - fz-phbm is not adopted for unrolls.
 
-## ATLAS-15k as extra labels: import, inventory, CPU quality audit; 58 % of its area passes a gate (2026-11-27, branch atlas-20261127, atlas)
+**Second-region check (lead, 11-28).** The setup:
+- Boxes: every wbench box with kept try9 fields outside the region: 37 on 1667, 32 on Paris 4 (PH1-3, HOLD, July J boxes). No
+  label-noise box is among them. The other 17 listed boxes have no bl-t9 fields: 11 label-noise 1667 boxes, which wbench never
+  predicted, and J18 / J21 / J28 / J29 / J31 / J33.
+- Per box: the unroll's ref (refpool flags, L2 vs `--cf-robust 8 --cf-robust-delta 0.02`), then the unroll's slab fit against that
+  ref. CPU, one binary (ef7cf27c) for both arms. Scripts: unrollrun/sh/sec2.sh, sec2box.sh, sec2boot.sh.
+
+| C − A, GT ids | boxes | A | C | diff | 95 % CI | C better |
+|---|---|---|---|---|---|---|
+| slab fit, all | 69 | 0.7675 | 0.7775 | +0.0100 | [−0.0010, +0.0243] | 44 / 69 |
+| slab fit, 1667 | 37 | 0.9016 | 0.9119 | +0.0103 | [−0.0037, +0.0291] | 24 / 37 |
+| slab fit, Paris 4 | 32 | 0.3499 | 0.3590 | +0.0091 | [−0.0003, +0.0206] | 20 / 32 |
+| ref model, all | 69 | 0.7478 | 0.7626 | +0.0148 | [+0.0058, +0.0262] | 53 / 69 |
+| ref model, 1667 | 37 | 0.8748 | 0.8909 | +0.0161 | [+0.0052, +0.0308] | 33 / 37 |
+| ref model, Paris 4 | 32 | 0.3521 | 0.3629 | +0.0108 | [+0.0003, +0.0232] | 20 / 32 |
+
+- The same direction and size as the region: the ref gains everywhere (CI > 0 on both scrolls), and the per-box slab fit's +0.010
+  sits just inside 0.
+- Per-box fits on 512³ crops are a weaker test of the ref than a joined region. The default stays.
+
+wrap-align (unrollrun/sh/cmpviz.sh, area-weighted share of the snapped wraps following the CT lamination):
+
+| arm | wrap-align | wraps |
+|---|---|---|
+| A | 0.7968 | 45 |
+| B | 0.7956 | 45 |
+| C | 0.7986 | 44 |
+
+The C21 middle slice with every arm's wraps (A red, B green, C blue): unrollrun/cmp/viz/c21_ABC.jpg.
+
+## ATLAS-15k as extra labels: import, audit, gate, recto A/B; rejected, no gain on GT (2026-11-27/28, branch atlas-20261127, atlas)
 
 **Dataset.** huggingface.co/datasets/Qualzz20/ATLAS-15k (rev ac4b982a, CC BY-NC 4.0): 14,678 recto patches on 28 scrolls, 2,306 cm².
 - Each patch is an x / y / z float32 node grid at a 2-voxel spacing, -1 = no node. The mean grid is 221 x 221 nodes (~440 voxels).
@@ -346,6 +542,63 @@ atlas-mini-h baseline (measurement only, NC licence, isolated venv /vesuvius/ufs
 surface band within 2 voxels of the GT sheets over the known-phase region, best threshold: 139-5 (0139 in ATLAS: in-distribution) 0.78,
 Paris4 HOLD 0.69, 1667 C2 0.67, C10 0.59. Peak 2.4 GB per window, 75-126 s per box on card 1. Its from_pretrained pulls unpinned weights;
 run offline from the pinned local files.
+
+### Recto-detection A/B result: ATLAS rejected (2026-11-28, card 0)
+
+**Verdict: no gain; ATLAS stays out of training.** B2 − A2 balanced side accuracy is negative on all 7 GT boxes (−0.006 to −0.017).
+B2 gains only on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035 to +0.058), which are in-distribution for its new labels.
+Surface F2 is mixed within ±0.02. The ATLAS sources json stays an opt-in file; nothing is on by default.
+
+Recipe 1 (80 steps = 8 updates with --accum 10, lr 3e-4, no warmup) damaged the control: A vs base side balanced 139-5 0.58 vs 0.83,
+C2 0.51 vs 0.70 (gnorm 426 by step 20 without warmup, 130 with it). Discarded. Recipe 2, used for the table:
+- from try9cool cooled-33333, try9's flags at P 640, seed 3: lr 3e-5 / muon-lr 3e-4, warmup 300 steps (30 updates), 800 steps (80 updates);
+- ~45 min per arm at 0.34 windows/s;
+- P 640: at 768 the 16 GB 5060 Ti plan (lean 2, 7.74 of 7.99 GB) left no room for the 0.96 GB first-step buffer. The onfly ink budget
+  from free memory does not count that buffer; UFSM_INKFLY_GPU_MB=1024 pinned.
+- A2 = try9's sources, B2 = + 21 gated ATLAS sources at the base's total weight. Realised ATLAS share of B2's windows:
+  51 / 44 / 48 % (--mix-every 250 blocks), ~380 of 800.
+- A2 missed the ±0.02 "A ≈ base" gate narrowly (139-5 −0.014, C2 −0.026); B2 was trained anyway on the lead's call, since B2 vs A2 is
+  the comparison.
+
+Scoring: `ufsm atlas-rvscore` (CPU, all models alike). Side bal = balanced recto / verso accuracy on papyrus where the GT phase is known.
+F2 = surface F1 within 2 voxels of the GT sheets on the prediction grid, at the best threshold [t] and at 0.5. For rv heads the surface is
+the recto face (rv ≥ t, inward neighbour < t). A0* rows are held ATLAS patches: "both" = outer side reads recto and inner side verso;
+recall2 = nodes within 2 voxels of the predicted surface. mini = atlas-mini-h, measurement only: side and "both" need an rv head.
+
+| box | metric | base | A2 | B2 | mini | B2-A2 |
+|---|---|---|---|---|---|---|
+| 139-5 | side bal | 0.8253 | 0.8118 | 0.7978 | - | -0.014 |
+| 139-5 | F2 best [thr] | 0.738 [0.6] | 0.741 [0.6] | 0.745 [0.6] | 0.809 [0.3] | +0.004 |
+| 139-5 | F2 @0.5 | 0.549 | 0.558 | 0.549 | 0.804 | -0.009 |
+| 139-2 | side bal | 0.7675 | 0.7676 | 0.7568 | - | -0.011 |
+| 139-2 | F2 best [thr] | 0.747 [0.6] | 0.766 [0.6] | 0.776 [0.6] | 0.828 [0.3] | +0.010 |
+| 139-2 | F2 @0.5 | 0.706 | 0.711 | 0.706 | 0.819 | -0.005 |
+| HOLD | side bal | 0.7947 | 0.7895 | 0.7721 | - | -0.017 |
+| HOLD | F2 best [thr] | 0.720 [0.6] | 0.735 [0.6] | 0.726 [0.6] | 0.692 [0.5] | -0.009 |
+| HOLD | F2 @0.5 | 0.691 | 0.677 | 0.657 | 0.692 | -0.020 |
+| C2 | side bal | 0.6987 | 0.6729 | 0.6581 | - | -0.015 |
+| C2 | F2 best [thr] | 0.656 [0.5] | 0.639 [0.5] | 0.652 [0.5] | 0.667 [0.3] | +0.013 |
+| C2 | F2 @0.5 | 0.656 | 0.639 | 0.652 | 0.651 | +0.013 |
+| C10 | side bal | 0.7914 | 0.7728 | 0.7644 | - | -0.008 |
+| C10 | F2 best [thr] | 0.545 [0.6] | 0.544 [0.6] | 0.567 [0.6] | 0.589 [0.6] | +0.023 |
+| C10 | F2 @0.5 | 0.423 | 0.412 | 0.412 | 0.587 | +0.000 |
+| C20 | side bal | 0.7857 | 0.7793 | 0.7736 | - | -0.006 |
+| C20 | F2 best [thr] | 0.305 [0.5] | 0.310 [0.5] | 0.310 [0.5] | 0.319 [0.1] | +0.000 |
+| C20 | F2 @0.5 | 0.305 | 0.310 | 0.310 | 0.283 | +0.000 |
+| C23 | side bal | 0.7751 | 0.7569 | 0.7512 | - | -0.006 |
+| C23 | F2 best [thr] | 0.202 [0.6] | 0.198 [0.5] | 0.198 [0.5] | 0.232 [0.1] | +0.000 |
+| C23 | F2 @0.5 | 0.200 | 0.198 | 0.198 | 0.214 | +0.000 |
+| A0800 | both | 0.5129 | 0.4949 | 0.5258 | - | +0.031 |
+| A0800 | recall2 | 0.7014 | 0.6607 | 0.6957 | 0.9921 | +0.035 |
+| A0306a | both | 0.6404 | 0.6281 | 0.6448 | - | +0.017 |
+| A0306a | recall2 | 0.7617 | 0.8128 | 0.8645 | 0.9938 | +0.052 |
+| A0306b | both | 0.5446 | 0.5716 | 0.5977 | - | +0.026 |
+| A0306b | recall2 | 0.7023 | 0.7784 | 0.8367 | 0.9840 | +0.058 |
+
+atlas-mini-h's surface F2 beats base on 139-5 (0.81 vs 0.74), 139-2 (0.83 vs 0.75) and C10 (0.59 vs 0.55), and it finds ~99 % of ATLAS
+patch nodes. It was trained on ATLAS, so the slab rows are in-distribution for it, and 0139 is one of its training scrolls. Measurement only:
+upstream models are not fine-tuned (user rule 11-26). Where a surface detector sits ahead of ours is noted for our own rv / papyrus heads.
+
 
 ## Density uncertainty and the min-gap rule from upstream villa: opt-in train / predict / count-field paths (2026-11-27, branch densvar-20261127, densvar)
 
