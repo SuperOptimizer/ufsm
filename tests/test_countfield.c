@@ -221,6 +221,48 @@ static void robust_lens(const char *dir) {
         if (c == 0 || c == 2) CHECK(e0 > 0.5, "lens %s: the defect should break L2 beyond the lens (%.3f off)", L[c].tag, e0);
     }
 }
+/* --orient psi (globwind 11-28): a flattened spiral (an Archimedean spiral squashed to 0.2 of its height, the axis 8 cells off its centre
+   inside the core), the kind of cross-section PHerc1299 has. A guard: psi orientation must count this ideal spiral as well as the radial
+   one does (an affine squash never flips n . r, so radial is right here too; the real gain is on folded / warped sheets, measured on
+   PHerc1299 with ufsm xs-wind). Share of material cells whose W is > 0.5 turn off the truth (modal integer gauge) */
+static double flat_err(const char *dir, const char *orient) {
+    enum { FD = 4, FH = 80, FW = 200 }; const double fp = 24.0, sq = 0.2, fcy = 40 * h, fcx = 100 * h, aoff = 8;   /* (axis 8 cells off the spiral centre, inside the core) */
+    const size_t n = (size_t)FD * FH * FW; uint8_t *a[10]; for (int k = 0; k < 10; k++) a[k] = calloc(n, 1);
+    double *Wt = malloc(n / FD * sizeof(double));
+    for (int y = 0; y < FH; y++) for (int x = 0; x < FW; x++) {
+        const double py = (y + 0.5) * h - fcy, px = (x + 0.5) * h - fcx, uy = py / sq, r = hypot(uy, px);
+        const size_t j = (size_t)y * FW + x; Wt[j] = NAN; if (r < 3 * fp || r > 92 * h) continue;
+        const double th = atan2(uy, px), W_ = r / fp - th / (2 * M_PI);
+        /* grad W in the squashed frame: d/dy = (dW/duy) / sq */
+        const double gx = px / (r * fp) + uy / (r * r) / (2 * M_PI), gu = uy / (r * fp) - px / (r * r) / (2 * M_PI), gy = gu / sq, gl = hypot(gy, gx);
+        const double ny = gy / gl, nx = gx / gl; Wt[j] = W_;
+        for (int z = 0; z < FD; z++) { const size_t i = (size_t)z * FH * FW + j;
+            a[0][i] = (uint8_t)lrint(128 + 127 * 0.9 * cos(2 * M_PI * W_)); a[1][i] = (uint8_t)lrint(128 + 127 * 0.9 * sin(2 * M_PI * W_));
+            a[3][i] = (uint8_t)lrint(255 * ny * ny); a[4][i] = (uint8_t)lrint(255 * nx * nx); a[5][i] = a[6][i] = 128; a[7][i] = (uint8_t)lrint(255 * (0.5 + ny * nx));
+            const double spc = 8.0 / (h * gl); a[8][i] = (uint8_t)lrint(spc > 255 ? 255 : spc); a[9][i] = 255; }
+    }
+    const int na = FD * h + 1; float cy[FD * h + 1], cx[FD * h + 1]; for (int k = 0; k < na; k++) { cy[k] = (float)fcy; cx[k] = (float)(fcx + aoff * h); }
+    const long long org[3] = {0, 0, 0}; const int shp[3] = {FD, FH, FW};
+    char in[600], o[700], pth[800]; snprintf(in, sizeof in, "%s/in_flat", dir); snprintf(o, sizeof o, "%s/out_flat_%s", dir, orient);
+    CHECK(!fit_fields_save(in, org, shp, h, 9.6, a, cy, cx, na), "save the flat fields");
+    for (int k = 0; k < 10; k++) free(a[k]);
+    char *av[] = {"ufsm", "count-field", in, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--orient", (char *)orient, nullptr};
+    CHECK(cmd_count_field(18, av) == 0, "count-field (flat, --orient %s) failed", orient);
+    snprintf(pth, sizeof pth, "%s/wc.f32", o); size_t nw = 0; float *w3 = read_f32(pth, &nw);
+    if (!w3 || nw != n) { CHECK(0, "no wc.f32 (flat %s)", orient); free(w3); free(Wt); return 1; }
+    double gr = 0, gi = 0; for (size_t j = 0; j < n / FD; j++) { const float v = w3[(size_t)2 * FH * FW + j]; if (Wt[j] == Wt[j] && v == v) { gr += cos(2 * M_PI * (v - Wt[j])); gi += sin(2 * M_PI * (v - Wt[j])); } }
+    const double g = atan2(gi, gr) / (2 * M_PI); size_t nc = 0, nb = 0; double off[64] = {0}; int noff[64] = {0};
+    for (size_t j = 0; j < n / FD; j++) { const float v = w3[(size_t)2 * FH * FW + j]; if (!(Wt[j] == Wt[j]) || !(v == v)) continue;
+        const double e = v - Wt[j] - g; const long k = lround(e); if (k > -32 && k < 32) { off[k + 32] += 1; noff[k + 32]++; } (void)off; }
+    int km = 32; for (int k = 0; k < 64; k++) if (noff[k] > noff[km]) km = k;   /* the integer gauge: the modal offset */
+    for (size_t j = 0; j < n / FD; j++) { const float v = w3[(size_t)2 * FH * FW + j]; if (!(Wt[j] == Wt[j]) || !(v == v)) continue; nc++; nb += fabs(v - Wt[j] - g - (km - 32)) > 0.5; }
+    free(w3); free(Wt); return nc ? (double)nb / nc : 1;
+}
+static void flat_orient(const char *dir) {
+    const double er = flat_err(dir, "radial"), ep = flat_err(dir, "psi");
+    printf("test_countfield: flattened spiral (squash 0.2, axis off-centre): W > 0.5 turn off: --orient radial %.3f, psi %.3f\n", er, ep);
+    CHECK(ep < 0.02 && er < 0.02, "flattened spiral: %.3f (psi) / %.3f (radial) of the cells > 0.5 turn off", ep, er);
+}
 int main(void) {
     setenv("UFSM_STRICT_DEFAULTS", "1", 1);   /* the golden runs guess nothing */
     char tmpl[] = "/tmp/test_countfield_XXXXXX"; char *dir = mkdtemp(tmpl); if (!dir) return 1;
@@ -512,6 +554,7 @@ int main(void) {
         CHECK(err[1] < 0.05, "no-data pairs dropped: the data cells beside the masked sector should keep their count (%.3f off)", err[1]);
     }
     robust_lens(dir);
+    flat_orient(dir);
     gpu_vs_cpu(dir);
     pieces_vs_chunks(dir);
     defaulted_dir(dir);

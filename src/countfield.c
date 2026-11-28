@@ -32,6 +32,7 @@
 #define CFGPU_WEAK __attribute__((weak))   /* src/nn_cf.cu: a binary without it runs the CPU code */
 #include "cfgpu.h"
 #include "afv.h"
+#include "xswind.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -118,8 +119,24 @@ typedef struct {
     double kph, c0;   /* --phase-w kph: confident network phase gradients join the targets (weight kph x ramp(conf, c0, c0 + 0.3)) */
     int nb;           /* y bands per solve row (jobs = solve rows x bands: disjoint solve cells per job; 0 = 1) */
     float *Sd, *Gd[3];   /* --pool-split 1: the density term alone (S, G hold density + phase); nullptr: none */
+    const float *psi; int pq, ph_, pw_;  /* --orient psi: per chunk row the harmonic outwardness (src/xswind.h) on cells pooled by pq (ph_ x pw_); nullptr: radial */
     double rs, ra, rb, wa, wb, wd, wp;   /* rs: --rho-scale (the density head's turn count x rs; 0 = 1); ra, rb: --rho-pow A,S0 (x (spacing / S0)^-A, rb = S0 in sp bytes); --wide A,B (sp bytes) --wide-dens wd --wide-phase wp: where the network spacing is wide the density weight x (1 - wd s), the phase weight x (1 + wp s), s = ramp(sp, wa, wb) */
 } cf_pool;
+/* --orient psi: per row of a chunk, the pooled material mask (any cell of the pq x pq block with w >= 64) and xs_psi on it, the core
+   a disk of radius 2 pooled cells around the axis at that row */
+typedef struct { const cf_pool *p; float *out; } cf_psij;
+static void cf_psi_run(void *a, long r0, long r1, int t_) {
+    cf_psij *J = a; const cf_pool *p = J->p; const fit_fields *f = p->f; const int q = p->pq, Hq = p->ph_, Wq = p->pw_; const size_t HW = (size_t)p->H * p->W;
+    uint8_t *mk = malloc((size_t)Hq * Wq); if (!mk) abort();
+    for (long zl = r0; zl < r1; zl++) {
+        memset(mk, 0, (size_t)Hq * Wq);
+        for (int y = 0; y < p->H; y++) for (int x = 0; x < p->W; x++) if (f->w[zl * HW + (size_t)y * p->W + x] >= 64) mk[(size_t)(y / q) * Wq + x / q] = 1;
+        const double pz = (p->zoff + zl + 0.5) * p->h, cy = cf_axis_at(p->cy, p->na, pz), cx = cf_axis_at(p->cx, p->na, pz);
+        float *ps = xs_psi(mk, Hq, Wq, cy / (p->h * q) - 0.5, cx / (p->h * q) - 0.5, 2); if (!ps) abort();
+        memcpy(J->out + (size_t)zl * Hq * Wq, ps, (size_t)Hq * Wq * sizeof(float)); free(ps);
+    }
+    free(mk);
+}
 static double cf_ph(const fit_fields *f, size_t i, double *c) { const double a = (f->pc[i] - 128) / 127.0, b = (f->ps[i] - 128) / 127.0; *c = f->w[i] ? hypot(a, b) : 0; return atan2(b, a) / (2 * M_PI); }
 static double cf_wrap(double d) { return d - round(d); }
 static void cf_pool_run(void *a, long j0, long j1, int t_) {   /* jobs [j0, j1): solve row zoff / P + j / nb, y band j % nb */
@@ -139,7 +156,13 @@ static void cf_pool_run(void *a, long j0, long j1, int t_) {   /* jobs [j0, j1):
             }
             if (!f->sp[i]) continue;
             double v[3]; const double lr = cf_axis(f, i, v); if (lr <= 0) continue;
-            double ry = (y + 0.5) * p->h - cy, rx = (x + 0.5) * p->h - cx; const double rl = hypot(ry, rx); if (rl < 1) continue; ry /= rl; rx /= rl;
+            double ry = (y + 0.5) * p->h - cy, rx = (x + 0.5) * p->h - cx; double rl = hypot(ry, rx); if (rl < 1) continue; ry /= rl; rx /= rl;
+            if (p->psi) {   /* --orient psi: "outward" = grad psi (central differences on the pooled slice), not away from the axis */
+                const float *ps = p->psi + (size_t)zl * p->ph_ * p->pw_; const int qy = y / p->pq, qx = x / p->pq;
+                const int ya_ = qy > 0 ? qy - 1 : qy, yb_ = qy + 1 < p->ph_ ? qy + 1 : qy, xa_ = qx > 0 ? qx - 1 : qx, xb_ = qx + 1 < p->pw_ ? qx + 1 : qx;
+                ry = ps[(size_t)yb_ * p->pw_ + qx] - ps[(size_t)ya_ * p->pw_ + qx]; rx = ps[(size_t)qy * p->pw_ + xb_] - ps[(size_t)qy * p->pw_ + xa_];
+                rl = hypot(ry, rx); if (rl < 1e-7) continue; ry /= rl; rx /= rl;
+            }
             double dot = v[1] * ry + v[2] * rx; if (dot < 0) { v[0] = -v[0]; v[1] = -v[1]; v[2] = -v[2]; dot = -dot; }
             const double c = f->w[i] / 255.0 * cf_smooth(dot, p->emin, p->emin + 0.25) * cf_smooth(lr, p->sheet0, p->sheet0 + 0.3) * (p->wd > 0 ? 1 - p->wd * cf_smooth(f->sp[i], p->wa, p->wb) : 1);
             if (c <= 0) continue;
@@ -767,7 +790,12 @@ int cmd_count_field(int argc, char **argv) {
        bit (cf_gpu_pool_rows). The prior's chunk (the middle row's) is read again afterwards without the six normal planes it does not
        use. Host memory: two pieces (prefetch) instead of two chunks: 1667's ref 28.2 GB -> see DESIGN 2026-11-18 */
     int RP = getenv("UFSM_CF_PIECE_ROWS") ? atoi(getenv("UFSM_CF_PIECE_ROWS")) : 128; RP = RP / P * P; if (RP > 0 && RP < 2 * P) RP = 2 * P;
-    const int pmode = !cached && gpu && !psplit && !getenv("UFSM_CF_READ_ONLY") && RP > 0 && RP < CZ;
+    const char *orient = cf_opt(argc, argv, "--orient", "radial"); const int opsi = !strcmp(orient, "psi");
+    if (!opsi && strcmp(orient, "radial")) { fprintf(stderr, "count-field: --orient %s: radial or psi\n", orient); return 2; }
+    if (opsi && (cached || *pcache)) { fprintf(stderr, "count-field: --orient psi with --pool-cache: the cache holds one orientation's sums; run without it\n"); return 2; }
+    if (opsi) { pp0.pq = 4; pp0.ph_ = (H + 3) / 4; pp0.pw_ = (W + 3) / 4;
+                if (gpu) fprintf(stderr, "DEFAULTED: count-field --orient psi: pass 1 pools on the CPU (the GPU pooling has radial orientation only); the solves stay on the GPU\n"); }
+    const int pmode = !cached && gpu && !psplit && !opsi && !getenv("UFSM_CF_READ_ONLY") && RP > 0 && RP < CZ;
     const cf_gpu_poolcfg gc0 = {H, W, P, lv[0].hh, lv[0].w, na, h, g.cy, g.cx, pp0.emin, pp0.sheet0, pp0.kph, pp0.c0, pp0.rs, pp0.ra, pp0.rb, pp0.wa, pp0.wb, pp0.wd, pp0.wp, pmode ? (getenv("UFSM_CF_STAGE_MB") ? atof(getenv("UFSM_CF_STAGE_MB")) * 1e6 : 512e6) : 0};   /* (pieces: 512 MB upload buffers, 1 GB pinned) */
     cf_pre pre = {0};
     const int gpu0 = gpu; int npc = 0;   /* (a chunk the GPU fails, e.g. short of memory on a shared device: the CPU; the next one tries again) */
@@ -842,7 +870,13 @@ int cmd_count_field(int argc, char **argv) {
             fprintf(stderr, "count-field: read only: rows %d..%d hash %016llx\n", z0, z1, (unsigned long long)hs); cf_pre_give(&pre, &b);
             if (!pref && ci + 1 < nch) { const int n0 = ord[ci + 1] * CZ; cf_pre_start(&pre, in, n0, n0 + CZ < D ? n0 + CZ : D, 0); }
             continue; }
-        if (gpu && !psplit) {   /* the chunk's solve rows on the GPU (the same sums in the same order; --pool-split: the CPU) */
+        float *psib = nullptr;
+        if (opsi) {   /* the chunk's psi slices, rows in parallel */
+            const double tp = cf_now(); psib = malloc((size_t)(z1 - z0) * pp0.ph_ * pp0.pw_ * sizeof(float)); if (!psib) { fprintf(stderr, "count-field: out of memory (--orient psi)\n"); return 1; }
+            cf_psij J = {&pp, psib}; cf_par(z1 - z0, cf_psi_run, &J); pp.psi = psib;
+            fprintf(stderr, "count-field: --orient psi: rows %d..%d, %dx%d slices, %.1f s\n", z0, z1, pp0.ph_, pp0.pw_, cf_now() - tp);
+        }
+        if (gpu && !psplit && !opsi) {   /* the chunk's solve rows on the GPU (the same sums in the same order; --pool-split: the CPU) */
             const cf_gpu_poolcfg gc = gc0;
             const uint8_t *pl[10] = {b.f.pc, b.f.ps, b.f.t[0], b.f.t[1], b.f.t[2], b.f.t[3], b.f.t[4], b.f.t[5], b.f.sp, b.f.w};
             if (cf_gpu_pool(&gc, pl, z0, z1 - z0, Sl[0], Gl[0])) {
@@ -851,8 +885,9 @@ int cmd_count_field(int argc, char **argv) {
                 memset(Sl[0] + a, 0, (e - a) * sizeof(float)); for (int k = 0; k < 3; k++) memset(Gl[0][k] + a, 0, (e - a) * sizeof(float));
             }
         }
-        if (!gpu || psplit) { const int nr = (z1 - z0 + P - 1) / P; pp.nb = (4 * cf_nt + nr - 1) / nr; if (pp.nb > lv[0].hh) pp.nb = lv[0].hh; if (pp.nb < 1) pp.nb = 1;
+        if (!gpu || psplit || opsi) { const int nr = (z1 - z0 + P - 1) / P; pp.nb = (4 * cf_nt + nr - 1) / nr; if (pp.nb > lv[0].hh) pp.nb = lv[0].hh; if (pp.nb < 1) pp.nb = 1;
           cf_par((long)nr * pp.nb, cf_pool_run, &pp); gpu = gpu0; npc++; }   /* (jobs own whole solve-row y bands: no shared cells; same sum order) */
+        free(psib); pp.psi = nullptr;
         t_pool += cf_now() - tl1;
         if (z0 <= D / 2 && D / 2 < z1) {
             fit_cfg pc = fit_cfg_default(); pc.dir = dir; pc.dir_loops = opt_atoi("--dir-loops", cf_opt(argc, argv, "--dir-loops", "0")); fit_model pm; memset(&pm, 0, sizeof pm);
