@@ -1524,15 +1524,16 @@ int cmd_annot_check(int argc, char **argv) {
     fclose(f);
     for (int mi = 3; mi < argc && mi < 5; mi++) {
         fit_model *m = fit_load(argv[mi]); if (!m) { fprintf(stderr, "annot-check: cannot load %s\n", argv[mi]); return 1; }
-        int nk[3] = {0, 0, 0}, ok[3] = {0, 0, 0}; double sa[3] = {0, 0, 0};
+        int nk[3] = {0, 0, 0}, ok[3] = {0, 0, 0}; double sa[3] = {0, 0, 0}, ss[3] = {0, 0, 0};
         for (size_t i = 0; i < n; i++) {
             const float *q = r + 8 * i; double ta, tb; const double wa = ac_U(m, q[0], q[1], q[2], &ta), wb = ac_U(m, q[3], q[4], q[5], &tb);
             double dt = tb - ta; dt -= 2 * M_PI * floor((dt + M_PI) / (2 * M_PI));
             const double res = wb - wa + m->dir * (tb - ta - dt) / (2 * M_PI) - q[6]; const int k = q[6] == 1 ? 0 : q[6] == 0 ? 1 : 2;
-            nk[k]++; ok[k] += fabs(res) < 0.5; sa[k] += fabs(res);
+            nk[k]++; ok[k] += fabs(res) < 0.5; sa[k] += fabs(res); ss[k] += res;
+            if (getenv("UFSM_ANNOT_CHECK_V")) printf("  rec %zu dW %g res %+.3f\n", i, q[6], res);
         }
-        printf("annot-check %s (dir %d): ray steps (dW 1) %d/%d within 0.5 turn (mean |res| %.3f), dW 0 %d/%d (%.3f), other dk %d/%d (%.3f)\n", argv[mi], m->dir,
-               ok[0], nk[0], nk[0] ? sa[0] / nk[0] : 0, ok[1], nk[1], nk[1] ? sa[1] / nk[1] : 0, ok[2], nk[2], nk[2] ? sa[2] / nk[2] : 0);
+        printf("annot-check %s (dir %d): ray steps (dW 1) %d/%d within 0.5 turn (mean |res| %.3f, mean res %+.3f: < 0 the model counts fewer sheets), dW 0 %d/%d (%.3f), other dk %d/%d (%.3f)\n", argv[mi], m->dir,
+               ok[0], nk[0], nk[0] ? sa[0] / nk[0] : 0, nk[0] ? ss[0] / nk[0] : 0, ok[1], nk[1], nk[1] ? sa[1] / nk[1] : 0, ok[2], nk[2], nk[2] ? sa[2] / nk[2] : 0);
         if (mi == 4) {
             fit_model *a = fit_load(argv[3]); const int S = 32; size_t nd = 0, ndc = 0;
             for (double z = S / 2; z < m->D * m->h; z += S) for (double y = S / 2; y < m->H * m->h; y += S) for (double x = S / 2; x < m->W * m->h; x += S) ndc++;
