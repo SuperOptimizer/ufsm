@@ -686,10 +686,12 @@ int cmd_atlas_audit(int argc, char **argv) {
    ufsm atlas-rvscore: a prediction scored on the CPU against GT boxes and held ATLAS patches (2026-11-27, atlas: the recto-detection A/B
    while scripts/rv/eval.sh's count fields are gone; our rv heads and atlas-mini-h in one table). The prediction is one of
    - --rv ROOT KEY: a recto / verso volume (predict --heads rv: 1 + 254 (1 + p_recto - p_verso) / 2, 0 = CT 0). Its surface is the recto
-     face: a recto voxel (> 128) whose neighbour --face-d (2) voxels towards the axis reads verso (1..128). Needs --axis (level-0 voxels;
+     face: a voxel with rv >= t whose neighbour --face-d (2) voxels towards the axis reads 1..t-1 (t swept as for --prob: rv's
+     t = 128 is p_recto - p_verso >= 0). Needs --axis (level-0 voxels;
      --axis-div D = level-0 voxels per prediction voxel).
    - --prob FILE.npy --prob-origin z,y,x: a uint8 surface probability (x 255) on the prediction grid (atlas-mini-h); its surface is
-     p >= t, for t in --thr (0.1..0.9; the best F1 is reported, patches at --patch-thr 0.5).
+     p >= t. Both sweep t over --thr (0.1..0.9 x 255): rows "f1" (the best t) and "f1@0.5" (t = 128, the same for every model);
+     patch recall at --patch-thr 0.5.
    Box mode (--box z,y,x,nz,ny,nx, prediction-grid voxels), over the box voxels whose GT phase is known (--phase ROOT KEY, phase voxel =
    --phase-div prediction voxels; PHASE_* codes, 255 unknown):
    - side (--rv, with --ct ROOT KEY [--iso 64]): on papyrus, GT recto = phase < 126, predicted recto = rv > 128: recto / verso recall, mean.
@@ -769,11 +771,11 @@ typedef struct { const rs_vol *pv; int isrv, t; const au_axis *ax; double adiv, 
 static int rs_surf(const rs_pred *p, int64_t z, int64_t y, int64_t x) {
     const int r = rs_at(p->pv, z, y, x); if (r <= 0) return 0;
     if (!p->isrv) return r >= p->t;
-    if (r <= 128) return 0;
+    if (r < p->t) return 0;
     double cy, cx; au_axis_at(p->ax, (z + 0.5) * p->adiv, &cy, &cx); cy = cy / p->adiv - 0.5; cx = cx / p->adiv - 0.5;
     const double dy = y - cy, dx = x - cx, l = sqrt(dy * dy + dx * dx); if (!(l > 0)) return 0;
     const int s = rs_at(p->pv, z, (int64_t)llround(y - p->fd * dy / l), (int64_t)llround(x - p->fd * dx / l));
-    return s > 0 && s <= 128;
+    return s > 0 && s < p->t;
 }
 static void rs_surfmask(const rs_pred *p, const int64_t o[3], const int64_t n[3], uint8_t *m) {
     for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++)
@@ -811,7 +813,6 @@ int cmd_atlas_rvscore(int argc, char **argv) {
     int thr[16], nthr = 0;
     { char tb[256]; snprintf(tb, sizeof tb, "%s", at_opt(argc, argv, "--thr", "0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9"));
       for (char *s = strtok(tb, ","); s && nthr < 16; s = strtok(nullptr, ",")) thr[nthr++] = (int)lround(atof(s) * 255); }
-    if (rvr) { nthr = 1; thr[0] = 129; }
     const char *outp = at_opt(argc, argv, "--out", nullptr); FILE *of = outp ? fopen(outp, "a") : stdout;
     if (!of) { fprintf(stderr, "atlas-rvscore: cannot write %s\n", outp); rs_free(&npv); return 1; }
     int rc = 0, did = 0;
@@ -856,7 +857,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
                 ng += G[i] && K[i];
             }
             rs_edt(G, rn, dg);
-            double bF = -1, bP = 0, bR = 0; int bt = 0; uint64_t bnp = 0;
+            double bF = -1, bP = 0, bR = 0, hF = -1, hP = 0, hR = 0; int bt = 0; uint64_t bnp = 0, hnp = 0;
             for (int t = 0; t < nthr; t++) {
                 rs_pred sp = {pv, rvr != nullptr, thr[t], &ax, adiv, fd}; rs_surfmask(&sp, ro, rn, P);
                 uint64_t npd = 0, pok = 0, gok = 0;
@@ -867,9 +868,11 @@ int cmd_atlas_rvscore(int argc, char **argv) {
                 const double Pp = (double)pok / npd, Rr = (double)gok / ng, F = Pp + Rr > 0 ? 2 * Pp * Rr / (Pp + Rr) : 0;
                 if (nthr > 1) fprintf(stderr, "atlas-rvscore: %s %s thr %.2f P2 %.4f R2 %.4f F2 %.4f\n", tag, boxs, thr[t] / 255.0, Pp, Rr, F);
                 if (F > bF) { bF = F; bP = Pp; bR = Rr; bt = thr[t]; bnp = npd; }
+                if (thr[t] == 128) { hF = F; hP = Pp; hR = Rr; hnp = npd; }
             }
-            if (bF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, rvr ? 0.5 : bt / 255.0, bP, bR, bF, bnp, ng);
+            if (bF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, bt / 255.0, bP, bR, bF, bnp, ng);
             else rc = 1;
+            if (hF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1@0.5\t%s\tthr\t0.502\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, hP, hR, hF, hnp, ng);
             free(G); free(K); free(P); free(dg); free(dp); rs_free(&gv);
         }
         rs_free(&rv); rs_free(&ph); did = 1;
@@ -897,7 +900,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor((lo[k] - dd - 4) / adiv); n[k] = (int64_t)ceil((hi[k] + dd + 4) / adiv) - o[k] + 1; }
             rs_vol rv = {0};
             if (rvr && rs_load(&rv, rvr, rvk, o, n)) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&rv); skipped++; continue; }
-            const rs_vol *pv = rvr ? &rv : &npv; rs_pred sp = {pv, rvr != nullptr, rvr ? 129 : pt, &ax, adiv, fd};
+            const rs_vol *pv = rvr ? &rv : &npv; rs_pred sp = {pv, rvr != nullptr, pt, &ax, adiv, fd};
             np++;
             for (int r = 1; r + 1 < h; r += ev) for (int c = 1; c + 1 < w; c += ev) {
                 const size_t i = (size_t)r * w + c;

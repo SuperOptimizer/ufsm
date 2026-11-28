@@ -13,12 +13,14 @@
    Output: the probability on the surface's 2.4 um render grid (ufsm render --scale 1: (w - 1) / scale + 1 pixels wide) as
    <out>/<surf>_<model>.tif (uint8, 255 = 1) and a half-resolution JPEG; --native also the model-grid map. */
 #include "inkext.h"
+#include "ctshell.h"
 #include "optcheck.h"
 #include "sysinfo.h"
 #include "imgops.h"
 #include "wload.h"
 #include "store.h"
 #include "tiffw.h"
+#include <ctype.h>
 #include <unistd.h>
 #include "xnet.h"
 #include "zarr3.h"
@@ -123,17 +125,16 @@ typedef struct {
     int64_t *hk; int32_t *hv; size_t hcap;   /* open-addressing key -> index into e (rebuilt per band) */
     uint8_t *zero; uint32_t epoch; uint64_t ndec;
     /* --ct-shell (inkeval 11-27): a higher-quality partial copy of this level (q2 around the inked surfaces); its chunks are those inside
-       the boxes of its shell.boxes (one per 1024^3 shard: what latvol --boxes wrote), the rest still come from z */
-    z3 *zs; int64_t sg[3]; int32_t *sbox; int64_t (*box)[6]; _Atomic long long nshell, nmain;
+       the 128^3 chunks its shell.boxes touches (what latvol --boxes --exact 1 wrote; before 11-27 one bounding box per 1024^3 shard, read the same
+       way), the rest still come from z. cmask: one byte per chunk of the level's sg[] grid. */
+    z3 *zs; int64_t sg[3]; uint8_t *cmask; _Atomic long long nshell, nmain;
 } ctlev;
 static inline int64_t ckey(int64_t a, int64_t b, int64_t c) { return (a << 42) | (b << 21) | c; }
-static int shell_has(const ctlev *L, int64_t k) {   /* chunk key k (128^3 grid) inside the shell's box of its 1024^3 shard */
+static int shell_has(const ctlev *L, int64_t k) {   /* chunk key k (128^3 grid) in the shell */
     if (!L->zs) return 0;
-    const int64_t c[3] = {k >> 42, (k >> 21) & 0x1fffff, k & 0x1fffff}, s[3] = {c[0] >> 3, c[1] >> 3, c[2] >> 3};
-    for (int d = 0; d < 3; d++) if (s[d] >= L->sg[d]) return 0;
-    const int32_t b = L->sbox[(s[0] * L->sg[1] + s[1]) * L->sg[2] + s[2]]; if (b < 0) return 0;
-    for (int d = 0; d < 3; d++) if (c[d] * 128 < L->box[b][d] || (c[d] + 1) * 128 > L->box[b][d] + L->box[b][3 + d]) return 0;
-    return 1;
+    const int64_t c[3] = {k >> 42, (k >> 21) & 0x1fffff, k & 0x1fffff};
+    for (int d = 0; d < 3; d++) if (c[d] >= L->sg[d]) return 0;
+    return L->cmask[(c[0] * L->sg[1] + c[1]) * L->sg[2] + c[2]];
 }
 /* (x >> 20) of the product alone (before 2026-11-16) depended only on key bits 0-29 (x and the low bits of y): every chunk differing in z
    alone probed the same slot, ct_find was 45 % of ink9um's CPU samples. A full mix spreads every key bit over the slot index. */
@@ -835,7 +836,7 @@ int cmd_ink_ext(int argc, char **argv) {
     if (!mname || !weights) {
         fprintf(stderr, "usage: ufsm ink-ext --model v8in|hecate24|hecate96|reader3|ink9um|reader2|dense9|rectina|trace3b|canon2|studio|tsf --weights W[,W2..] --surface TIFXYZ [--surface ..] --ct ROOT KEY --out DIR\n"
                         "         [--reverse] [--stride S] [--px-um U] [--batch B] [--gpu 0] [--threads 16] [--ct-mem 3] [--cache DIR] [--fetch-threads 16] [--native] [--suffix S] [--prefix P]\n"
-                        "         [--ct-local ROOT --local-levels 1,2] [--ct-shell ROOT] [--shell-list FILE [--shell-prev OLD]] [--ct-um 2.399] [--surf-um U] [--no-overlap] [--norm tile|sheet] [--blend official|norm] [--grid-crop c,r,w,h]\n"
+                        "         [--ct-local ROOT --local-levels 1,2] [--ct-shell ROOT] [--shell-list FILE [--shell-prev OLD] [--shell-q auto|Q] [--shell-max-gb 100]] [--ct-um 2.399] [--surf-um U] [--no-overlap] [--norm tile|sheet] [--blend official|norm] [--grid-crop c,r,w,h]\n"
                         "         [--ct-tif] [--jpeg PATH] [--jpeg-stretch] [--layers DIR [--px-crop x,y,w,h]] [--dump-layers DIR] [--render-only]\n"
                         "         [--shift S] [--zwin a,b,..] [--calib] [--native-only]\n"
                         "       ufsm ink-ext --model M --weights W --raw-in TILES.u8 --raw-out LOGITS.f32 [--batch 2]   (parity: native tiles -> logits)\n"
@@ -981,31 +982,20 @@ int cmd_ink_ext(int argc, char **argv) {
     if (!X.nlev) { fprintf(stderr, "ink-ext: no CT levels under %s %s: %s\n", argv[ci + 1], argv[ci + 2], z3_error()); return 1; }
     const char *shroot = iopt(argc, argv, "--ct-shell", nullptr);
     if (shroot) {   /* --ct-shell ROOT: ROOT/KEY/<L> (a latvol --boxes copy of level L) and ROOT/KEY/shell.boxes (its boxes, ink-ext --shell-list) */
-        char bp[1400]; snprintf(bp, sizeof bp, "%s/%s/shell.boxes", shroot, argv[ci + 2]); FILE *bf = fopen(bp, "r"); int sl = -1, ssh = 0, nb = 0, cap = 0; int64_t (*bx)[6] = nullptr;
-        if (bf) { char ln[512];
-            while (fgets(ln, sizeof ln, bf)) { long long v[6];
-                if (ln[0] == '#') { sscanf(ln, "# level %d shard %d", &sl, &ssh); continue; }
-                if (sscanf(ln, "%lld %lld %lld %lld %lld %lld", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6) continue;
-                if (nb == cap) { cap = cap ? 2 * cap : 1024; bx = realloc(bx, (size_t)cap * sizeof *bx); }
-                for (int d = 0; d < 6; d++) bx[nb][d] = v[d]; nb++; }
-            fclose(bf); }
-        ctlev *L = sl >= 0 && sl < X.nlev ? &X.lev[sl] : nullptr; z3 *zs = nullptr;
-        if (L && L->z && ssh == 1024 && nb) { char k[1100]; snprintf(k, sizeof k, "%s/%d", argv[ci + 2], sl); store *ss = store_open(shroot); zs = ss ? z3_open(ss, k, nullptr) : nullptr; }
+        char bp[1400], er[1600] = ""; snprintf(bp, sizeof bp, "%s/%s/shell.boxes", shroot, argv[ci + 2]);
+        int sl = -1, sq = -1, mrc = 1; FILE *hf = fopen(bp, "r"); char hl[512];   /* (the level first: the mask is over that level's chunk grid) */
+        if (hf) { while (fgets(hl, sizeof hl, hf)) if (hl[0] == '#' && sscanf(hl, "# level %d", &sl) == 1) break; fclose(hf); }
+        ctlev *L = sl >= 0 && sl < X.nlev ? &X.lev[sl] : nullptr; z3 *zs = nullptr; uint8_t *mk = nullptr; size_t nck = 0; int64_t cg[3] = {0, 0, 0};
+        if (L && L->z) { for (int d = 0; d < 3; d++) cg[d] = (L->shape[d] + CE - 1) / CE;
+            mrc = ctshell_mask(bp, cg, L->shape, &sl, &sq, &mk, &nck, er, sizeof er);
+            if (mrc == 2) { fprintf(stderr, "ink-ext: --ct-shell: %s (not a shell list)\n", er); return 2; } }
+        if (!mrc) { char k[1100]; snprintf(k, sizeof k, "%s/%d", argv[ci + 2], sl); store *ss = store_open(shroot); zs = ss ? z3_open(ss, k, nullptr) : nullptr; }
         if (zs) { const z3_meta *m = z3_meta_of(zs);
             if (m->chunk[0] != CE || m->chunk[1] != CE || m->chunk[2] != CE || m->shape[0] != L->shape[0] || m->shape[1] != L->shape[1] || m->shape[2] != L->shape[2]) zs = nullptr; }
-        if (!zs) fprintf(stderr, "DEFAULTED: ink-ext: --ct-shell %s: no usable shell for %s (%s: level %d, shard %d, %d boxes; or its level does not match the CT's shape / "
-                                 "128^3 chunks): every chunk read from %s\n", shroot, argv[ci + 2], bp, sl, ssh, nb, argv[ci + 1]);
-        else {
-            for (int d = 0; d < 3; d++) L->sg[d] = (L->shape[d] + 1023) / 1024;
-            const size_t ng = (size_t)(L->sg[0] * L->sg[1] * L->sg[2]); L->sbox = malloc(ng * sizeof *L->sbox); for (size_t i = 0; i < ng; i++) L->sbox[i] = -1;
-            int bad = 0;
-            for (int b = 0; b < nb; b++) { int64_t s3[3]; for (int d = 0; d < 3; d++) { s3[d] = bx[b][d] / 1024; if (s3[d] >= L->sg[d] || bx[b][d] + bx[b][3 + d] > (s3[d] + 1) * 1024) bad = 1; }
-                if (bad) break; L->sbox[(s3[0] * L->sg[1] + s3[1]) * L->sg[2] + s3[2]] = b; }
-            if (bad) { fprintf(stderr, "ink-ext: --ct-shell: %s: a box crosses a 1024^3 shard (not an ink-ext --shell-list file)\n", bp); return 2; }
-            L->zs = zs; L->box = bx; bx = nullptr;
-            fprintf(stderr, "ink-ext: CT level %d: %d shard boxes from the shell %s, the rest from %s\n", sl, nb, shroot, argv[ci + 1]);
-        }
-        free(bx);
+        if (!zs) { fprintf(stderr, "DEFAULTED: ink-ext: --ct-shell %s: no usable shell for %s (%s: level %d%s%s; or its level does not match the CT's shape / "
+                                   "128^3 chunks): every chunk read from %s\n", shroot, argv[ci + 2], bp, sl, er[0] ? ", " : "", er, argv[ci + 1]); free(mk); }
+        else { for (int d = 0; d < 3; d++) L->sg[d] = cg[d]; L->cmask = mk; L->zs = zs;
+            fprintf(stderr, "ink-ext: CT level %d: %zu chunks (q%d) from the shell %s, the rest from %s\n", sl, nck, sq, shroot, argv[ci + 1]); }
     }
     fprintf(stderr, "ink-ext: batch %d, CT %s %s (%d levels, %.3f um), stride %d\n", X.batch, argv[ci + 1], argv[ci + 2], X.nlev, X.lev_um[0], X.stride > 0 ? X.stride : X.sp->stride);
 surfaces:;
@@ -1171,42 +1161,15 @@ surfaces:;
         free(g); free(pm); isurf_free(&S); ns++;
     }
     if (pf) { fprintf(stderr, "ink-ext: prefetcher: %lld CT chunks fetched ahead (%d threads)%s\n", (long long)atomic_load(&pf->nf), pf->nt, atomic_load(&pf->nfail) ? ", some failed (read again by the renderer)" : ""); pf_close(pf); }
-    if (slist) {   /* the union of the surfaces' chunks, one box per 1024^3 shard */
+    if (slist) {   /* the union of the surfaces' chunks, as x runs of 128^3 chunks inside one 1024^3 shard each (latvol --exact 1 writes those chunks alone;
+                      one bounding box per shard before 11-27 encoded 2.2x the chunks ink reads: 1447 w058 16.7 Gvox for 7.5) */
         if (rc || !sh_n) { fprintf(stderr, "ink-ext: --shell-list: no chunks (%d surfaces)\n", ns); free(sh_keys); return 1; }
-        qsort(sh_keys, sh_n, sizeof *sh_keys, i64cmp); size_t u = 0; for (size_t i = 0; i < sh_n; i++) if (!u || sh_keys[i] != sh_keys[u - 1]) sh_keys[u++] = sh_keys[i];
-        const ctlev *L = &X.lev[sh_lev]; int64_t (*sb)[6] = nullptr; size_t nsb = 0;   /* per shard: chunk-index bbox lo[3], hi[3] */
-        if (u >= (1u << 22)) { fprintf(stderr, "ink-ext: --shell-list: %zu chunks > 2^22\n", u); free(sh_keys); return 1; }
-        int64_t *ord = malloc(u * sizeof *ord);   /* (shard key << 22 | chunk index), sorted: the chunks shard by shard */
-        const int64_t sgy = (L->shape[1] + 1023) / 1024 + 1, sgx = (L->shape[2] + 1023) / 1024 + 1;   /* (a compact shard index: ckey << 22 overflowed, 11-27) */
-        for (size_t i = 0; i < u; i++) { const int64_t k = sh_keys[i]; ord[i] = ((((k >> 42) >> 3) * sgy + (((k >> 21) & 0x1fffff) >> 3)) * sgx + ((k & 0x1fffff) >> 3)) << 22 | (int64_t)i; }
-        qsort(ord, u, sizeof *ord, i64cmp); sb = malloc(u * sizeof *sb); int64_t prev = -1;
-        for (size_t j = 0; j < u; j++) { const int64_t k = sh_keys[ord[j] & ((1 << 22) - 1)], c[3] = {k >> 42, (k >> 21) & 0x1fffff, k & 0x1fffff}, shk = ord[j] >> 22;
-            if (c[0] * CE >= L->shape[0] || c[1] * CE >= L->shape[1] || c[2] * CE >= L->shape[2]) continue;   /* (outside the array: read as zero) */
-            if (shk != prev) { for (int d = 0; d < 3; d++) { sb[nsb][d] = c[d]; sb[nsb][3 + d] = c[d]; } nsb++; prev = shk; continue; }
-            for (int d = 0; d < 3; d++) { if (c[d] < sb[nsb - 1][d]) sb[nsb - 1][d] = c[d]; if (c[d] > sb[nsb - 1][3 + d]) sb[nsb - 1][3 + d] = c[d]; } }
-        /* --shell-prev OLD (a shell grown run by run): OLD's boxes (chunk units here) are merged in shard by shard; a shard whose box grows
-           is named in SLIST.redo ("sz sy sx"): its written shard file must go before latvol --resume 1 rewrites it with the larger box */
-        const char *sprev = iopt(argc, argv, "--shell-prev", nullptr); FILE *redo = nullptr; size_t nredo = 0;
-        if (sprev) { FILE *pf2 = fopen(sprev, "r"); char ln[512], rp[1400]; snprintf(rp, sizeof rp, "%s.redo", slist); redo = fopen(rp, "w");
-            if (!pf2 || !redo) { fprintf(stderr, "ink-ext: --shell-prev %s / %s: cannot open\n", sprev, rp); return 1; }
-            while (fgets(ln, sizeof ln, pf2)) { long long v[6]; int pl, psh;
-                if (ln[0] == '#') { if (sscanf(ln, "# level %d shard %d", &pl, &psh) == 2 && (pl != sh_lev || psh != 1024)) { fprintf(stderr, "ink-ext: --shell-prev %s: level %d shard %d, this list level %d shard 1024\n", sprev, pl, psh, sh_lev); return 1; } continue; }
-                if (sscanf(ln, "%lld %lld %lld %lld %lld %lld", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6) continue;
-                int64_t lo[3], hi[3]; for (int d = 0; d < 3; d++) { lo[d] = v[d] / CE; hi[d] = (v[d] + v[3 + d]) / CE - 1; }
-                size_t b = 0; while (b < nsb && !(sb[b][0] >> 3 == lo[0] >> 3 && sb[b][1] >> 3 == lo[1] >> 3 && sb[b][2] >> 3 == lo[2] >> 3)) b++;
-                if (b == nsb) { sb = realloc(sb, (nsb + 1) * sizeof *sb); for (int d = 0; d < 3; d++) { sb[b][d] = lo[d]; sb[b][3 + d] = hi[d]; } nsb++; continue; }
-                int grew = 0; for (int d = 0; d < 3; d++) { if (sb[b][d] < lo[d]) grew = 1; if (sb[b][3 + d] > hi[d]) grew = 1; if (lo[d] < sb[b][d]) sb[b][d] = lo[d]; if (hi[d] > sb[b][3 + d]) sb[b][3 + d] = hi[d]; }
-                if (grew) { fprintf(redo, "%lld %lld %lld\n", (long long)(lo[0] >> 3), (long long)(lo[1] >> 3), (long long)(lo[2] >> 3)); nredo++; } }
-            fclose(pf2); if (fclose(redo)) { fprintf(stderr, "ink-ext: cannot write %s\n", rp); return 1; }
-            fprintf(stderr, "ink-ext: --shell-prev %s: %zu shards to rewrite (%s)\n", sprev, nredo, rp); }
-        FILE *f = fopen(slist, "w"); double vox = 0;
-        if (!f) { fprintf(stderr, "ink-ext: cannot write %s\n", slist); return 1; }
-        fprintf(f, "# level %d shard 1024 (ink-ext --shell-list: %zu chunks of 128^3 under %d surfaces, %s %s)\n", sh_lev, u, ns, argv[ci + 1], argv[ci + 2]);
-        for (size_t b = 0; b < nsb; b++) { int64_t o[3], n[3]; for (int d = 0; d < 3; d++) { o[d] = sb[b][d] * CE; n[d] = (sb[b][3 + d] + 1) * CE - o[d]; }
-            vox += (double)n[0] * n[1] * n[2]; fprintf(f, "%lld %lld %lld %lld %lld %lld\n", (long long)o[0], (long long)o[1], (long long)o[2], (long long)n[0], (long long)n[1], (long long)n[2]); }
-        if (fclose(f)) { fprintf(stderr, "ink-ext: cannot write %s\n", slist); return 1; }
-        fprintf(stderr, "ink-ext: --shell-list %s: level %d, %zu chunks (%.1f Gvox) in %zu shard boxes (%.1f Gvox to encode)\n", slist, sh_lev, u, u * (double)CE * CE * CE / 1e9, nsb, vox / 1e9);
-        free(sh_keys); free(ord); free(sb); return 0;
+        const ctlev *L = &X.lev[sh_lev]; const int64_t cgr[3] = {(L->shape[0] + CE - 1) / CE, (L->shape[1] + CE - 1) / CE, (L->shape[2] + CE - 1) / CE};
+        /* (src/ctshell.c: the quality --shell-q auto | Q: lossless while its estimate is <= --shell-max-gb 100, else q2 with DEFAULTED; a
+           quality change against --shell-prev rewrites the old shell; written into the header for latvol) */
+        char desc[1400]; snprintf(desc, sizeof desc, "ink-ext --shell-list: %d surfaces, %s %s", ns, argv[ci + 1], argv[ci + 2]);
+        return ctshell_write(slist, sh_lev, sh_keys, sh_n, cgr, iopt(argc, argv, "--shell-prev", nullptr), iopt(argc, argv, "--shell-q", "auto"),
+                             atof(iopt(argc, argv, "--shell-max-gb", "100")), desc, nullptr);
     }
     for (int l = 0; l < X.nlev; l++) if (X.lev[l].zs) {   /* --ct-shell: where the chunks came from */
         const long long a = atomic_load(&X.lev[l].nshell), b = atomic_load(&X.lev[l].nmain);
