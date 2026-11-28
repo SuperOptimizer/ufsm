@@ -14,13 +14,14 @@ enum { IE_V8IN = 0, IE_HEC24 = 1, IE_HEC96 = 2, IE_READER3 = 3, IE_INK9UM = 4,
        IE_CANON2 = 9,   /* scrollprize/ink_canonical_2um: Hecate 2.4's ResNet3D-152 + 3-D decoder, a plain depth softmax, 62 layers at 2.399 um */
        IE_STUDIO = 10,  /* Studio softloss-20261023: DeepResidualUNet (GroupNorm + SiLU pre-activation 3-D U-Net), a learned depth softmax, 16 layers */
        IE_TSF = 11,     /* the scrollprize ink TimeSformers (lucidrains 0.4.1; depth / heads from the checkpoint): 26 frames of 64 px at 7.91 um */
-       IE_NMODELS = 12 };
+       IE_READER4 = 12, /* Reader V4 (domenicor046/reader-v4, MIT): Reader V3's network and tiling, PU-trained from scratch on 3-px centrelines */
+       IE_NMODELS = 13 };
 /* the koine_machines hybrid 3D-stem / 2D U-Net family (Reader V3 / V2, rectina m4 384 px, scrollprize/ink_9um, dense-native, TRACE v3B
    128 px): one network, koine infer.py tiling (overlap 0.5, hann), normalize_robust (robust_mad, p1 / p99) per tile */
-static inline int ie_is_koine(int kind) { return kind == IE_READER3 || kind == IE_INK9UM || (kind >= IE_READER2 && kind <= IE_TRACE3B); }
+static inline int ie_is_koine(int kind) { return kind == IE_READER3 || kind == IE_INK9UM || (kind >= IE_READER2 && kind <= IE_TRACE3B) || kind == IE_READER4; }
 
 typedef struct {
-    const char *name;     /* v8in | hecate24 | hecate96 | reader3 | ink9um | reader2 | dense9 | rectina | trace3b | canon2 | studio | tsf */
+    const char *name;     /* v8in | hecate24 | hecate96 | reader3 | ink9um | reader2 | dense9 | rectina | trace3b | canon2 | studio | tsf | reader4 */
     int D, T;             /* input layers, tile edge (pixels) */
     double px_um;         /* render spacing (pixel and layer step) */
     int stride;           /* default tile stride */
