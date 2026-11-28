@@ -217,7 +217,7 @@ static int usage(void) {
         "  ufsm fit <fields-dir> [--slab Z] [--out MODEL] [--winding ZARR] [--codes ROOT KEY]   winding fitter (src/fit.h)\n"
         "  ufsm convert-unwrap2 <unwrap.ckpt> <out.ckpt>   a task unwrap checkpoint as task unwrap2 (heads 2-10 -> 0-8, winding mod 4 fresh; no training step)\n"
         "  ufsm repack <in-array-dir> <out-array-dir> <shard> [--threads N]   lossless re-sharding of a z3w uint8 zarr (copies the compressed chunks)\n"
-        "  ufsm z3-put <array-dir> <in.raw> --shape Z,Y,X --z0 Z0 --nz NZ [--shard 128] [--q 2]   raw uint8 planes -> whole shards of a volcomp array\n"
+        "  ufsm z3-put <array-dir> <in.raw> --shape Z,Y,X (--z0 Z0 --nz NZ | --box Z0,Y0,X0,NZ,NY,NX) [--shard 128] [--q 2]   raw uint8 planes (or one box) -> whole shards of a volcomp array\n"
         "  ufsm labcomp-pack IN_ARRAY_DIR OUT_ARRAY_DIR [--kind codes] [--threads N]   a label array re-encoded with the labcomp codec (exact, verified)\n"
         "  ufsm fields-pack IN OUT [--q-phase Q] [--q Q] [--ang A] [--conf C] [--mask-w 1] [--shard 512]   re-encode a fit-field store smaller (readers unchanged)\n"
         "  ufsm ink-gate OUT --ink R K --ink-um U --phase R K --phase-um U [--ignore R K] [--lo 0 --hi 125]   pseudo ink (prob254) restricted to a phase band (recto)\n"
