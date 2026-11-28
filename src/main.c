@@ -78,6 +78,7 @@ int cmd_phase_coh(int argc, char **argv);   /* src/phasecoh.c */
 int cmd_patch_solve(int argc, char **argv);   /* src/patchsolve.c */
 int cmd_fill_oracle(int argc, char **argv);   /* src/filloracle.c */
 int cmd_annot_import(int argc, char **argv);   /* src/annotimport.c */
+int cmd_annot_check(int argc, char **argv);   /* src/countfield.c */
 int cmd_trace_prep(int argc, char **argv);    /* src/tracebox.c */
 int cmd_patch_score(int argc, char **argv);   /* src/tracebox.c */
 int cmd_sheet_trace(int argc, char **argv);   /* src/sheettrace.c */
@@ -316,6 +317,7 @@ static int usage(void) {
         "  ufsm patch-score --paths DIR --gt G --box Z0,Y0,X0,NZ,NY,NX --axis A [--sgn S]   traced patches vs GT codes: sheet recall, precision, purity\n"
         "  ufsm patch-solve --paths DIR --prob P --box Z0,Y0,X0,NZ,NY,NX --axis A [--gt G] ..   global turn numbers of traced sheet patches (ray gap votes, exact L1)\n"
         "  ufsm annot-import DB_DIR SCROLL FIELDS OUT [--pins 1 --dir D] ..   winding-annotator marks -> count-field --anchor-pairs / --axis-fix files\n"
+        "  ufsm annot-check PAIRS.f32 MODEL [BASE]   a count-field model vs the annotator's pairs (residuals; with BASE: the move by z from the marks)\n"
         "  ufsm fill-oracle --fields DIR --model M --codes ROOT KEY --out DIR [--mode fill|shape|ref|..] [--mask gt|mf]   count-constrained fill of merged spans (oracles; wind-score OUT)\n"
         "  ufsm phase-coh <phase-root> <key> <ct-root> <ct-key> <out> --weight T0,T1 [--cell 32]   CT-coherence phase weight of a rendered stored phase (re-gate)\n"
         "  ufsm sheet-score <ours-root> <ours-key> <gt-root> <gt-key> [--tol 1] [--prec-r 8] [--cell 64] [--box ..]   sheet recall / precision / local + global turn consistency of winding code rasters\n"
@@ -5277,6 +5279,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "patch-solve")) return cmd_patch_solve(argc, argv);
     if (!strcmp(cmd, "fill-oracle")) return cmd_fill_oracle(argc, argv);
     if (!strcmp(cmd, "annot-import")) return cmd_annot_import(argc, argv);
+    if (!strcmp(cmd, "annot-check")) return cmd_annot_check(argc, argv);
     if (!strcmp(cmd, "trace-prep")) return cmd_trace_prep(argc, argv);
     if (!strcmp(cmd, "patch-score")) return cmd_patch_score(argc, argv);
     if (!strcmp(cmd, "sheet-trace")) return cmd_sheet_trace(argc, argv);

@@ -490,8 +490,10 @@ int main(void) {
         char pf[800], af[800]; snprintf(pf, sizeof pf, "%s/pairs.f32", ad); snprintf(af, sizeof af, "%s/axisfix.txt", ad);
         double err = 1; snprintf(o, sizeof o, "%s/out_annot", dir);
         char *av[] = {"ufsm", "count-field", in3, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--anchor-pairs", pf, "--anchor-w", "10",
-                      "--axis-fix", af, nullptr};
-        CHECK(cmd_count_field(22, av) == 0, "count-field (band, annotator rays) failed");
+                      "--axis-fix", af, "--model", q, nullptr};
+        snprintf(q, sizeof q, "%s/out_annot_model", dir);
+        CHECK(cmd_count_field(24, av) == 0, "count-field (band, annotator rays) failed");
+        { int cmd_annot_check(int argc, char **argv); char *ac[] = {"ufsm", "annot-check", pf, q, nullptr}; CHECK(cmd_annot_check(4, ac) == 0, "annot-check failed"); }
         snprintf(pth, sizeof pth, "%s/wc.f32", o); FILE *f3 = fopen(pth, "rb"); float *w3 = malloc(n * sizeof(float));
         CHECK(f3 && fread(w3, sizeof(float), n, f3) == n, "no wc.f32 (annotator rays)"); if (f3) fclose(f3);
         double gs = 0, gc = 0; int ne = 0, nb = 0;
