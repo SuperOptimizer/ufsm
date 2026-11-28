@@ -696,6 +696,7 @@ static void gpu_input_settle(sample_cfg *sc, int assume_mx, int slot_skip) {   /
         if (sample_gpu_lwarp_ok(&tc)) { g_gpu_aug = 2; if (!sc->pack_tm) fprintf(stderr, "--gpu-aug 2 without packed targets: the unpacked targets are never read (slot_skip 4)\n"); } else fprintf(stderr, "--gpu-aug 2: the labels' warp needs packed targets and no sheet / pmask / gap / distill / cond / band / aux labels; --gpu-aug 1 (here: pack_tm %d sheet %d pap_head %d emb %d cond %d band %d aux %d)\n",
                                                                    sc->pack_tm, sc->sheet != nullptr, sc->pap_head != nullptr, sc->emb_ch, sc->cond, sc->band, sc->aux); }
     sc->gpu_aug = g_gpu_aug;
+    if (sc->augment && sc->scan.p[SA_FOURIER] > 0 && !g_gpu_aug) { fprintf(stderr, "--aug-fourier-p: needs the device augmentation (--gpu-aug >= 1 and its conditions; the CPU op is the tests' reference only)\n"); exit(2); }
     sc->w4_dev = g_w4dev_want && g_gpu_aug == 2 && sc->wind4 && g_w4n > 0;
     if (sc->w4_dev) { w4dev_init(g_w4devs, g_w4n); fprintf(stderr, "input: the winding mod 4 labels' runs and codes on the GPU, its union-find on the host (--gpu-aug 3; the same bytes as --gpu-aug 2)\n"); }
     if (g_gpu_aug) fprintf(stderr, "input: the scanner augmentation, z-score, symmetry / warp and jitter of the CT channel on the GPU (--gpu-aug 0: on the CPU)\n");
@@ -732,7 +733,7 @@ static void ssl2_upload(gpu_state *d, const batch *b, int i, int P, int async) {
     ssl2_teacher_rec(b->rad, d->radth[i], P, sh, zoom);
     memcpy(d->ssl2rec[i], b->aug, offsetof(scan_ct_rec, plan)); d->ssl2rec[i]->scan = 0; d->ssl2rec[i]->jitter = 0;   /* (no scanner plan: nn_aug_ct reads it only with scan) */
     if (async) nn_h2d_copy_stream(d->radtb[i], d->radth[i], NN_RAD_REC(P)); else nn_h2d(d->radtb[i], d->radth[i], NN_RAD_REC(P));
-    nn_aug_ct(b->ct8, d->ssl2rec[i], d->radtb[i], P, d->xtb[i], async);
+    nn_aug_set_fourier(nullptr); nn_aug_ct(b->ct8, d->ssl2rec[i], d->radtb[i], P, d->xtb[i], async);
     const long nm = ssl2_map(b->rad, d->radth[i], P, ssl_cell(), d->maph[i]); d->ssl2_cells = (double)nm / g_ssl_S;
     if (async) nn_h2d_copy_stream(d->mapb[i], d->maph[i], g_ssl_S * 3 * sizeof(float)); else nn_h2d(d->mapb[i], d->maph[i], g_ssl_S * 3 * sizeof(float));
     d->ssl2b[i] = 1;
@@ -1015,10 +1016,10 @@ static void ct_upload(const batch *b, void *x, void *rad, int B, int P, int asyn
         if (lz_range(P, &z0, &nz)) {   /* --split z: this half's planes; the scanner ops exchange halos / carries / statistics through split.c */
             const int r = split_side();
             const nn_zcomm zc = {nullptr, r, 2, g_split_same ? r : 0, split_z0(1 - r, P), g_Pz, nullptr, zc_xchg, zc_sum};
-            nn_aug_ct_z(b->ct8, (const scan_ct_rec *)b->aug, b->rad, rad, P, z0, nz, x, &zc, async);
+            nn_aug_set_fourier(b->four); nn_aug_ct_z(b->ct8, (const scan_ct_rec *)b->aug, b->rad, rad, P, z0, nz, x, &zc, async);
             return;
         }
-        for (int s = 0; s < B; s++) nn_aug_ct(b->ct8 + (size_t)s * p3, (const scan_ct_rec *)b->aug + s, (const char *)rad + (size_t)s * NN_RAD_REC(g_Pw), P, (char *)x + (size_t)s * p3 * xbytes(), async);
+        for (int s = 0; s < B; s++) nn_aug_set_fourier(b->four ? (const scan_four *)b->four + s : nullptr), nn_aug_ct(b->ct8 + (size_t)s * p3, (const scan_ct_rec *)b->aug + s, (const char *)rad + (size_t)s * NN_RAD_REC(g_Pw), P, (char *)x + (size_t)s * p3 * xbytes(), async);
         return;
     }
     if (async) nn_h2d_copy_stream(x, bx(b), (size_t)B * g_xs * p3 * xbytes()); else nn_h2d(x, bx(b), (size_t)B * g_xs * p3 * xbytes());
@@ -4255,6 +4256,18 @@ int cmd_train(int argc, char **argv) {
         if (hf && !strcmp(g_aug_name,"all") && !all && !opt(argc,argv,"--aug-hist-p",nullptr)) sc.scan.p[SA_HIST]=.15f;   /* the preset's, when targets are given */
         if (sc.scan.p[SA_HIST]>0 && !sc.scan.nhist) { fprintf(stderr,"--aug-hist-p needs --aug-hist FILE\n"); return 2; }
         for (int i=0;i<SA_N;i++) if (!isfinite(sc.scan.s[i]) || sc.scan.s[i]<0 || sc.scan.s[i]>3) { fprintf(stderr,"--aug-%s-s: 0..3\n",scan_aug_names[i]); return 2; }
+        /* --aug-fourier-p P --aug-fourier-cut C (inkaug 11-27, scan_augment.h SA_FOURIER): the 3-D DFT amplitude below C cycles per voxel
+           scaled at random, phase and the band above C kept; the device runs it (the CPU op is the test reference: P^3 K double MACs) */
+        sc.scan.fourier_cut=(float)opt_atof("--aug-fourier-cut",opt(argc,argv,"--aug-fourier-cut","0.03"));
+        if (!(sc.scan.fourier_cut>0 && sc.scan.fourier_cut<.25f)) { fprintf(stderr,"--aug-fourier-cut: cycles per voxel in (0, 0.25)\n"); return 2; }
+        if (sc.scan.p[SA_FOURIER]>0) {
+            const double cI=sc.scan.fourier_cut*(double)sc.P;
+            if (cI<1) { fprintf(stderr,"--aug-fourier-cut %g at P %d: no frequency below the cut (cut P >= 1)\n",sc.scan.fourier_cut,sc.P); return 2; }
+            if (cI>SA_FOURIER_KMAX+1) UFSM_DEFAULTED("--aug-fourier-cut %g at P %d: the band capped at %d cycles per window (%.4f cycles per voxel)",sc.scan.fourier_cut,sc.P,SA_FOURIER_KMAX+1,(SA_FOURIER_KMAX+1.0)/sc.P);
+            const int K=(int)floor(fmin(cI,SA_FOURIER_KMAX+1.0))<SA_FOURIER_KMAX?(int)floor(fmin(cI,SA_FOURIER_KMAX+1.0)):SA_FOURIER_KMAX;
+            nn_aug_fourier_reserve(sc.P,K);
+            fprintf(stderr,"aug: fourier p %.3g, the amplitude below %.4f cycles per voxel (%d of %d per axis), phase kept\n",sc.scan.p[SA_FOURIER],sc.scan.fourier_cut,K,sc.P);
+        }
     }
     sc.affine_p=(float)optd(argc,argv,"--aug-affine-p",sc.affine_p);
     sc.affine_aniso=(float)optd(argc,argv,"--aug-aniso",sc.affine_aniso);
@@ -5091,7 +5104,11 @@ int cmd_train(int argc, char **argv) {
                         "(use a smaller --P, fewer GPUs, or UFSM_MG_HEADROOM_GB)\n", fmin / 1e9, ng, mg_head / 1e9, (minc >= 0 ? min_need : need) / 1e9);
                 return 2;
             }
-            if (pick < 0) { pick = minc >= 0 ? minc : auto16 ? nc - 1 : 8; pick_hoff = minc >= 0 ? min_hoff : 1; fprintf(stderr, "memory: no mode fits %.2f GB free (smallest needs %.2f GB); trying %s\n", fmin / 1e9, (minc >= 0 ? min_need : need) / 1e9, cand[pick].what); }
+            if (pick < 0) {   /* (one GPU: try the smallest anyway, said as DEFAULTED, lead 2026-11-28: atlas P 768 needed 11.49 of 7.99 GB and OOMed in its first step) */
+                pick = minc >= 0 ? minc : auto16 ? nc - 1 : 8; pick_hoff = minc >= 0 ? min_hoff : 1;
+                UFSM_DEFAULTED("memory mode = %s: no mode fits %.2f GB free (smallest needs %.2f GB); trying it anyway (an out-of-memory stops the run: use a smaller --P)",
+                               cand[pick].what, fmin / 1e9, (minc >= 0 ? min_need : need) / 1e9);
+            }
             else {   /* the mode, its device bytes per level-0 voxel of the window and its PCIe traffic per step */
                 const size_t vox = (size_t)B * p3, upb = (size_t)B * (g_gpu_want && unet_input_converted() ? 1 : (size_t)g_xc) * p3 * xbytes()
                                    + (g_pack ? (size_t)B * p3 : (size_t)B * (g_tc + 1) * p3) + (g_gpu_want ? (size_t)B * NN_RAD_REC(g_Pw) : 0);
@@ -5906,11 +5923,19 @@ int cmd_train(int argc, char **argv) {
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     int prof = ufsm_env_on("UFSM_PROF");
-    if (g_ink_dev >= 0 && inkfly_gpu_budget_from_free) {   /* the on-the-fly ink's budget from what the plan left (the first step's lazy
-        buffers kept back: MIL, --val-P, --hs-tcache, when the ink shares a training card), not the fixed 1024 MiB (2026-11-20 FR1) */
+    /* the on-the-fly ink's budget from what the plan left, not the fixed 1024 MiB (2026-11-20 FR1), sized once the FIRST STEP has ended
+       (2026-11-28, atlas P 768 on card 0: sized here, before the loop, it took the free memory less 0.6 GB = 4.46 GB while the trainer's
+       first step still had to allocate a 0.96 GB gradient buffer; the sampler's ink chunks took the room and that cudaMalloc failed with
+       0.63 of 16.62 GB free). Until then the ink keeps the fixed budget the planner held free; after the first step: held + free - keep,
+       keep = 256 MB + the shares of the lazy buffers that may come later (MIL, --val-P, --hs-tcache) when the ink shares a training card.
+       A budget below the planned one prints DEFAULTED (UFSM_TEST_INKFLY_KEEP_MB: extra keep, tests) */
+    size_t ink_keep = 0, ink_planned = 0;
+    if (g_ink_dev >= 0 && inkfly_gpu_budget_from_free && inkfly_gpu_budget) {
         int same = 0; for (int g = 0; g < ng; g++) same |= nn_dev_phys(G[g].dev) == nn_dev_phys(g_ink_dev);
-        const size_t keep = ((size_t)256 << 20) + (same ? g_mil_reserve + g_val_reserve + g_tc_reserve : 0), b = inkfly_gpu_budget_from_free(keep);
-        if (b) fprintf(stderr, "memory: the on-the-fly ink's GPU budget %.2f GB on GPU %d (its free memory less %.2f GB kept)\n", b / 1e9, g_ink_dev, keep / 1e9);
+        const char *tk = getenv("UFSM_TEST_INKFLY_KEEP_MB");
+        ink_keep = ((size_t)256 << 20) + (same ? g_mil_reserve + g_val_reserve + g_tc_reserve : 0) + (tk && atol(tk) > 0 ? (size_t)atol(tk) << 20 : 0);
+        ink_planned = inkfly_gpu_budget();
+        fprintf(stderr, "memory: the on-the-fly ink's GPU budget stays at the planned %.2f GB on GPU %d until the first step's buffers exist\n", ink_planned / 1e9, g_ink_dev);
     }
     double t0 = now(), tlog = t0, wait = 0, gate = 0, acc_active = 0, acc_loss = 0, acc_bce = 0, acc_dice = 0, acc_g = 0; int nacc = 0;
     if (seconds) fprintf(stderr, "training budget %.1fs, time-based warmup %.1fs\n", seconds, warmup_seconds);
@@ -5931,6 +5956,13 @@ int cmd_train(int argc, char **argv) {
     train_unread_flags(argc, argv);
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */
+        if (step == step0 + 2 && ink_keep) {   /* (the ink's budget once the first step's buffers exist: see ink_keep above) */
+            const size_t b = inkfly_gpu_budget_from_free(ink_keep);
+            if (b) fprintf(stderr, "memory: the on-the-fly ink's GPU budget %.2f GB on GPU %d after the first step (its free memory less %.2f GB kept)\n", b / 1e9, g_ink_dev, ink_keep / 1e9);
+            if (b && b < ink_planned)
+                UFSM_DEFAULTED("inkfly budget = %.2f GB on GPU %d, below the planned %.2f GB: the trainer's first step left too little free (%.2f GB kept); chunks past it run on the CPU",
+                               b / 1e9, g_ink_dev, ink_planned / 1e9, ink_keep / 1e9);
+        }
         {   /* UFSM_CUPROF=A,B: cudaProfilerStart before step A, Stop after step B (nsys --capture-range=cudaProfilerApi: a steady-state window of a P 1024 run) */
             static int pa = -2, pb; if (pa == -2) { const char *e = getenv("UFSM_CUPROF"); pa = -1; if (e && sscanf(e, "%d,%d", &pa, &pb) != 2) pa = -1; }
             extern int cudaProfilerStart(void), cudaProfilerStop(void), cudaDeviceSynchronize(void);

@@ -346,6 +346,8 @@ typedef struct nn_aug_keep { void *ct, *rec; float *scal; const float *ntab; int
 size_t nn_aug_keep_rec_bytes(void);
 void nn_aug_keep_set(nn_aug_keep *k);
 void nn_aug_rewrite(const nn_aug_keep *k, const void *rad_d, int z0, int nz, void *ct16);
+void nn_aug_set_fourier(const void *four_h);   /* the calling thread's next nn_aug_ct(_z) windows' SA_FOURIER record (scan_augment.h scan_four; nullptr: none) */
+void nn_aug_fourier_reserve(int P, int K);   /* SA_FOURIER on (band half-size K at P): nn_aug_device_bytes includes its buffers (0: off) */
 /* split windows (one window's z halves on two GPUs): the collectives nn_aug_ct_z calls, both ranks at the same points (the shared plan
    decides them). xchg: with rank peer, send ns bytes from send_d and receive nr bytes into recv_d (device pointers; either size may be
    0: a one-way carry), complete on stream when it returns. sum: n device values (type 0 u64, 1 f64, 2 u32) summed in place across the
