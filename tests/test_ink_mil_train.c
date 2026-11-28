@@ -182,8 +182,18 @@ int main(int argc, char **argv) {
     CHECK(!sh("grep -q '^memory: the on-the-fly ink on training GPU 0 keeps 1.34 GB free' %s/e.log && grep -q '^gpudec: [0-9.]* GB of device buffers on GPU 0' %s/e.log "
               "&& grep -q '^memory: [0-9.]* GB free on the device after the CT decode buffers' %s/e.log && ! grep -q '^DEFAULTED' %s/e.log", d, d, d, d),
           "no ink reservation / CT decode buffer lines, or a DEFAULTED line (%s/e.log)", d);
-    CHECK(!sh("grep -q \"^memory: the on-the-fly ink's GPU budget [0-9.]* GB on GPU 0\" %s/d.log && ! grep -q '^DEFAULTED: inkfly' %s/d.log", d, d),
-          "the ink's budget was not sized from the free memory, or chunks fell to the CPU (%s/d.log)", d);
+    /* (2026-11-28 atlas P 768: sized before the loop, the budget took the room of the first step's lazy 0.96 GB gradient buffer and that
+       cudaMalloc failed) the planned budget until the first step has ended, then the free-memory one: the two lines in that order, the
+       sized one after step 1's log line (--log-every 1); a budget below the planned one says DEFAULTED */
+    CHECK(!sh("grep -q \"^memory: the on-the-fly ink's GPU budget stays at the planned [0-9.]* GB on GPU 0 until the first step\" %s/d.log "
+              "&& grep -q \"^memory: the on-the-fly ink's GPU budget [0-9.]* GB on GPU 0 after the first step\" %s/d.log && ! grep -q '^DEFAULTED: inkfly' %s/d.log", d, d, d),
+          "the ink's budget was not sized from the free memory after the first step, or chunks fell to the CPU (%s/d.log)", d);
+    CHECK(!sh("awk '/^step +1 / && !s {s = NR} /GPU budget [0-9.]* GB on GPU 0 after the first step/ && !b {b = NR} "
+              "/^memory: the on-the-fly ink.s GPU budget stays at the planned/ && !p {p = NR} END {exit !(p && s && b && p < s && s < b)}' %s/d.log", d),
+          "the ink's budget lines are not planned -> step 1 -> sized (%s/d.log)", d);
+    CHECK(!sh("UFSM_TEST_INKFLY_KEEP_MB=1000000 %s train %s/fx/sources-mil.json --out %s/k --steps 2 --ink-mil 1 --ink-mil-mode 0 %s > %s/k.log 2>&1", U, d, d, common, d),
+          "train with a keep larger than the card (%s/k.log)", d);
+    CHECK(!sh("grep -q '^DEFAULTED: inkfly budget = [0-9.]* GB on GPU 0, below the planned' %s/k.log", d), "a budget below the planned one printed no DEFAULTED (%s/k.log)", d);
     /* the loss bookkeeping: lr 0, same seed: the step-1 loss of --ink-mil 1 = that of --ink-mil 0 + the mil term */
     CHECK(!sh("UFSM_GRAD_MX8=1 %s train %s/fx/sources-mil.json --out %s/b1 --steps 1 --lr 0 --muon-lr 0 --ink-mil 1 --ink-mil-mode 0 %s > %s/b1.log 2>&1", U, d, d, common, d), "b1");
     CHECK(!sh("UFSM_GRAD_MX8=1 %s train %s/fx/sources-mil.json --out %s/b0 --steps 1 --lr 0 --muon-lr 0 %s > %s/b0.log 2>&1", U, d, d, common, d), "b0");

@@ -5869,11 +5869,19 @@ int cmd_train(int argc, char **argv) {
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     int prof = ufsm_env_on("UFSM_PROF");
-    if (g_ink_dev >= 0 && inkfly_gpu_budget_from_free) {   /* the on-the-fly ink's budget from what the plan left (the first step's lazy
-        buffers kept back: MIL, --val-P, --hs-tcache, when the ink shares a training card), not the fixed 1024 MiB (2026-11-20 FR1) */
+    /* the on-the-fly ink's budget from what the plan left, not the fixed 1024 MiB (2026-11-20 FR1), sized once the FIRST STEP has ended
+       (2026-11-28, atlas P 768 on card 0: sized here, before the loop, it took the free memory less 0.6 GB = 4.46 GB while the trainer's
+       first step still had to allocate a 0.96 GB gradient buffer; the sampler's ink chunks took the room and that cudaMalloc failed with
+       0.63 of 16.62 GB free). Until then the ink keeps the fixed budget the planner held free; after the first step: held + free - keep,
+       keep = 256 MB + the shares of the lazy buffers that may come later (MIL, --val-P, --hs-tcache) when the ink shares a training card.
+       A budget below the planned one prints DEFAULTED (UFSM_TEST_INKFLY_KEEP_MB: extra keep, tests) */
+    size_t ink_keep = 0, ink_planned = 0;
+    if (g_ink_dev >= 0 && inkfly_gpu_budget_from_free && inkfly_gpu_budget) {
         int same = 0; for (int g = 0; g < ng; g++) same |= nn_dev_phys(G[g].dev) == nn_dev_phys(g_ink_dev);
-        const size_t keep = ((size_t)256 << 20) + (same ? g_mil_reserve + g_val_reserve + g_tc_reserve : 0), b = inkfly_gpu_budget_from_free(keep);
-        if (b) fprintf(stderr, "memory: the on-the-fly ink's GPU budget %.2f GB on GPU %d (its free memory less %.2f GB kept)\n", b / 1e9, g_ink_dev, keep / 1e9);
+        const char *tk = getenv("UFSM_TEST_INKFLY_KEEP_MB");
+        ink_keep = ((size_t)256 << 20) + (same ? g_mil_reserve + g_val_reserve + g_tc_reserve : 0) + (tk && atol(tk) > 0 ? (size_t)atol(tk) << 20 : 0);
+        ink_planned = inkfly_gpu_budget();
+        fprintf(stderr, "memory: the on-the-fly ink's GPU budget stays at the planned %.2f GB on GPU %d until the first step's buffers exist\n", ink_planned / 1e9, g_ink_dev);
     }
     double t0 = now(), tlog = t0, wait = 0, gate = 0, acc_active = 0, acc_loss = 0, acc_bce = 0, acc_dice = 0, acc_g = 0; int nacc = 0;
     if (seconds) fprintf(stderr, "training budget %.1fs, time-based warmup %.1fs\n", seconds, warmup_seconds);
@@ -5894,6 +5902,13 @@ int cmd_train(int argc, char **argv) {
     train_unread_flags(argc, argv);
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */
+        if (step == step0 + 2 && ink_keep) {   /* (the ink's budget once the first step's buffers exist: see ink_keep above) */
+            const size_t b = inkfly_gpu_budget_from_free(ink_keep);
+            if (b) fprintf(stderr, "memory: the on-the-fly ink's GPU budget %.2f GB on GPU %d after the first step (its free memory less %.2f GB kept)\n", b / 1e9, g_ink_dev, ink_keep / 1e9);
+            if (b && b < ink_planned)
+                UFSM_DEFAULTED("inkfly budget = %.2f GB on GPU %d, below the planned %.2f GB: the trainer's first step left too little free (%.2f GB kept); chunks past it run on the CPU",
+                               b / 1e9, g_ink_dev, ink_planned / 1e9, ink_keep / 1e9);
+        }
         {   /* UFSM_CUPROF=A,B: cudaProfilerStart before step A, Stop after step B (nsys --capture-range=cudaProfilerApi: a steady-state window of a P 1024 run) */
             static int pa = -2, pb; if (pa == -2) { const char *e = getenv("UFSM_CUPROF"); pa = -1; if (e && sscanf(e, "%d,%d", &pa, &pb) != 2) pa = -1; }
             extern int cudaProfilerStart(void), cudaProfilerStop(void), cudaDeviceSynchronize(void);
