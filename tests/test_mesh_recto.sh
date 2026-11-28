@@ -16,4 +16,13 @@ cat > recto.json <<J
 J
 UFSM_MESHCODES_CPU=1 "$T" recto.json "$P/st0" 2.4 1 3 > t.log 2>&1 || { echo "FAIL: test_mesh_recto ($D/t.log)"; tail -6 t.log; exit 1; }
 grep -E 'windows|voxels' t.log | tail -2
+# "neg" (atlas verso sources): the first mesh positive, the others the negatives' band (0, or 255 where both)
+mkdir -p m1 m2; set -- $M; cp -r "$1" m1/; shift; for k in "$@"; do cp -r "$k" m2/; done
+"$U" raster st1 --shape 256,320,320 --um 2.4 --level 0 --binary 0 --levels 1 --threads 4 --shard 128 --value q.tif m1/*.tifxyz > r1.log 2>&1 || { echo "FAIL: raster m1 ($D/r1.log)"; exit 1; }
+"$U" raster st2 --shape 256,320,320 --um 2.4 --level 0 --binary 0 --levels 1 --threads 4 --shard 128 --value q.tif m2/*.tifxyz > r2.log 2>&1 || { echo "FAIL: raster m2 ($D/r2.log)"; exit 1; }
+cat > neg.json <<J
+{"sources": [{"name": "verso", "root": "$P", "ct": "ct", "um": 2.4, "radial_sign": -1, "targets": {"recto": {"onfly": {"meshes": {"dir": "$P/m1", "value": "q.tif"}, "neg": {"dir": "$P/m2"}, "thick": 1, "known": 3}}}}]}
+J
+UFSM_MESHCODES_CPU=1 "$T" neg.json "$P/st1" 2.4 1 3 "$P/st2" 2.4 > tn.log 2>&1 || { echo "FAIL: test_mesh_recto neg ($D/tn.log)"; tail -6 tn.log; exit 1; }
+grep -E 'windows|voxels' tn.log | tail -2
 echo "test_mesh_recto: OK"

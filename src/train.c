@@ -143,7 +143,7 @@ typedef struct {
     void *lgc, *latgc; float *fpart;          /* g_lat_hs: a slab's cell logits (hs_z / 4 + 2 planes); the finished planes' 16-bit gradient for unet_head_bwd_z (latg / latgl: rolling, the same planes) */
     void *hs_lg; double *hs_ds; float hs_dice; int hs_z, hs_P, hs_train;   /* head slabs (g_head_slab): fp16 logits of one slab, loss sums, recto dice, planes per slab, window width, a training pass (the backward follows) */
     int64_t cornb[2][3]; int lvlb[2];   /* level-0 corner / level of the batch in each buffer (verso dump) */
-    int srcb[2], last;           /* the batch's source in each buffer (-1 unknown); the buffer of the last training step's batch (diagnostics) */
+    int srcb[2], rflip[2], last;   /* the batch's source in each buffer (-1 unknown); rflip: its direction input already reversed (a "radial_sign" -1 source, reset by the uploads); the buffer of the last training step's batch (diagnostics) */
     uint8_t *vsoft, *vanch;      /* --verso-ridge: the soft teacher output of the window; --verso-anchor ridge target */
     uint8_t *vmask, *vw; float *vscratch, vout[3]; double verso_loss;   /* verso loss: own mask (every owned voxel), weight byte, scratch, parts */
     float *teacher;              /* --verso frozen teacher: the starting weights, read by the verso target forward */
@@ -1139,7 +1139,7 @@ static void upload(gpu_state *d, const batch *b, int B, int P) {
     d->sheet=b->sheet?b->sheet[0]:nullptr;
     d->um = d->umb[d->cur] = b->um ? b->um[0] : 0.f; d->umd = d->umdb[d->cur] = batch_umd(b, d->um); d->skthr[d->cur] = skip_thr_of(b);
     if (b->corner && b->level) { memcpy(d->cornb[d->cur], b->corner[0], sizeof d->cornb[0]); d->lvlb[d->cur] = b->level[0]; }   /* validation copies carry none */
-    d->srcb[d->cur] = b->src ? b->src[0] : -1; mil_take(d, b, d->cur, 0);
+    d->srcb[d->cur] = b->src ? b->src[0] : -1; d->rflip[d->cur] = 0; mil_take(d, b, d->cur, 0);
     axr_take(d, b, d->cur, B, P); if (g_restore || (d->side >= 0 && !g_split_top)) d->axv[d->cur] = 0; axr_set(d, d->cur); chain_take(d, b, d->cur, B); view_take(d, b, d->cur, B, 0);
     if (g_restore) { restore_upload(d, b, d->cur, B, P, 0); return; }
     if (d->side >= 0 && !g_lsplit) { upload_slab(d, b, d->cur, B, P, 0); return; }
@@ -1177,7 +1177,7 @@ static void upload_async(gpu_state *d, const batch *b, int i, int B, int P) {
     d->sheet=b->sheet?b->sheet[0]:nullptr;
     d->umb[i] = b->um ? b->um[0] : 0.f; d->umdb[i] = batch_umd(b, d->umb[i]); d->skthr[i] = skip_thr_of(b);
     if (b->corner && b->level) { memcpy(d->cornb[i], b->corner[0], sizeof d->cornb[0]); d->lvlb[i] = b->level[0]; }
-    d->srcb[i] = b->src ? b->src[0] : -1; mil_take(d, b, i, 1);
+    d->srcb[i] = b->src ? b->src[0] : -1; d->rflip[i] = 0; mil_take(d, b, i, 1);
     axr_take(d, b, i, B, P); if (g_restore || (d->side >= 0 && !g_split_top)) d->axv[i] = 0; chain_take(d, b, i, B); view_take(d, b, i, B, 1);
     size_t p3 = (size_t)g_Pz * P * P;
     if (d->upsplit) {   /* the head now, after the backward's last read of X2 and the records; the tail with upload_tail */
@@ -2498,6 +2498,15 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
     if (unet_cfg_of(d->u)->scale_cond) { if (g_papyrus) unet_set_cond(d->u, d->um); else unet_set_scale(d->u, d->um); }   /* B == 1 (checked at
                                                                                                     startup); papyrus: um is the cutoff code */
     if (g_verso_on) verso_target(d, xs);
+    {   /* a "radial_sign": -1 source (atlas verso labels, 2026-11-28): its window trains with the direction reversed (channels 1..3; B 1) */
+        const int si = d->srcb[d->cur];
+        if (g_S && si >= 0 && si < g_S->n && g_S->src[si].radial_sign < 0 && !d->rflip[d->cur]) {
+            d->rflip[d->cur] = 1;
+            if (B != 1 || g_xc < 4 || g_verso_on) { fprintf(stderr, "radial_sign -1 sources need B 1, the direction input (4 channels) and no --verso\n"); abort(); }
+            const size_t l3 = (size_t)xs.d * xs.h * xs.w; const int h16 = g_xfmt != 0;
+            nn_flip_sign((uint8_t *)d->x + l3 * (h16 ? 2 : 4), 3 * l3, h16);
+        }
+    }
     const int q = P / g_hdiv, hm = unet_hr_mode(g_half);
     const shape5 hs = {B, g_cout, q, q, q};   /* --half-res: the network's grid, the full-resolution output channels */
     mem_pre(d, B, train);
