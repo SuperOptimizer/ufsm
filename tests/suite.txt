@@ -230,6 +230,8 @@ test_ink_splat~ckey                            | gpu          |    10 | UFSM_DCA
 test_ink_pool                                  |              |     3 | ./$B/test_ink_pool $TMPDIR/ink_pool
 test_ink_audit                                 |              |     3 | ./$B/test_ink_audit
 test_ink_mil                                   | gpu          |     2 | ./$B/test_ink_mil
+test_ink_pu                                    | gpu          |     2 | ./$B/test_ink_pu
+test_ink_pu_ref                                | gpu          |     4 | python3 tests/test_ink_pu_ref.py $B
 test_xmx                                       | gpu          |     3 | ./$B/test_xmx
 test_xmx~ig                                    | gpu          |     8 | XMX_IGTEST=1 ./$B/test_xmx
 test_xtsf                                      | gpu          |     2 | ./$B/test_xtsf

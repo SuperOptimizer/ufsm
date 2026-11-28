@@ -157,7 +157,7 @@ typedef struct {
     uint8_t *bandb[2], *band;    /* task band_affinity: band per voxel (double-buffered like t / m), current */
     uint8_t *sideb[2], *sdb, *sidet, *sidem, *sidew; float *sscratch, sout[5]; double side_loss;   /* --side: SIDE_* / PHASE_* labels, loss target / mask / weight */
     float *aff_fin, aff_out[48]; double aff_loss;
-    uint8_t *pmb[2], *pm, *nt, *nm, *nw; float *iscratch, *nscratch, iout[3], nout[15]; double ink_loss, norm_loss, norm_raw;
+    uint8_t *pmb[2], *pm, *nt, *nm, *nw; float *iscratch, *nscratch, iout[3], nout[15]; double ink_loss, norm_loss, norm_raw; double *puacc; float *pucoef; void *pulg; size_t pulg_n; double pu_loss, pu_clamp, pu_act;   /* --ink-loss brier-nnpu: the window's sums, coefficients, a logit copy, the fetched loss / clamp / active flag */
     double *dvacc, dv_h[4], dv_loss; void *dvaf;   /* --density-nll: the window's sums (nn_dvar_stats), their host copy, the weighted loss; the mean factors of a slab (--density-nll-mean) */
     float *cnt_acc, *cnt_seg, *cnt_out, cnt_h[21]; unsigned *cnt_nv; uint64_t cnt_step; double count_loss;   /* --count-lambda */   /* task unwrap: papyrus mask (ink loss), normal / density targets, mask, weights; scratch and parts of the ink and normal losses */
     uint8_t *w4b[2], *wcb[2], *w4, *wc; double *w4ds; float *w4fin, w4h[8]; double w4_loss;   /* --task unwrap2: winding mod 4 and its component per voxel (double-buffered), loss sums, scratch, host parts */
@@ -367,6 +367,7 @@ static int g_mil, g_mil_mode = 1, g_mil_stride = 2, g_mil_max = 65536; static fl
    voxel target's unknowns), BCE of the pooled ink logit along the normal over +-R window voxels at step (tau 0: max; > 0: tau log mean exp), the mean
    over the window's rays x L x the source's ink weight; at most --ink-mil-max rays a window (the device buffers; the backward's sort ~300 B per sample) */
 static int g_ink_air;   /* --ink-air S (--ink-head, needs the --rv papyrus plane): unlabelled air voxels on the S-voxel window lattice -> ink 0 targets (nn_ink_air) */
+static int g_inkpu; static float g_inkpu_bce; static nn_inkpu_cfg g_pucfg;   /* mgpu: config. --ink-loss brier-nnpu (nn_inkpu.cu, DESIGN 2026-11-28): the PU loss on the ink head's voxels + --ink-pu-bce W x the BCE */
 static int g_inkneg_R, g_inkneg_from, g_inkneg_on; static float g_inkneg_thr;   /* mgpu: config (g_inkneg_on: set by the main loop before each step's GPU threads, as g_ptrunc_on). --ink-neg-guard R / --ink-neg-gate T [--ink-neg-from STEP]: unlabelled-is-unknown for the ink negatives (nn_ink_neg), training passes from STEP */
 static float g_ink_smooth;   /* --ink-smooth EPS (--ink-head): label smoothing of the ink BCE target, t (1 - eps) + eps / 2 (villa: 0.1) */
 static int g_unwrap, g_norm_ch, g_norm_s = 4; static float g_ink_lambda = 1.f, g_ink_dice = 0.f, g_norm_lambda = 1.f, g_dens_lambda = 1.f, g_dens_scale = 32.f;   /* --density-lambda: the density channel's BCE weight (default --normal-lambda) */
@@ -1509,7 +1510,7 @@ static int g_hgs_on = -1;   /* mgpu: env */
 static int hgs_choose(gpu_state *d, int nmil) {
     if (g_hgs_on < 0) g_hgs_on = !getenv("UFSM_HGSCALE") || ufsm_env_on("UFSM_HGSCALE");
     if (!g_hgs_on || !d->hs_train || !d->hgsd || !nn_get_loss_grad_h16() || !g_unwrap2 || !g_side || (g_lat && !g_lat_hs) || g_pg_lambda > 0 || g_topo_lambda > 0 || g_fibn
-        || g_single || unet_l0_3buf(d->u)) return 0;   /* (--single: no side / normal / winding fins to bound; three level-0 buffers: the head's backward is
+        || g_single || g_inkpu || unet_l0_3buf(d->u)) return 0;   /* (--single: no side / normal / winding fins to bound; three level-0 buffers: the head's backward is
                                                      unet's whole GN-recomputing one, which does not divide a plane scale out) */
     const int si = d->srcb[d->cur];
     float pw, rw; int u7; nn_loss_cfg_get(&pw, &rw, &u7);
@@ -1632,6 +1633,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
     const int hz = hsg > 0 && pass && d->hs_train && g_lat_hs && (d->hsz_pass++ % hsg) == 0;
     if (hz) nn_zero(d->hsz, 15 * sizeof(unsigned long long));
     if (!pass && nmil) { nn_zero(d->milacc, (size_t)nmil * d->mil_k * sizeof(float)); nn_zero(d->milloss, sizeof(double)); }
+    if (!pass && g_inkpu) nn_zero(d->puacc, 7 * sizeof(double));   /* --ink-loss brier-nnpu: the window's class sums */
     const int dgt = dgap_thr(d->um);   /* --density-min-gap-um: this window's dropped density codes (0: none) */
     if (!pass && g_dvn) nn_zero(d->dvacc, 4 * sizeof(double));
     if (!pass && g_topo_lambda > 0) { nn_zero(d->topo_ds, 8 * sizeof(double)); d->topo_off = d->hs_train ? (d->topo_win++ * 2654435761u) >> 7 : 0u; }   /* (a training window's lattice offset, the same in both passes; validation: 0) */
@@ -1846,7 +1848,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
                 nn_loss_stats_acc(LGC(1), d->t + l3 + vb, d->pm + vb, d->w + 1, one, d->hs_ds + 5);
             } else if (!g_single) nn_wind4_stats(LGC(g_w4_ch), LGC(g_w4_ch + 1), w4 + vb, wc + vb, d->sidem, ns, d->w4ds);
             FT("  s wind4 stats");
-            if (g_ink2) { nn_ink_targets_smooth(ink + vb, ns, d->inkt, d->inkm, g_ink_smooth); if (g_ink_air && pap) nn_ink_air(pap + vb, ns, z0 + mil_zoff(d), H, W, g_ink_air, g_ink_smooth, d->inkt, d->inkm); if (g_inkneg_on && d->hs_train) nn_ink_neg(ink, vb, ns, D, H, W, g_inkneg_R, LGC(g_ink2_ch), g_inkneg_thr, d->inkm, 0); hs_clip(d, pass, d->inkm, z0, z1, hw); if (src_surf_only(si)) nn_zero(d->inkm, ns); nn_loss_stats_acc_e(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, d->hs_ds + 5, d->hs_ent + HE_INK); }
+            if (g_ink2) { nn_ink_targets_smooth(ink + vb, ns, d->inkt, d->inkm, g_ink_smooth); if (g_ink_air && pap) nn_ink_air(pap + vb, ns, z0 + mil_zoff(d), H, W, g_ink_air, g_ink_smooth, d->inkt, d->inkm); if (g_inkneg_on && d->hs_train) nn_ink_neg(ink, vb, ns, D, H, W, g_inkneg_R, LGC(g_ink2_ch), g_inkneg_thr, d->inkm, 0); hs_clip(d, pass, d->inkm, z0, z1, hw); if (src_surf_only(si)) nn_zero(d->inkm, ns); nn_loss_stats_acc_e(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, d->hs_ds + 5, d->hs_ent + HE_INK); if (g_inkpu) nn_inkpu_stats(LGC(g_ink2_ch), ink + vb, d->inkm, ns, g_pucfg.ylo, g_pucfg.yhi, d->puacc); }
             int mz0, mnz; size_t mbo;
             if (nmil && mil_clip(d, 0, z0, nz, hw, &mz0, &mnz, &mbo) && ink_mil_fwd_slab(LGC(g_ink2_ch) + mbo, 0, mz0, mnz, MD, H, W, mrays, nmil, g_mil_R, g_mil_step, d->milacc, nullptr)) { fprintf(stderr, "ink mil: fwd_slab failed\n"); exit(1); }   /* (the logits: fp16) */   /* --ink-head (the recto / ink v1 slots are free) */
             if (mck) { _Float16 *h = malloc(ns * 2); nn_sync(); nn_d2h(h, LGC(g_ink2_ch), ns * 2); for (size_t q = 0; q < ns; q++) mlg[vb + q] = (float)h[q]; free(h); nn_d2h(mink + vb, ink + vb, ns); }   /* (+ the ink target plane the loss reads) */
@@ -1884,6 +1886,17 @@ static void head_slab_pass(gpu_state *d, int pass) {
             hs_clip(d, pass, d->inkm, z0, z1, hw);
             if (src_surf_only(si)) nn_zero(d->inkm, ns);   /* (a surf_only source: the teacher pixels train the surface head only; no known ink voxel) */
             const float iw = g_ink_lambda * (si >= 0 && g_S && si < g_S->n ? (float)g_S->src[si].ink_weight : 1.f) * src_head_w(si, SH_INK);
+            if (g_inkpu) {   /* --ink-loss brier-nnpu: W x the BCE (+ dice) and the PU gradient, from the logits before the BCE overwrites them */
+                if (!nn_get_loss_grad_h16()) { fprintf(stderr, "--ink-loss brier-nnpu: needs the 16-bit loss gradients of the head slabs\n"); exit(1); }
+                const int bf = !nn_get_f16(); const float mul = iw * nn_get_grad_scale();
+                if (g_inkpu_bce > 0) {
+                    if (d->pulg_n < ns * 2) { nn_free(d->pulg); d->pulg = nn_malloc_try(ns * 2); d->pulg_n = d->pulg ? ns * 2 : 0;
+                        if (!d->pulg) { fprintf(stderr, "--ink-loss brier-nnpu: no device memory for the slab's logit copy (%zu bytes)\n", ns * 2); exit(1); } }
+                    nn_d2d_async(d->pulg, LGC(g_ink2_ch), ns * 2);
+                    nn_loss_grad_only_s(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, g_ink_dice, LGC(g_ink2_ch), d->iscratch, iw * g_inkpu_bce);
+                    nn_inkpu_grad(d->pulg, bf, ink + vb, d->inkm, ns, d->pucoef, g_pucfg.ylo, g_pucfg.yhi, mul, 1, LGC(g_ink2_ch));
+                } else nn_inkpu_grad(LGC(g_ink2_ch), bf, ink + vb, d->inkm, ns, d->pucoef, g_pucfg.ylo, g_pucfg.yhi, mul, 0, LGC(g_ink2_ch));   /* (in place) */
+            } else
             nn_loss_grad_only_s(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, g_ink_dice, LGC(g_ink2_ch), d->iscratch, iw);   /* (--ink-dice: + w x the soft dice of the window's known voxels; x iw in the kernel) */
             uint16_t *mgb = mck && nn_get_loss_grad_h16() ? malloc(ns * 2) : nullptr; if (mgb) { nn_sync(); nn_d2h(mgb, LGC(g_ink2_ch), ns * 2); }
             int mz0, mnz; size_t mbo;
@@ -2021,6 +2034,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
         if (!g_single) { nn_loss_stats_fin_w(d->hs_ds + 10, d->sidew, w2, d->sscratch, WWS(WW_SIDE));
                          nn_loss_stats_fin_w(d->hs_ds + 20, d->nw, w7, d->nscratch, WWS(WW_NORM)); }
 #undef WWS
+        if (g_inkpu) nn_inkpu_fin(d->puacc, &g_pucfg, d->pucoef);   /* --ink-loss brier-nnpu: the window's PU coefficients and loss (device) */
         d->hgs_on = ssl_skip ? 0 : hgs_choose(d, nmil);   /* (after every finalisation it reads, the window weights included: the bound reads the weighted fins; before the MIL fin, which bakes the scale into its accumulator) */
         if (nmil) {   /* the MIL loss: the mean over the window's rays x lambda x the source's ink weight; the gradient in the 16-bit storage's scale (training) */
             const float iw = g_mil_lambda * (si >= 0 && g_S && si < g_S->n ? (float)g_S->src[si].ink_weight : 1.f) * src_head_w(si, SH_INK) / nmil
@@ -2844,6 +2858,7 @@ static double fetch_loss(gpu_state *d, int B, int P, float dice_w, float *out) {
         } else {
             d->iout[0] = d->iout[1] = d->iout[2] = 0; nn_d2h(d->w4h, d->w4fin, 8 * sizeof(float));
             if (g_ink2) { nn_loss_fetch(d->iscratch, (shape5){1, 1, 1, 1, 1}, d->iout); d->ink_loss = g_ink_lambda * (d->iout[0] + g_ink_dice * d->iout[1]); }
+            if (g_inkpu) { float c[8]; nn_d2h(c, d->pucoef, sizeof c); d->pu_loss = c[4]; d->pu_clamp = c[5]; d->pu_act = c[7]; }   /* --ink-loss brier-nnpu (logged; not in the step loss) */
             d->mil_loss = d->mil_raw = 0;
             if (d->mil_n) { double s = 0; nn_d2h(&s, d->milloss, sizeof s); float hs = 1.f; if (d->mil_hs) nn_d2h(&hs, d->hgsd + 2, sizeof hs);
                 d->mil_loss = s / (d->mil_gs * hs); d->mil_raw = s / (d->mil_den * hs); }   /* --ink-mil */   /* (--ink-head: the logged loss at lambda, not the source weight) */
@@ -3259,6 +3274,21 @@ int cmd_train(int argc, char **argv) {
             }
         }
         g_ink_lambda = (float)atof(opt(argc,argv,"--ink-lambda","1")); g_ink_dice = (float)atof(opt(argc,argv,"--ink-dice","0"));
+        {   const char *il = opt(argc, argv, "--ink-loss", "bce");
+            g_inkpu = !strcmp(il, "brier-nnpu");
+            if (!g_inkpu && strcmp(il, "bce")) { fprintf(stderr, "--ink-loss bce | brier-nnpu\n"); return 2; }
+            g_pucfg = (nn_inkpu_cfg){.alpha = (float)atof(opt(argc,argv,"--ink-pu-alpha","7")), .rho = (float)atof(opt(argc,argv,"--ink-pu-rho","0.96")),
+                .ylo = (float)atof(opt(argc,argv,"--ink-pu-ylo","0.25")), .yhi = (float)atof(opt(argc,argv,"--ink-pu-yhi","0.82")),
+                .w_blank = (float)atof(opt(argc,argv,"--ink-pu-wblank","0.1666667")), .min_pos = (float)atof(opt(argc,argv,"--ink-pu-min-pos","30")),
+                .min_u = (float)atof(opt(argc,argv,"--ink-pu-min-u","50")), .cap_u = 0.55f, .cap_tot = 0.65f};   /* (ScribblePU's defaults; caps fixed as theirs) */
+            g_inkpu_bce = (float)atof(opt(argc,argv,"--ink-pu-bce","0"));
+            if (g_inkpu && (!g_unwrap2 || !g_ink2 || strcmp(opt(argc,argv,"--split","0"),"0") || !(g_pucfg.alpha > 0) || !(g_pucfg.rho > 0) || !(g_pucfg.ylo >= 0 && g_pucfg.ylo < g_pucfg.yhi && g_pucfg.yhi <= 1)
+                            || !(g_pucfg.w_blank >= 0 && g_pucfg.w_blank < 1) || !(g_inkpu_bce >= 0))) {
+                fprintf(stderr, "--ink-loss brier-nnpu: with --task unwrap2 --ink-head 1, no --split; --ink-pu-alpha > 0, --ink-pu-rho > 0, 0 <= --ink-pu-ylo < --ink-pu-yhi <= 1, 0 <= --ink-pu-wblank < 1, --ink-pu-bce >= 0\n"); return 2; }
+            if (!g_inkpu && (opt(argc,argv,"--ink-pu-alpha",nullptr) || opt(argc,argv,"--ink-pu-bce",nullptr))) { fprintf(stderr, "--ink-pu-*: only with --ink-loss brier-nnpu\n"); return 2; }
+            if (g_inkpu) fprintf(stderr, "ink loss: brier-nnpu (alpha %g rho %g, y_lo %g y_hi %g, w_blank %g; P = labels >= 127, U = the other known voxels, blank = the --ink-air lattice) + %g x BCE\n",
+                                 g_pucfg.alpha, g_pucfg.rho, g_pucfg.ylo, g_pucfg.yhi, g_pucfg.w_blank, g_inkpu_bce);
+        }
         g_inkneg_R = atoi(opt(argc,argv,"--ink-neg-guard","0")); g_inkneg_thr = (float)atof(opt(argc,argv,"--ink-neg-gate","0")); g_inkneg_from = atoi(opt(argc,argv,"--ink-neg-from","0"));
         if (g_inkneg_R < 0 || g_inkneg_R > 8 || !(g_inkneg_thr >= 0 && g_inkneg_thr < 1) || g_inkneg_from < 0 || ((g_inkneg_R || g_inkneg_thr > 0) && (!g_unwrap2 || !g_ink2))) {
             fprintf(stderr, "--ink-neg-guard R (0..8 voxels), --ink-neg-gate T (0: off, else 0 < T < 1), --ink-neg-from STEP >= 0: with --task unwrap2 --ink-head 1\n"); return 2; }
@@ -5313,6 +5343,7 @@ int cmd_train(int argc, char **argv) {
             }
             d->nw = nn_malloc(7); static const uint8_t seven_w[7] = {1, 1, 1, 1, 1, 1, 1}; nn_h2d(d->nw, seven_w, 7);
             d->iscratch = nn_malloc(nn_loss_scratch((shape5){1, 1, g_Pz, P, P}) + 64);
+            if (g_inkpu) { d->puacc = nn_malloc(7 * sizeof(double)); d->pucoef = nn_malloc(8 * sizeof(float)); }   /* --ink-loss brier-nnpu: the window's sums, coefficients */
             if (g_mil) {   /* --ink-mil: the rays of both buffers, the per-sample accumulator, the loss (the backward's sort buffers: inkmil's own, in mil_bytes) */
                 d->mil_k = ink_mil_samples(g_mil_R, g_mil_step);
                 d->milr[0] = nn_malloc((size_t)g_mil_max * sizeof(inkray)); d->milr[1] = nn_malloc((size_t)g_mil_max * sizeof(inkray));   /* (two buffers in every mode, lean too: see mil_take) */
@@ -5902,7 +5933,7 @@ int cmd_train(int argc, char **argv) {
     double acc_siden = 0, acc_normn = 0, acc_w4n = 0;   /* windows that carry side / phase, normal, wind4 labels (their loss > 0): the logged means are over them, as ink / fib */
     double acc_fh[2] = {0}, acc_fhn = 0;   /* --fib-head: mask / direction bce sums, windows with known fibre labels */
     double acc_kl[8] = {0}, acc_kln[8] = {0};   /* head slabs: the KL (bce - the targets' entropy) of phase / side, rv, normal, wind4, ink, fibre, fibre direction; [7] the phase angle error */
-    double *viks = nullptr; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
+    double *viks = nullptr; double acc_pu = 0, acc_pun = 0, acc_puc = 0; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
     train_unread_flags(argc, argv);
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */
@@ -6319,6 +6350,7 @@ int cmd_train(int argc, char **argv) {
         if (step_ok) {
         if (g_unwrap) { acc_ink += G[0].iout[0]; if (G[0].norm_raw > 0) { acc_norm += G[0].norm_raw; acc_normn += 1; } }   /* (labels present: the unweighted loss, also under --norm-lambda 0) */
         if (g_mil && G[0].mil_n) { acc_mil += G[0].mil_raw; acc_miln += 1; acc_milr += G[0].mil_n; }
+        if (g_inkpu && G[0].pu_act > 0) { acc_pu += G[0].pu_loss; acc_pun += 1; acc_puc += G[0].pu_clamp; }
         isf_resolve(&G[0]);
         if (G[0].isf_on) { acc_isfw += 1; acc_isff += G[0].isf_frac; acc_isfb += G[0].isf_bms; acc_isfs += G[0].isf_stp; if (G[0].isf_l >= 0 && G[0].isf_teach) { acc_isft += G[0].isf_l; acc_isftn += 1; }   /* (S3: the teacher windows' BCE apart from the human ones') */
             else { if (G[0].isf_l >= 0) { acc_isf += G[0].isf_l; acc_isfn += 1; } if (G[0].isf_auc >= 0) { acc_isfa += G[0].isf_auc; acc_isfan += 1; } } G[0].isf_l = G[0].isf_auc = -1; G[0].isf_frac = 0; }
@@ -6563,6 +6595,7 @@ int cmd_train(int argc, char **argv) {
                                                                      acc_topn > 0 ? acc_tope / acc_topn : 0.0, acc_topn > 0 ? acc_topd / acc_topn : 0.0, 100.0 * acc_topn / nok); acc_topo = acc_tope = acc_topd = acc_topn = 0; }
             if (g_fibn) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " fibn %.4f (%.0f%% of windows, %.0f vox)", acc_fibn > 0 ? acc_fib / acc_fibn : 0.0, 100.0 * acc_fibn / nok, acc_fibn > 0 ? acc_fibv / acc_fibn : 0.0); }
             if (g_ink2) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink bce %.4f (%.0f%% of windows)", acc_inkn > 0 ? acc_ink / acc_inkn : 0.0, 100.0 * acc_inkn / nok); }
+            if (g_inkpu) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink pu %.4f (%.0f%% of windows active, %.0f%% clamped)", acc_pun > 0 ? acc_pu / acc_pun : 0.0, 100.0 * acc_pun / nok, acc_pun > 0 ? 100.0 * acc_puc / acc_pun : 0.0); acc_pu = acc_pun = acc_puc = 0; }
             if (g_mil) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink mil %.4f (%.0f%% of windows, %.0f rays)", acc_miln > 0 ? acc_mil / acc_miln : 0.0, 100.0 * acc_miln / nok, acc_miln > 0 ? acc_milr / acc_miln : 0.0); acc_mil = acc_miln = acc_milr = 0; }
             if (g_isf) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink surf %.4f auc %.3f (%.0f%% of windows, patch %.0f%% unmasked, build %.0f ms)", acc_isfn > 0 ? acc_isf / acc_isfn : 0.0,
                                                           acc_isfan > 0 ? acc_isfa / acc_isfan : 0.0, acc_isfw > 0 ? 100.0 * acc_isfn / acc_isfw : 0.0, acc_isfw > 0 ? 100.0 * acc_isff / acc_isfw : 0.0,
