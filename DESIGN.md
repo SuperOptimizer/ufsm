@@ -6,6 +6,68 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## ATLAS recto / verso by the radial flip: face convention, fibre check, geometric verso labels (2026-11-28, branch atlas2-20261128, atlas)
+
+The lead's 14:30 request (from the user): train recto / verso from the ATLAS surfaces, using the reversed direction input (train `--verso`,
+predict `--radial-sign -1`) instead of one-sided labels. Everything below is opt-in: no default changed.
+
+**Face convention (phase 0, CPU, `ufsm atlas-face`).** The question is whether a gated ATLAS patch lies on the axis-facing (recto) face of its
+sheet, i.e. whether the CT is brighter 3 voxels outward than 3 voxels inward along the axis-oriented normal.
+- Per patch over all 6,209 gated patches: 0.895 face the axis.
+- Per scroll the share ranges 0.68-1.00, except 0009B (0.36: a bad axis or gauge). 0009B and 0483A (0.68) are dropped.
+- The GT-verified 0139 patches read 0.967, which validates the test. d 3 beats d 2 / 4.
+- The facing patches (5,515, in kept-face/<scroll>) are the recto labels: `targets.recto.onfly.meshes` (sources.c mrecto_read, a band of
+  `thick` around the mesh codes, 0 within a `known` cube, test_mesh_recto byte-exact).
+
+**Fibre check (`atlas-face --fib-h/--fib-v`, public AFV polylines through `fiber-raster`).** Recto has H (circumferential) fibres and verso V.
+The check compares H vs V in a band on the CT-bright side of each patch.
+
+| scroll (tracing) | group | patches | H share, sheet side 1-3 vox | share with H > 0.5 |
+|---|---|---|---|---|
+| 0175A (1 mm) | facing | 1044 | 0.74 | 0.93 |
+| 0175A | non-facing | 37 | 0.74 | 0.92 |
+| 0125 (≥ 3 mm) | facing | 209 | 0.09 | 0.10 |
+| 0125 | non-facing | 27 | 0.11 | 0.11 |
+
+- By depth on 0175A, 120 patches: H share 0.85 at 0-2 vox (fibre cover 0.71), 0.27 at 3-9 vox (the V layer behind), 0.50 at 10-14 vox.
+- That is the textbook recto-over-verso layering, so the fibres confirm the convention on 0175A.
+- The 37 non-facing 0175A patches are H on the CT-bright side too: folds.
+  - They stay out of training: train's direction comes from the axis, so they would teach the reversed side.
+  - Keeping them needs a per-label direction input.
+- 0125's ≥ 3 mm tracing covers only 0.01-0.05 of the band voxels and is V at every depth, with no layer contrast. The AFV is in our frame,
+  and its families are geometrically right (H 429 vox in xy, V 431 vox in z), so the tracing is too sparse to judge.
+  0125 stays on the CT test. No other ATLAS scroll has a local fibre set.
+
+**Geometric verso labels (`ufsm atlas-verso`).** Each node of a facing patch marches along its normal on the level-0 CT:
+- (a) through its own sheet to the papyrus -> void step: this sheet's verso face (q);
+- (b) across the gap to the void -> material step: the inner wrap's verso face (q - 1).
+- iso 64 is useless here: on 0800 the gaps read CT ~90, 76 % above 64.
+- Instead, a per-node half-max threshold: the ray's minimum vs the peak within 1.5 vox of the patch, contrast ≥ 12, each step confirmed
+  over 1 voxel, thickness 2-16 and gap 1-24 vox. The patches sit ~1.5 vox inside their sheet.
+
+| | (a) | (b) | both | thickness q25/50/75 (vox) | gap q25/50/75 (vox) | r(thick, gap) |
+|---|---|---|---|---|---|---|
+| 5,515 patches, 21 scrolls | 0.58 | 0.83 | 0.52 | 5 / 8 / 11 (per scroll median 6.5-8.5) | 2-3 / 3.5-4 / 5-7 | -0.05 .. -0.15 |
+
+GT check on 139-2, 24 ATLAS patches (`--no-q`, `raster --dist 1`, `atlas-rvscore --probz --gt-face`). P2 = labelled voxels within 2 vox of the GT face:
+
+| map | P2 on the GT verso face | P2 on the GT recto face |
+|---|---|---|
+| (a) labels | **0.79** | 0.16 |
+| (b) labels | 0.59 | 0.21 |
+| ATLAS recto patches | 0.38 | 0.59 |
+| recto patches shifted outward 2 / 3 / 4 / 6 / 8 vox | 0.59 / **0.62** / 0.59 / 0.41 / 0.31 | |
+
+The (a) labels sit on the GT verso face more precisely than the ATLAS patches sit on the recto face.
+
+**Flip-consistency train (rv3, coded, not yet run).**
+- Source key `"radial_sign": -1`: train reverses the direction input channels 1-3 of that source's windows (run_batch, once per upload).
+  The recto head then learns the face the labels mark, as `predict --radial-sign -1` reads it.
+- `onfly.neg`: a second mesh set whose band is a known negative (0; 255 where a positive overlaps).
+- rv3_mksrc.sh adds, per scroll, a "-atlasV" twin: radial_sign -1, the (a) + (b) labels as the positives, the ATLAS recto patches as neg (with the
+  direction reversed, the recto face is a negative). Recto / verso weight 0.5 / 0.5.
+- CPU sampler-only: rc 0, 0 DEFAULTED, twins drawn. 2 workers fit the 16 GB dev slice; 4 do not (rv2 alone peaked at 10.2 GB).
+
 ## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
 
 microc main 9cd6a55 has `MCC_MVPHI=N` (default 0 = off): a many-way join keeps its early moves unless it has ≥ N used phis. Off: all
