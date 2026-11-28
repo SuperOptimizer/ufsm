@@ -21,6 +21,7 @@ int cmd_atlas_import(int argc, char **argv);
 int cmd_atlas_audit(int argc, char **argv);
 int cmd_atlas_rvscore(int argc, char **argv);
 int cmd_atlas_face(int argc, char **argv);
+int cmd_atlas_verso(int argc, char **argv);
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); fails++; } } while (0)
@@ -223,6 +224,9 @@ static uint8_t v_codes(int z, int y, int x) { (void)z; (void)y; return x == 65 ?
 static uint8_t v_p67(int z, int y, int x) { (void)z; (void)y; return x == 67 ? 200 : 1; }
 static uint8_t v_sheet(int z, int y, int x) { (void)z; (void)y; return x >= 60 && x <= 66 ? 100 : 10; }
 static uint8_t v_ph50(int z, int y, int x) { (void)y; (void)x; return z < 4 ? 255 : 50; }
+static uint8_t v_fh(int z, int y, int x) { (void)z; (void)y; return x >= 65 && x <= 67 ? 254 : 0; }
+static uint8_t v_zero(int z, int y, int x) { (void)z; (void)y; (void)x; return 0; }
+static uint8_t v_two(int z, int y, int x) { (void)z; (void)y; return (x >= 64 && x <= 71) || (x >= 50 && x <= 55) ? 120 : 20; }   /* the patch's sheet + the inner wrap */
 /* atlas-rvscore: a GT box (side: recto recall 56 / 60, four recto rows predicted verso; F1 of rvx's recto face x = 65..66 vs the GT sheet
    x = 65: 1; a probability npy with its sheet at x = 67: F1 1 at the best threshold, no surface above 200) and an ATLAS patch on the plane x = 64,
    the axis at x = 0 */
@@ -284,12 +288,30 @@ static void test_rvscore(const char *tmp) {
     CHECK(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok8 && okv && okr && oks, "atlas-rvscore rows (%d %d %d %d %d %d %d | gt-face %d %d %d), see %s", ok1, ok2, ok3, ok4, ok5, ok6, ok8, okv, okr, oks, out);
     /* atlas-face: rvx as the CT (200 outward of x = 64, 50 inward): the patch faces the axis on every node */
     char fo[700]; snprintf(fo, sizeof fo, "%s/face.txt", tmp);
-    char *a5[] = {"ufsm", "atlas-face", ix, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "rvx", "--tag", "f", "--out", fo};
+    char fhp[600], fvp[600]; snprintf(fhp, sizeof fhp, "%s/fh", tmp); write_vol(fhp, v_fh); snprintf(fvp, sizeof fvp, "%s/fv", tmp); write_vol(fvp, v_zero);
+    char *a5[] = {"ufsm", "atlas-face", ix, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "rvx", "--fib-h", (char *)tmp, "fh", "--fib-v", (char *)tmp, "fv", "--tag", "f", "--out", fo};
     const int r5 = cmd_atlas_face((int)(sizeof a5 / sizeof *a5), a5);
     f = fopen(fo, "r"); int ok7 = 0;
-    while (f && fgets(ln, sizeof ln, f)) { const char *p = strstr(ln, "facing_axis\t"); double fa, ms; if (p && sscanf(p, "facing_axis\t%lf\tmean_node_share\t%lf", &fa, &ms) == 2) ok7 = fa == 1 && ms == 1; }
+    int ok9 = 0;
+    while (f && fgets(ln, sizeof ln, f)) { const char *p = strstr(ln, "facing_axis\t"); double fa, ms; if (p && sscanf(p, "facing_axis\t%lf\tmean_node_share\t%lf", &fa, &ms) == 2) ok7 = fa == 1 && ms == 1;
+        double hs, vs, ho, vo; p = strstr(ln, "H_sheet\t"); if (p && sscanf(p, "H_sheet\t%lf\tV_sheet\t%lf\tH_other\t%lf\tV_other\t%lf", &hs, &vs, &ho, &vo) == 4) ok9 = hs == 1 && vs == 0 && ho == 0 && vo == 0; }
     if (f) fclose(f);
-    CHECK(r5 == 0 && ok7, "atlas-face rc %d row %d, see %s", r5, ok7, fo);
+    CHECK(r5 == 0 && ok7 && ok9, "atlas-face rc %d rows %d %d, see %s", r5, ok7, ok9, fo);
+    /* atlas-verso on the patch x = 64 (q 3) over the sheet x 64..71 and the inner wrap x 50..55: (a) this sheet's verso face near x 71.75 (q 3),
+       (b) the inner wrap's face near x 55.25 (q 2), thickness and gap 8 */
+    char twp[600], qp[800], vo[700], vs[700]; snprintf(twp, sizeof twp, "%s/two", tmp); write_vol(twp, v_two); snprintf(vo, sizeof vo, "%s/verso", tmp); snprintf(vs, sizeof vs, "%s/verso.txt", tmp);
+    { static float Q[W * H]; for (int k = 0; k < W * H; k++) Q[k] = 3; snprintf(qp, sizeof qp, "%s/q.tif", ad); tiffw_write(qp, W, H, 3, Q, 1); }
+    char md[700]; snprintf(md, sizeof md, "%s/rv/PHercR", tmp);
+    char *a10[] = {"ufsm", "atlas-verso", ix, "--meshes", md, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "two", "--out", vo, "--tag", "v", "--stats", vs};
+    const int r10 = cmd_atlas_verso((int)(sizeof a10 / sizeof *a10), a10);
+    int okv1 = 0, okv2 = 0, okv3 = 0; int w_, h_;
+    f = fopen(vs, "r"); while (f && fgets(ln, sizeof ln, f)) { const char *p = strstr(ln, "\tsummary\t"); double a, b, bo; if (p && (p = strstr(ln, "\ta\t")) && sscanf(p, "\ta\t%lf\tb\t%lf\tboth\t%lf", &a, &b, &bo) == 3) okv1 = a > 0.9 && b > 0.9 && bo > 0.9; }
+    if (f) fclose(f);
+    snprintf(qp, sizeof qp, "%s/p1-a.tifxyz/x.tif", vo); float *XA = img_read_f32(qp, &w_, &h_); snprintf(qp, sizeof qp, "%s/p1-b.tifxyz/x.tif", vo); float *XB = img_read_f32(qp, &w_, &h_);
+    snprintf(qp, sizeof qp, "%s/p1-b.tifxyz/q.tif", vo); float *QB = img_read_f32(qp, &w_, &h_);
+    const int mid = 20 * W + 20; if (XA && XB && QB) { okv2 = fabsf(XA[mid] - 71.75f) < 0.6f && fabsf(XB[mid] - 55.25f) < 0.6f; okv3 = QB[mid] == 2; }
+    CHECK(r10 == 0 && okv1 && okv2 && okv3, "atlas-verso rc %d shares %d faces %d (a %.2f b %.2f) q %d, see %s", r10, okv1, okv2, XA ? XA[mid] : -9, XB ? XB[mid] : -9, okv3, vs);
+    free(XA); free(XB); free(QB);
 }
 
 int main(void) {

@@ -977,8 +977,15 @@ done:
 int cmd_atlas_face(int argc, char **argv) {
     const char *idx = argc > 2 && argv[2][0] != '-' ? argv[2] : nullptr, *idsf = at_opt(argc, argv, "--ids", nullptr), *axf = at_opt(argc, argv, "--axis", nullptr);
     const char *cr = nullptr, *ck = nullptr;
-    for (int i = 2; i + 2 < argc; i++) if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
-    if (!idx || !idsf || !axf || !cr) { fprintf(stderr, "usage: ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--tag T] [--out F]\n"); return 2; }
+    const char *hr = nullptr, *hk = nullptr, *vr = nullptr, *vk = nullptr;
+    for (int i = 2; i + 2 < argc; i++) {
+        if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
+        if (!strcmp(argv[i], opt_n("--fib-h"))) { hr = argv[i + 1]; hk = argv[i + 2]; }
+        if (!strcmp(argv[i], opt_n("--fib-v"))) { vr = argv[i + 1]; vk = argv[i + 2]; }
+    }
+    if (!idx || !idsf || !axf || !cr || !hr != !vr) { fprintf(stderr, "usage: ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--fib-h ROOT KEY --fib-v ROOT KEY] [--tag T] [--out F]\n"); return 2; }
+    const int fib = hr != nullptr;   /* --fib-h / --fib-v: H / V fibre masks (prob254, 255 unknown) on the same grid: per patch, the mean H and V in a
+                                        band 1..3 voxels on the papyrus side (CT-bright: the sheet the patch lies on) and on the other side */
     const double dd = atof(at_opt(argc, argv, "--d", "2")); const int ev = atoi(at_opt(argc, argv, "--every", "4")); const char *tag = at_opt(argc, argv, "--tag", "-");
     if (!(dd > 0) || ev < 1) { fprintf(stderr, "atlas-face: --d > 0, --every >= 1\n"); return 2; }
     au_axis ax; if (au_axis_load(&ax, axf)) { fprintf(stderr, "atlas-face: cannot read --axis %s\n", axf); return 2; }
@@ -1001,9 +1008,11 @@ int cmd_atlas_face(int argc, char **argv) {
         if (!X[0] || !X[1] || !X[2] || w2 != w || h2 != h) { fprintf(stderr, "atlas-face: cannot read %s\n", tok[0]); for (int a = 0; a < 3; a++) free(X[a]); rc = 1; continue; }
         int64_t o[3], n[3]; const double lo[3] = {atof(tok[12]), atof(tok[11]), atof(tok[10])}, hi[3] = {atof(tok[15]), atof(tok[14]), atof(tok[13])};
         for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - dd - 2); n[k] = (int64_t)ceil(hi[k] + dd + 2) - o[k] + 1; }
-        rs_vol ct = {0};
-        if (rs_load(&ct, cr, ck, o, n)) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&ct); rc = 1; continue; }
+        rs_vol ct = {0}, fh = {0}, fv = {0};
+        if (rs_load(&ct, cr, ck, o, n) || (fib && (rs_load(&fh, hr, hk, o, n) || rs_load(&fv, vr, vk, o, n)))) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&ct); rs_free(&fh); rs_free(&fv); rc = 1; continue; }
         uint64_t nn = 0, nout = 0; double diff = 0;
+        /* fibre sums per node (side k: 0 outward, 1 inward; band 1..3): H, V and the known-sample counts; kept per node to pick the side after */
+        double fs[2][2] = {{0, 0}, {0, 0}}; uint64_t fc[2][2] = {{0, 0}, {0, 0}};
         for (int r = 1; r + 1 < h; r += ev) for (int c = 1; c + 1 < w; c += ev) {
             const size_t i = (size_t)r * w + c;
             if (X[2][i] < 0 || X[2][i - 1] < 0 || X[2][i + 1] < 0 || X[2][i - w] < 0 || X[2][i + w] < 0) continue;
@@ -1016,18 +1025,166 @@ int cmd_atlas_face(int argc, char **argv) {
             int s[2];
             for (int k = 0; k < 2; k++) { const double sg = k ? -dd : dd;
                 s[k] = rs_at(&ct, (int64_t)floor(X[2][i] + sg * nr[2] / l + 0.5), (int64_t)floor(X[1][i] + sg * nr[1] / l + 0.5), (int64_t)floor(X[0][i] + sg * nr[0] / l + 0.5)); }
+            if (fib) for (int k = 0; k < 2; k++) for (int b = 1; b <= 3; b++) {
+                const double sg = k ? -b : b; const int64_t pz = (int64_t)floor(X[2][i] + sg * nr[2] / l + 0.5), py = (int64_t)floor(X[1][i] + sg * nr[1] / l + 0.5), px = (int64_t)floor(X[0][i] + sg * nr[0] / l + 0.5);
+                const int h_ = rs_at(&fh, pz, py, px), v_ = rs_at(&fv, pz, py, px);
+                if (h_ >= 0 && h_ != 255) { fs[k][0] += h_ / 254.0; fc[k][0]++; }
+                if (v_ >= 0 && v_ != 255) { fs[k][1] += v_ / 254.0; fc[k][1]++; }
+            }
             if (s[0] <= 0 || s[1] <= 0 || s[0] == s[1]) continue;
             nn++; nout += s[0] > s[1]; diff += s[0] - s[1];
         }
-        rs_free(&ct); for (int a = 0; a < 3; a++) free(X[a]);
+        rs_free(&ct); rs_free(&fh); rs_free(&fv); for (int a = 0; a < 3; a++) free(X[a]);
         if (!nn) continue;
         const double sh = (double)nout / nn; np++; facing += sh > 0.5; sshare += sh; sdiff += diff / nn;
-        fprintf(of, "atlas-face\t%s\tpatch\t%s\tnodes\t%" PRIu64 "\tout_brighter\t%.4f\tmean_out_minus_in\t%.2f\n", tag, tok[0], nn, sh, diff / nn);
+        fprintf(of, "atlas-face\t%s\tpatch\t%s\tnodes\t%" PRIu64 "\tout_brighter\t%.4f\tmean_out_minus_in\t%.2f", tag, tok[0], nn, sh, diff / nn);
+        if (fib) {   /* pap = the CT-bright side (the sheet), oth = the other side: H / V means and the H - V on the sheet side */
+            const int kp = sh > 0.5 ? 0 : 1, ko = 1 - kp;
+            const double hp = fc[kp][0] ? fs[kp][0] / fc[kp][0] : NAN, vp = fc[kp][1] ? fs[kp][1] / fc[kp][1] : NAN, ho = fc[ko][0] ? fs[ko][0] / fc[ko][0] : NAN, vo = fc[ko][1] ? fs[ko][1] / fc[ko][1] : NAN;
+            fprintf(of, "\tfib_known\t%" PRIu64 "\tH_sheet\t%.4f\tV_sheet\t%.4f\tH_other\t%.4f\tV_other\t%.4f", fc[kp][0], hp, vp, ho, vo);
+        }
+        fputc('\n', of);
     }
     fclose(f);
     fprintf(of, "atlas-face\t%s\tsummary\tpatches\t%zu\tfacing_axis\t%.4f\tmean_node_share\t%.4f\tmean_out_minus_in\t%.2f\n", tag, np, np ? (double)facing / np : NAN, np ? sshare / np : NAN, np ? sdiff / np : NAN);
     if (outp) fclose(of);
     for (size_t k = 0; k < ni; k++) free(ids[k]);
+    free(ids); free(ax.z); free(ax.y); free(ax.x);
+    return np ? rc : 1;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------------------------
+   ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--iso 64] [--tmin 1 --tmax 8] [--gmin 1
+   --gmax 20] [--tag T] [--stats F] (2026-11-28, atlas; lead: geometric verso labels from each ATLAS recto patch, CPU). Per patch of DIR
+   (<id>.tifxyz with q.tif, e.g. kept/<scroll>) named in FILE: the sheet side is the CT-bright side of the patch (atlas-face's rule, d 3);
+   every node marches along the normal in 0.5-voxel steps on the level-0 CT (nearest voxel):
+   (a) same sheet: towards the sheet side, at most 1 voxel of void, then papyrus (CT >= iso) to the first papyrus -> void step that stays
+       void for 1 voxel: this sheet's verso face, thickness t in [tmin, tmax];
+   (b) across the gap: away from the sheet, at most 1 voxel of papyrus (the face itself), then void to the first void -> material step that
+       stays material for 1 voxel: the inner neighbour wrap's verso face, gap g in [gmin, gmax].
+   Clean nodes go into OUT/<id>-a.tifxyz (q.tif = q) and OUT/<id>-b.tifxyz (q.tif = q - 1), -1 elsewhere. Rows: per patch nodes, the (a) /
+   (b) / both shares, thickness and gap quartiles; a summary with the pooled quartiles (and the both-nodes thickness vs gap correlation). */
+static double au_q(float *v, size_t n, double q) { if (!n) return NAN; qsort(v, n, sizeof *v, au_fcmp); return v[(size_t)(q * (n - 1) + 0.5)]; }
+int cmd_atlas_verso(int argc, char **argv) {
+    const char *idx = argc > 2 && argv[2][0] != '-' ? argv[2] : nullptr, *md = at_opt(argc, argv, "--meshes", nullptr), *idsf = at_opt(argc, argv, "--ids", nullptr);
+    const char *axf = at_opt(argc, argv, "--axis", nullptr), *od = at_opt(argc, argv, "--out", nullptr), *tag = at_opt(argc, argv, "--tag", "-"), *stp = at_opt(argc, argv, "--stats", nullptr);
+    const char *cr = nullptr, *ck = nullptr;
+    for (int i = 2; i + 2 < argc; i++) if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
+    if (!idx || !md || !idsf || !axf || !cr || !od) { fprintf(stderr, "usage: ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--contrast 12] [--tmin 2 --tmax 16] [--gmin 1 --gmax 24] [--tag T] [--stats F]\n"); return 2; }
+    const int iso = atoi(at_opt(argc, argv, "--iso", "64")), cmin = atoi(at_opt(argc, argv, "--contrast", "12"));   /* iso: the profile row only */
+    const double tmin = atof(at_opt(argc, argv, "--tmin", "2")), tmax = atof(at_opt(argc, argv, "--tmax", "16")), gmin = atof(at_opt(argc, argv, "--gmin", "1")), gmax = atof(at_opt(argc, argv, "--gmax", "24"));
+    if (!(tmax > tmin && gmax > gmin && tmin >= 0 && gmin >= 0)) { fprintf(stderr, "atlas-verso: tmin < tmax, gmin < gmax\n"); return 2; }
+    au_axis ax; if (au_axis_load(&ax, axf)) { fprintf(stderr, "atlas-verso: cannot read --axis %s\n", axf); return 2; }
+    mkdir(od, 0775);
+    FILE *of = stp ? fopen(stp, "a") : stdout; if (!of) { fprintf(stderr, "atlas-verso: cannot write %s\n", stp); return 1; }
+    FILE *f = fopen(idsf, "r"); if (!f) { fprintf(stderr, "atlas-verso: cannot read %s\n", idsf); return 1; }
+    char **ids = nullptr; size_t ni = 0; char ln[4096];
+    while (fgets(ln, sizeof ln, f)) { char *t = strtok(ln, "\t\n "); if (!t) continue; ids = realloc(ids, sizeof *ids * (ni + 1)); ids[ni++] = strdup(t); }
+    fclose(f); qsort(ids, ni, sizeof *ids, au_scmp);
+    f = fopen(idx, "r"); if (!f) { fprintf(stderr, "atlas-verso: cannot read %s\n", idx); return 1; }
+    float *TA = nullptr, *GB = nullptr, *BT = nullptr, *BG = nullptr; size_t nta = 0, ngb = 0, nb2 = 0, cta = 0, cgb = 0, cb2 = 0;
+    uint64_t Nn = 0, Na = 0, Nb = 0, Nboth = 0; size_t np = 0; int rc = 0; const double M = (tmax > gmax ? tmax : gmax) + 3 > 13 ? (tmax > gmax ? tmax : gmax) + 3 : 13;
+    double psum[49] = {0}, ppap[49] = {0}; uint64_t pcnt[49] = {0};   /* the CT profile along the normal, offsets -12..+12 (+: towards the sheet side) */
+    while (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "id\t", 3)) continue;
+        char *tok[16]; int nt = 0; for (char *s = strtok(ln, "\t\n"); s && nt < 16; s = strtok(nullptr, "\t\n")) tok[nt++] = s;
+        if (nt < 16) continue;
+        const char *key = tok[0]; if (!bsearch(&key, ids, ni, sizeof *ids, au_scmp)) continue;
+        char d[2600]; float *X[4]; int w = 0, h = 0, w2, h2; static const char *const nm[4] = {"x.tif", "y.tif", "z.tif", "q.tif"}; int bad = 0;
+        for (int a = 0; a < 4; a++) { snprintf(d, sizeof d, "%s/%s.tifxyz/%s", md, tok[0], nm[a]); X[a] = img_read_f32(d, a ? &w2 : &w, a ? &h2 : &h); bad |= !X[a] || (a && (w2 != w || h2 != h)); }
+        if (bad) { fprintf(stderr, "atlas-verso: cannot read %s/%s.tifxyz (with q.tif)\n", md, tok[0]); for (int a = 0; a < 4; a++) free(X[a]); rc = 1; continue; }
+        int64_t o[3], n[3]; const double lo[3] = {atof(tok[12]), atof(tok[11]), atof(tok[10])}, hi[3] = {atof(tok[15]), atof(tok[14]), atof(tok[13])};
+        for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - M); n[k] = (int64_t)ceil(hi[k] + M) - o[k] + 1; }
+        rs_vol ct = {0};
+        if (rs_load(&ct, cr, ck, o, n)) { for (int a = 0; a < 4; a++) free(X[a]); rs_free(&ct); rc = 1; continue; }
+        const size_t nv = (size_t)w * h; float *N = malloc(nv * 3 * sizeof *N);
+        uint64_t out = 0, cnt = 0;
+        /* pass 1: outward normals (away from the axis) and the patch's sheet side */
+        for (size_t i = 0; i < nv; i++) {
+            N[3 * i] = NAN; const int r = (int)(i / w), c = (int)(i % w);
+            if (r < 1 || c < 1 || r + 1 >= h || c + 1 >= w || X[2][i] < 0 || X[2][i - 1] < 0 || X[2][i + 1] < 0 || X[2][i - w] < 0 || X[2][i + w] < 0) continue;
+            double du[3], dv[3], nr[3];
+            for (int a = 0; a < 3; a++) { du[a] = X[a][i + 1] - X[a][i - 1]; dv[a] = X[a][i + w] - X[a][i - w]; }
+            nr[0] = du[1] * dv[2] - du[2] * dv[1]; nr[1] = du[2] * dv[0] - du[0] * dv[2]; nr[2] = du[0] * dv[1] - du[1] * dv[0];
+            const double l = sqrt(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]); if (!(l > 0)) continue;
+            double cy, cx; au_axis_at(&ax, X[2][i], &cy, &cx);
+            const double sg = nr[0] * (X[0][i] - cx) + nr[1] * (X[1][i] - cy) < 0 ? -1 : 1;
+            for (int a = 0; a < 3; a++) N[3 * i + a] = (float)(sg * nr[a] / l);
+            if (i % 16 == 0) {
+                const int s0 = rs_at(&ct, (int64_t)floor(X[2][i] + 3 * N[3 * i + 2] + 0.5), (int64_t)floor(X[1][i] + 3 * N[3 * i + 1] + 0.5), (int64_t)floor(X[0][i] + 3 * N[3 * i] + 0.5));
+                const int s1 = rs_at(&ct, (int64_t)floor(X[2][i] - 3 * N[3 * i + 2] + 0.5), (int64_t)floor(X[1][i] - 3 * N[3 * i + 1] + 0.5), (int64_t)floor(X[0][i] - 3 * N[3 * i] + 0.5));
+                if (s0 > 0 && s1 > 0 && s0 != s1) { cnt++; out += s0 > s1; }
+            }
+        }
+        const double side = cnt && 2 * out < cnt ? -1 : 1;   /* +1: the sheet lies outward (the patch faces the axis) */
+        float *A[4], *B[4]; for (int a = 0; a < 4; a++) { A[a] = malloc(nv * sizeof **A); B[a] = malloc(nv * sizeof **B); for (size_t i = 0; i < nv; i++) A[a][i] = B[a][i] = a == 3 ? NAN : -1; }
+        uint64_t pn = 0, pa = 0, pb = 0, pboth = 0; size_t ta0 = nta, gb0 = ngb;
+        for (size_t i = 0; i < nv; i++) {
+            if (isnan(N[3 * i])) continue;
+            pn++;
+            if (i % 8 == 0) for (int j = 0; j < 49; j++) {
+                const double t = (j - 24) * 0.5 * side;
+                const int v = rs_at(&ct, (int64_t)floor(X[2][i] + t * N[3 * i + 2] + 0.5), (int64_t)floor(X[1][i] + t * N[3 * i + 1] + 0.5), (int64_t)floor(X[0][i] + t * N[3 * i] + 0.5));
+                if (v >= 0) { psum[j] += v; ppap[j] += v >= iso; pcnt[j]++; }
+            }
+            double res[2] = {NAN, NAN};
+            /* the ray from -(gmax + 1.5) (away from the sheet) to +(tmax + 1.5) (into it) in 0.5 steps; per-node half-max threshold between the
+               ray's minimum and the peak within 1.5 voxels of the patch (iso alone: 0800's gaps read CT ~90, 76 % above 64); contrast >= cmin */
+            enum { RMAX = 256 }; int rv[RMAX]; const int nneg = (int)((gmax + 1.5) * 2), npos = (int)((tmax + 1.5) * 2), nr_ = nneg + npos + 1; int okr = nr_ <= RMAX;
+            for (int j = 0; okr && j < nr_; j++) { const double t = (j - nneg) * 0.5 * side;
+                rv[j] = rs_at(&ct, (int64_t)floor(X[2][i] + t * N[3 * i + 2] + 0.5), (int64_t)floor(X[1][i] + t * N[3 * i + 1] + 0.5), (int64_t)floor(X[0][i] + t * N[3 * i] + 0.5)); okr = rv[j] >= 0; }
+            double td = NAN;   /* the recto face: the half-max crossing on the far side of the patch */
+            if (okr) {
+                int lo = 255, hi = 0; for (int j = 0; j < nr_; j++) { if (rv[j] < lo) lo = rv[j]; if (j >= nneg - 3 && j <= nneg + 3 && rv[j] > hi) hi = rv[j]; }
+                if (hi - lo >= cmin) {
+                    const int thr = (lo + hi + 1) / 2;
+                    int j0 = nneg; for (int j = nneg - 3; j <= nneg + 3; j++) if (rv[j] == hi) { j0 = j; break; }   /* start at the peak */
+                    int ja = -1; for (int j = j0 + 1; j + 2 < nr_; j++) if (rv[j] < thr) { if (rv[j + 1] < thr && rv[j + 2] < thr) ja = j; break; }   /* (a) papyrus -> void, 1 voxel */
+                    int jd = -1; for (int j = j0 - 1; j >= 2; j--) if (rv[j] < thr) { jd = j; break; }
+                    int jb = -1; if (jd >= 0) for (int j = jd - 1; j >= 2; j--) if (rv[j] >= thr) { if (rv[j - 1] >= thr && rv[j - 2] >= thr) jb = j; break; }   /* (b) void -> material */
+                    if (jd >= 0) td = (nneg - jd) * 0.5 - 0.25;
+                    if (ja >= 0 && !isnan(td)) { const double ta = (ja - nneg) * 0.5 - 0.25; if (ta + td >= tmin && ta + td <= tmax) res[0] = ta; }
+                    if (jb >= 0 && !isnan(td)) { const double tb = (nneg - jb) * 0.5 - 0.25; if (tb - td >= gmin && tb - td <= gmax) res[1] = tb; }
+                }
+            }
+            if (!isnan(res[0])) { pa++; for (int a = 0; a < 3; a++) A[a][i] = X[a][i] + (float)(side * res[0] * N[3 * i + a]); A[3][i] = X[3][i];
+                                  if (nta == cta) TA = realloc(TA, (cta = cta ? 2 * cta : 4096) * sizeof *TA); TA[nta++] = (float)(res[0] + td); }
+            if (!isnan(res[1])) { pb++; for (int a = 0; a < 3; a++) B[a][i] = X[a][i] - (float)(side * res[1] * N[3 * i + a]); B[3][i] = X[3][i] - 1;
+                                  if (ngb == cgb) GB = realloc(GB, (cgb = cgb ? 2 * cgb : 4096) * sizeof *GB); GB[ngb++] = (float)(res[1] - td); }
+            if (!isnan(res[0]) && !isnan(res[1])) { pboth++;
+                if (nb2 == cb2) { cb2 = cb2 ? 2 * cb2 : 4096; BT = realloc(BT, cb2 * sizeof *BT); BG = realloc(BG, cb2 * sizeof *BG); }
+                BT[nb2] = (float)(res[0] + td); BG[nb2++] = (float)(res[1] - td); }
+        }
+        char od2[2600], qp[2700], extra[600]; snprintf(extra, sizeof extra, "\"atlas_id\": \"%s\", \"dataset\": \"ATLAS-15k\", \"license\": \"CC BY-NC 4.0\", \"side\": %d", tok[0], (int)side);
+        for (int k = 0; k < 2; k++) {
+            if (!(k ? pb : pa)) continue;
+            float **V = k ? B : A; snprintf(od2, sizeof od2, "%s/%s-%c.tifxyz", od, tok[0], k ? 'b' : 'a'); snprintf(qp, sizeof qp, "%s/q.tif", od2);
+            if (tifxyz_write_ex(od2, w, h, V[0], V[1], V[2], 2.0, atof(tok[3]), -1, k ? "ufsm atlas-verso (b): the inner neighbour's verso face across the gap" : "ufsm atlas-verso (a): this sheet's verso face", extra)
+                || tiffw_write(qp, w, h, 3, V[3], 1)) { fprintf(stderr, "atlas-verso: cannot write %s\n", od2); rc = 1; }
+        }
+        float *tq = TA ? TA + ta0 : nullptr, *gq = GB ? GB + gb0 : nullptr; const size_t ntq = nta - ta0, ngq = ngb - gb0;
+        float *tc = ntq ? malloc(ntq * sizeof *tc) : nullptr, *gc = ngq ? malloc(ngq * sizeof *gc) : nullptr;
+        if (tc) memcpy(tc, tq, ntq * sizeof *tc);
+        if (gc) memcpy(gc, gq, ngq * sizeof *gc);
+        fprintf(of, "atlas-verso\t%s\tpatch\t%s\tside\t%d\tnodes\t%" PRIu64 "\ta\t%.4f\tb\t%.4f\tboth\t%.4f\tthick_p50\t%.2f\tgap_p50\t%.2f\n", tag, tok[0], (int)side, pn,
+                pn ? (double)pa / pn : NAN, pn ? (double)pb / pn : NAN, pn ? (double)pboth / pn : NAN, au_q(tc, ntq, 0.5), au_q(gc, ngq, 0.5));
+        free(tc); free(gc);
+        np++; Nn += pn; Na += pa; Nb += pb; Nboth += pboth;
+        for (int a = 0; a < 4; a++) { free(A[a]); free(B[a]); free(X[a]); }
+        free(N); rs_free(&ct);
+    }
+    fclose(f);
+    double r = NAN;   /* the both-nodes thickness vs gap Pearson r */
+    if (nb2 > 2) { double mt = 0, mg = 0, st = 0, sg = 0, sx = 0; for (size_t k = 0; k < nb2; k++) { mt += BT[k]; mg += BG[k]; } mt /= nb2; mg /= nb2;
+                   for (size_t k = 0; k < nb2; k++) { st += (BT[k] - mt) * (BT[k] - mt); sg += (BG[k] - mg) * (BG[k] - mg); sx += (BT[k] - mt) * (BG[k] - mg); } r = sx / sqrt(st * sg); }
+    const double t25 = au_q(TA, nta, 0.25), t50 = au_q(TA, nta, 0.5), t75 = au_q(TA, nta, 0.75), g25 = au_q(GB, ngb, 0.25), g50 = au_q(GB, ngb, 0.5), g75 = au_q(GB, ngb, 0.75);
+    fprintf(of, "atlas-verso\t%s\tsummary\tpatches\t%zu\tnodes\t%" PRIu64 "\ta\t%.4f\tb\t%.4f\tboth\t%.4f\tthick_q\t%.2f,%.2f,%.2f\tgap_q\t%.2f,%.2f,%.2f\tr_thick_gap\t%.3f\n", tag, np, Nn,
+            Nn ? (double)Na / Nn : NAN, Nn ? (double)Nb / Nn : NAN, Nn ? (double)Nboth / Nn : NAN, t25, t50, t75, g25, g50, g75, r);
+    fprintf(of, "atlas-verso\t%s\tprofile\toffset:meanCT:papyrus", tag);
+    for (int j = 0; j < 49; j += 2) fprintf(of, "\t%+.0f:%.0f:%.2f", (j - 24) * 0.5, pcnt[j] ? psum[j] / pcnt[j] : NAN, pcnt[j] ? ppap[j] / pcnt[j] : NAN);
+    fputc('\n', of);
+    if (stp) fclose(of);
+    free(TA); free(GB); free(BT); free(BG); for (size_t k = 0; k < ni; k++) free(ids[k]);
     free(ids); free(ax.z); free(ax.y); free(ax.x);
     return np ? rc : 1;
 }
