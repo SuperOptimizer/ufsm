@@ -971,6 +971,24 @@ box bootstrap 95 % CI:
   `--model-only 1`, CFX for extra flags) on the box's fields, then fit `--ref-model --ref-snap 1`; boxes only, its own fitter config
   tag. Needs U = a build with count-field (the pinned b29b1bda predates it), and the plain arm scored with the same U. Smoke: C19
   bl-t9 0.7617, the same as arm bl-t9.snap.
+- **Layered min-cut (research/graph.md idea 1), tested 11-27 evening on branch globcut-20261127: no gain, code removed.** Built as
+  count-field `--cf-cut 1` on top of the L1 solve. Each solve cell got an integer turn shift s. The energy was convex
+  piecewise-linear in s_b - s_a, so the src/l1pot PUMA cuts reach the exact optimum an Ishikawa layered cut would. Two terms:
+  - smoothness votes s_b - s_a = 0 on every edge, weighted by the count weight;
+  - one-sided spacing arcs along each cell's outward normal: the cell D solve cells out (D ~ 3 median turns) must lie at least
+    D / (1.25 sp_prior) turns outward. sp_prior is the median over +-2 blocks of each 8-cell block's 25 % spacing quantile, so a
+    merge's ~1.5x-wide spacing is lifted by integer jumps where the cut is cheapest.
+  - Synthetic (test lens merge4): error inside the lens 0.474 -> 0.217, beyond the lens and the other lenses unchanged. A
+    neighbourhood minimum instead of the median broke the extra-sheet lens (0.000 -> 0.508 beyond it).
+  - 20 wbench boxes, try9, REFSNAP-style (fit --ref-snap 1 to the ref), paired against `--cf-robust 8` alone. ids, cut - robust:
+    - all: +0.0004 [-0.0045, +0.0067]; p05x +0.0005 [-0.0017, +0.0029];
+    - packed C19/21/22/24: +0.010 [-0.008, +0.037];
+    - PH1-3: -0.009 [-0.018, -0.001];
+    - worst boxes: PH2 -0.018, C4 -0.018, C21 -0.011.
+  - On C19 it ran 27 k lift arcs over 2.1 M cells, 45 s, and stopped at l1pot's work budget after 3 moves.
+  - Why it fails: the spacing prior comes from the same density head, which regresses toward a typical spacing (pseudolab 11-18).
+    The arcs then lift as many correct cells as merged ones, and the evidence for touching sheets is still missing. Rows:
+    /vesuvius/ufsm/globwind/res/bl-t9.cut1.tsv; the code is commit 4fe9da75 (reachable through this merge's history; not on master's tree).
 
 ## try9 + w24 at fit time: a phase mean helps the packed boxes; train --cond-fields for a try9-conditioned 2.4 um net (2026-11-27, branch condnet-20261127, condnet)
 
