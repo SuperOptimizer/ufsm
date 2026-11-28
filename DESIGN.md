@@ -666,6 +666,77 @@ Gate (card 1, the 2000-step snapshot, 1667 level 0, a 1024^3 box at the C10 corn
 Time, 1024 x 2048^2 box, window seconds: master 640 18 s; branch 640 17, 1152 20, 1280 26. The box is small: at 1152 / 1280 the 4 windows
 mostly compute halo.
 
+### Training memory for w24 at P > 640 (planner numbers, UFSM_MEM_DRY=1 / UFSM_MEM_REPORT=2)
+
+w24's args (init try9, unwrap2 + rv + ink + fib heads, lat 4, lat_guide 64, fstem 16), mode 4 (MX gradients, chunked, lean 2, a1 offloaded).
+Free for the plan: 7.83 GB, after buffers allocated outside it: gpudec 1.57, onfly slot 3.10 (--onfly-mb 3072), mesh stamp 0.81, ink-mil 0.33.
+
+| P | network | task (head slabs, aug staging, lat batch, label slabs, margins) | ws + fixed | plan GB |
+|---|---|---|---|---|
+| 640 | 2.47 | 4.56 | 0.70 | 7.74 |
+| 768 | 4.25 | 6.41 | 0.82 | 11.49 |
+| 896 | 6.73 | 8.78 | 1.00 | 16.51 |
+| 1024 | 10.02 | 11.78 | 1.24 | 23.05 |
+
+At P 1024, four level-0 tensors (256 ch MX-fp4 = 136 B/cell: enc a2, enc a1/down, dec a2, gout) make 9.1 of the network's 10.0 GB.
+
+| lever | free / plan at P 768 | changes results? |
+|---|---|---|
+| --ct-gpu-decode 0 (only ~2 % of w24's requests decoded on the GPU) | free 7.83 -> 9.41 | no (same bytes, CPU decode) |
+| + --onfly-mb 1536 | free 10.82 | no (the slot is a cache) |
+| + head slab z 16 (UFSM_HEAD_SLAB_Z) | plan 11.49 -> 10.19: fits; P 896 14.74: does not | no (per-slab sums in the same order; step cost: q7 below) |
+
+Ideas weighed (estimates from the planner's terms):
+- (#4) the lat batch's full-resolution fp16 input rebuilt per head slab from a kept uint8 post-scan copy (aug_write_k over the slab's voxels):
+  1 B/vox instead of 2 = 1.07 GB at P 1024, 0.72 at 896, 0.45 at 768. The gpu-aug staging buffer cannot be that copy: the label warp, ink
+  bits and label stream reuse it after the CT write.
+- (#5) the input inside a level-0 network buffer: dropped. Only l3b (three level-0 buffers) leaves one free, and l3b exists only for
+  8/16-wide level 0 and excludes head_ext with half_res.
+- One card at P 1024 is out of reach (~8.7 GB short of 12.6 even with all of the above); P 896 needs hs_z 8 + #4. P 1024 is the 2-GPU split's.
+
+Head slab z 8 (UFSM_HEAD_SLAB_Z=8, gpudec off, onfly 1536, 10.81 GB free): plan 9.54 GB at P 768 (fits), 13.85 at 896, 19.57 at 1024
+(z 32: 11.49 / 16.51 / 23.05). The 2-GPU split at P 1024: 12.04 GB per card at z 8 (15.52 at z 32) against ~10.3 free on a real card
+(the planner's --gpus 0,0 run on one card printed 7.68 "free per GPU": both ranks on one card). Slabs --Pz 128: 13.47 GB at P 1152,
+16.58 at 1280, 24.45 at 1536 (the task term).
+
+#4 built as UFSM_LAT_XSLAB=1 (opt-in): the full-resolution CT channel lives in the level-0 gradient buffer (lean 2 with the split upload:
+the input goes up after the backward, upload_tail, and is read only by the skip tiles and the input conversion); nn_aug_ct also copies the
+scanned source bytes, record and z-score aside (nn_aug_keep, 1 B/vox), and every head slab writes its planes plus a one-plane halo again
+(nn_aug_rewrite: aug_write_k over the slab's voxels) for the fine stem / guide kernels. Validation's host-built windows read the whole channel
+(no backward overwrites it); a host-built training window stops the run. test_lat_xslab (P 128, level 0 256 wide, scanner + geometry aug, fstem,
+rv / ink / fibre heads, 8-plane slabs, --det): 7 steps + 21 validation lines equal to the run without it; UFSM_LAT_XSLAB=check: 0 of 140 M
+rewritten slab bytes differ from the uploaded channel. Plan: -1.07 GB at P 1024, -0.70 at 896, -0.45 at 768.
+
+Card-0 timing (11-27/28, w24 args, init try9, seed 3, 200 steps; smi peak includes the planner's spare, which greedy users fill):
+
+| arm | Mvox/s (last log) | device peak |
+|---|---|---|
+| P 640, head slab z 32 (as run: gpudec, 3 GB slot) | 64.5 | 14.92 GB |
+| P 640, z 16 | 66.0 | 14.59 GB |
+| P 640, z 8 | 61.9 | 14.26 GB |
+| P 768 recipe (gpudec off, 1.5 GB slot, z 8) | 75.2 | 13.45 GB (plan 9.54) |
+| same + UFSM_LAT_XSLAB=1 | 73.8 | 13.74 GB (plan 9.06) |
+
+All arms waited 17-28 % on the sampler: z 8 costs <= ~4 %, inside the noise. Replay of w24's windows (last.ckpt, --det 1, lr 0,
+20 steps, P 640) at z 32 vs z 8: 19 of 19 windows with identical logged losses on every head. The first P 768 run died at a 64 GB
+host memcap (memcg OOM at 66 GB: 38 anon + 28 shmem), not on the GPU; rerun at 96 GB. XSLAB's 0.48 GB plan saving went to the
+planner's spare (more device-kept label planes / workspace), so the smi peak rose 0.3 GB.
+
+Open --det leak (not chased; for a later agent): two runs WITHOUT UFSM_LAT_XSLAB, same command (test_lat_xslab's C array: --det 1, lat 4,
+lat-guide 3, fstem 16, rv / ink / fib heads, muon, gpu-aug 3, lean 2 via UFSM_MEM_FREE_GB=0.05, UFSM_HEAD_SLAB_Z=8), UFSM_DET_TRACE=1: the
+step-1 start hashes (x, labels, params) agree; at step 2's start x and labels agree and the params hash differs (8afeb7f4.. vs abcd2cfb..),
+so step 1's update is not deterministic. The logged losses (4 decimals) stayed equal for 7 steps. Which tensor: not localised (the
+trace hashes the whole parameter vector; a per-tensor hash at step 2 is the next step). topoloss saw a last-digit loss wobble on the
+plain head under --det (gpuslot 7695db25). Logs: /vesuvius/ufsm/vramperf/xdet/off.log, off2.log.
+
+2-GPU split (--split z with --lat 4, g_lsplit): scratch2 ran P 1024 at 11.59 GB/card with hs_z 8 and onfly 768; halo +3-6 % compute,
+GPUs ~92 % busy, staged peer copies 14-17 GB/s.
+
+Slab windows (--Pz 128, P 1152-1536), parked: with --lat, Pz must be a multiple of 128; the sampler refuses slabs with --echo-max, gpu-aug
+(CPU fallback, DEFAULTED), geometry augmentation and scanner augmentation, so a slab run is not w24's recipe. The CPU sampler-only check at
+P 1536 was OOM-killed (rc 137) at a 30 GB memcap, and the split's sampler-only check at P 1024 filled the 40 GB dev slice (rc 137, it
+also killed a neighbour's job): host batch slots grow with the window x slots; size sampler-only checks at these P in the train slice.
+
 ## Wrap-count (topology) loss `--topo-lambda` and the phase-near component filter (2026-11-27, branch topoloss-20261127, topoloss)
 
 **Why.** w24 puts confident extra sheets into packed 1667 boxes: at phase-near conf > 0.6, C10 pred → GT is 19.8 um vs 4.8 for try9, with
