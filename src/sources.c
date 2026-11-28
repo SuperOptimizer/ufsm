@@ -470,7 +470,7 @@ static sources *sources_load_(const char *path) {
                 z3 *ct = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache), *cz = ct ? mesh_codes_open(md, mv, mm, L, ct, 0) : nullptr;
                 if (cz && nd) {   /* (its own CT handle: a mesh-codes array owns and closes its base) */
                     z3 *ct2 = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache);
-                    if (!ct2 || !(mc->neg = mesh_codes_open(nd, nv, mm, L, ct2, 0))) { if (ct2) z3_close(ct2); z3_close(cz); cz = nullptr; }
+                    if (!ct2 || !(mc->neg = mesh_codes_open(nd, nv, mm, L, ct2, 0))) { z3_close(cz); cz = nullptr; }   /* (ct2: taken over, closed on failure too) */
                 }
                 z3 *z = cz ? z3_open_derived(cz, 255, mrecto_read, mc, mrecto_free) : nullptr;
                 if (!z) { if (cz) z3_close(cz); mrecto_free(mc); fprintf(stderr, "sources: %s/%s: cannot open the onfly meshes %s (level %d of the CT)\n", s->name, CHNAME[c], md, L); json_free(j); sources_free(S); return nullptr; }
