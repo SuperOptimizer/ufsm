@@ -767,8 +767,18 @@ static void rs_edt(const uint8_t *m, const int64_t n[3], float *d) {
     free(f); free(o); free(zz); free(v);
 }
 /* the predicted surface over region (o, n) of the prediction grid: rv recto face (axis) or prob >= t */
-typedef struct { const rs_vol *pv; int isrv, t; const au_axis *ax; double adiv, fd; } rs_pred;
+typedef struct { const rs_vol *pv; int isrv, t; const au_axis *ax; double adiv, fd, shift; } rs_pred;
+/* the radial unit vector (y, x) away from the axis at prediction voxel (z, y, x); 0 on the axis */
+static int rs_radial(const au_axis *ax, double adiv, int64_t z, int64_t y, int64_t x, double *uy, double *ux) {
+    double cy, cx; au_axis_at(ax, (z + 0.5) * adiv, &cy, &cx); cy = cy / adiv - 0.5; cx = cx / adiv - 0.5;
+    const double dy = y - cy, dx = x - cx, l = sqrt(dy * dy + dx * dx); if (!(l > 0)) return 0;
+    *uy = dy / l; *ux = dx / l; return 1;
+}
 static int rs_surf(const rs_pred *p, int64_t z, int64_t y, int64_t x) {
+    if (p->shift != 0) {   /* --shift S: the surface map moved S voxels away from the axis (the recto map as a verso guess) */
+        double uy, ux; if (!p->ax || !rs_radial(p->ax, p->adiv, z, y, x, &uy, &ux)) return 0;
+        y = (int64_t)llround(y - p->shift * uy); x = (int64_t)llround(x - p->shift * ux);
+    }
     const int r = rs_at(p->pv, z, y, x); if (r <= 0) return 0;
     if (!p->isrv) return r >= p->t;
     if (r < p->t) return 0;
@@ -788,23 +798,27 @@ static int rs_parse6(const char *s, int64_t *b, int nb) {   /* nb comma-separate
 }
 
 int cmd_atlas_rvscore(int argc, char **argv) {
+    int probz = 0;   /* --probz ROOT KEY: a stored uint8 probability (x 255; a surface net's recto channel), read as --rv's volume, scored as --prob */
     const char *rvr = nullptr, *rvk = nullptr, *pr = nullptr, *pk = nullptr, *cr = nullptr, *ck = nullptr, *gr = nullptr, *gk = nullptr;
     for (int i = 2; i + 2 < argc; i++) {
         if (!strcmp(argv[i], opt_n("--rv"))) { rvr = argv[i + 1]; rvk = argv[i + 2]; }
+        if (!strcmp(argv[i], opt_n("--probz"))) { rvr = argv[i + 1]; rvk = argv[i + 2]; probz = 1; }
         if (!strcmp(argv[i], opt_n("--phase"))) { pr = argv[i + 1]; pk = argv[i + 2]; }
         if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
         if (!strcmp(argv[i], opt_n("--codes"))) { gr = argv[i + 1]; gk = argv[i + 2]; }
     }
     const char *npy = at_opt(argc, argv, "--prob", nullptr);
-    if (!rvr == !npy) { fprintf(stderr, "usage: ufsm atlas-rvscore (--rv ROOT KEY | --prob F.npy --prob-origin z,y,x) [--axis A.json --axis-div D] [--tag T] [--out F]\n"
+    if (!rvr == !npy) { fprintf(stderr, "usage: ufsm atlas-rvscore (--rv ROOT KEY | --probz ROOT KEY | --prob F.npy --prob-origin z,y,x) [--axis A.json --axis-div D] [--tag T] [--out F]\n"
                                 "       [--box z,y,x,nz,ny,nx --phase ROOT KEY [--phase-div S] [--ct ROOT KEY --iso 64] [--codes ROOT KEY --codes-scale S]]\n"
                                 "       [--patches INDEX.tsv --ids FILE [--every 2] [--d 2] [--patch-thr 0.5]]\n"); return 2; }
     const char *tag = at_opt(argc, argv, "--tag", "-"), *boxs = at_opt(argc, argv, "--box", nullptr), *idx = at_opt(argc, argv, "--patches", nullptr);
     const char *axf = at_opt(argc, argv, "--axis", nullptr);
+    const double shift = atof(at_opt(argc, argv, "--shift", "0"));
     const double adiv = atof(at_opt(argc, argv, "--axis-div", at_opt(argc, argv, "--rv-div", "1"))), fd = atof(at_opt(argc, argv, "--face-d", "2"));
     au_axis ax = {0};
     if (axf && au_axis_load(&ax, axf)) { fprintf(stderr, "atlas-rvscore: cannot read --axis %s\n", axf); return 2; }
-    if (rvr && !axf) { fprintf(stderr, "atlas-rvscore: --rv needs --axis (the recto face is found towards the axis)\n"); return 2; }
+    const int isrv = rvr && !probz;
+    if (isrv && !axf) { fprintf(stderr, "atlas-rvscore: --rv needs --axis (the recto face is found towards the axis)\n"); return 2; }
     if (!(adiv > 0)) { fprintf(stderr, "atlas-rvscore: --axis-div > 0\n"); return 2; }
     int64_t po[3] = {0, 0, 0};
     if (npy && rs_parse6(at_opt(argc, argv, "--prob-origin", ""), po, 3)) { fprintf(stderr, "atlas-rvscore: --prob needs --prob-origin z,y,x\n"); return 2; }
@@ -826,7 +840,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
         const int64_t pho[3] = {b[0] / S, b[1] / S, b[2] / S}, phn[3] = {(b[0] + b[3] + S - 1) / S - b[0] / S, (b[1] + b[4] + S - 1) / S - b[1] / S, (b[2] + b[5] + S - 1) / S - b[2] / S};
         if (rs_load(&ph, pr, pk, pho, phn) || (rvr && rs_load(&rv, rvr, rvk, ro, rn))) { rs_free(&rv); rs_free(&ph); rc = 1; goto done; }
         const rs_vol *pv = rvr ? &rv : &npv;
-        if (rvr && cr) {   /* side accuracy on papyrus */
+        if (isrv && cr) {   /* side accuracy on papyrus */
             if (rs_load(&ct, cr, ck, b, b + 3)) { rs_free(&rv); rs_free(&ph); rs_free(&ct); rc = 1; goto done; }
             uint64_t rr = 0, rn_ = 0, vv = 0, vn = 0, skip = 0;
             for (int64_t z = b[0]; z < b[0] + b[3]; z++) for (int64_t y = b[1]; y < b[1] + b[4]; y++) for (int64_t x = b[2]; x < b[2] + b[5]; x++) {
@@ -840,18 +854,28 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             if (!(rn_ + vn)) rc = 1;
             rs_free(&ct);
         }
-        if (gr) {   /* F1 of the surface vs the GT sheets */
-            const double cs = atof(at_opt(argc, argv, "--codes-scale", "1"));
+        const char *gfs = at_opt(argc, argv, "--gt-face", nullptr); const int gface = !gfs ? 0 : !strcmp(gfs, "recto") ? 1 : !strcmp(gfs, "verso") ? 2 : -1;
+        if (gface < 0 || (gface && !axf)) { fprintf(stderr, "atlas-rvscore: --gt-face recto|verso (needs --axis and --ct)\n"); rs_free(&rv); rs_free(&ph); rc = 2; goto done; }
+        if (gr || gface) {   /* F1 of the surface vs the GT sheets (codes) or the GT recto / verso face (CT + phase) */
+            const double cs = gface ? 1 : atof(at_opt(argc, argv, "--codes-scale", "1"));
             const int up = cs < 0.99 ? (int)lround(1 / cs) : 1, dn = cs > 1.01 ? (int)lround(cs) : 1;
             int64_t go[3], gn[3]; for (int k = 0; k < 3; k++) { go[k] = ro[k] < 0 ? 0 : (ro[k] * up) / dn; gn[k] = ((ro[k] + rn[k]) * up + dn - 1) / dn - go[k]; }
-            rs_vol gv = {0}; if (rs_load(&gv, gr, gk, go, gn)) { rs_free(&rv); rs_free(&ph); rs_free(&gv); rc = 1; goto done; }
+            rs_vol gv = {0}, gc = {0};
+            if (gface) { if (!cr || rs_load(&gc, cr, ck, ro, rn)) { fprintf(stderr, "atlas-rvscore: --gt-face needs a readable --ct over the box + 16\n"); rs_free(&rv); rs_free(&ph); rs_free(&gc); rc = 1; goto done; } }
+            else if (rs_load(&gv, gr, gk, go, gn)) { rs_free(&rv); rs_free(&ph); rs_free(&gv); rc = 1; goto done; }
             const size_t nv = (size_t)rn[0] * rn[1] * rn[2];
             uint8_t *G = calloc(nv, 1), *K = calloc(nv, 1), *P = malloc(nv); float *dg = malloc(nv * sizeof *dg), *dp = malloc(nv * sizeof *dp);
             if (!G || !K || !P || !dg || !dp) { fprintf(stderr, "atlas-rvscore: out of memory\n"); free(G); free(K); free(P); free(dg); free(dp); rs_free(&rv); rs_free(&ph); rs_free(&gv); rc = 1; goto done; }
             uint64_t ng = 0;
             for (int64_t z = 0; z < rn[0]; z++) for (int64_t y = 0; y < rn[1]; y++) for (int64_t x = 0; x < rn[2]; x++) {
                 const int64_t Z = ro[0] + z, Y = ro[1] + y, X = ro[2] + x; const size_t i = ((size_t)z * rn[1] + y) * rn[2] + x; int s = 0;
-                for (int a = 0; a < up && !s; a++) for (int c = 0; c < up && !s; c++) for (int e = 0; e < up && !s; e++) s = rs_at(&gv, (Z * up + a) / dn, (Y * up + c) / dn, (X * up + e) / dn) > 0;
+                if (gface) {   /* the GT face: papyrus on the recto half-turn (phase < 126) whose neighbour face-d voxels towards (recto) / away from (verso) the axis is void */
+                    const int p = rs_at(&ph, Z / S, Y / S, X / S); double uy, ux;
+                    if (p >= 0 && p < 126 && rs_at(&gc, Z, Y, X) >= iso && rs_radial(&ax, adiv, Z, Y, X, &uy, &ux)) {
+                        const double sg = gface == 1 ? -fd : fd; const int q = rs_at(&gc, Z, (int64_t)llround(Y + sg * uy), (int64_t)llround(X + sg * ux));
+                        s = q >= 0 && q < iso;
+                    }
+                } else for (int a = 0; a < up && !s; a++) for (int c = 0; c < up && !s; c++) for (int e = 0; e < up && !s; e++) s = rs_at(&gv, (Z * up + a) / dn, (Y * up + c) / dn, (X * up + e) / dn) > 0;
                 G[i] = (uint8_t)s;
                 if (Z >= b[0] && Y >= b[1] && X >= b[2] && Z < b[0] + b[3] && Y < b[1] + b[4] && X < b[2] + b[5]) { const int p = rs_at(&ph, Z / S, Y / S, X / S); K[i] = p >= 0 && p != 255; }
                 ng += G[i] && K[i];
@@ -859,7 +883,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             rs_edt(G, rn, dg);
             double bF = -1, bP = 0, bR = 0, hF = -1, hP = 0, hR = 0; int bt = 0; uint64_t bnp = 0, hnp = 0;
             for (int t = 0; t < nthr; t++) {
-                rs_pred sp = {pv, rvr != nullptr, thr[t], &ax, adiv, fd}; rs_surfmask(&sp, ro, rn, P);
+                rs_pred sp = {pv, isrv, thr[t], axf ? &ax : nullptr, adiv, fd, shift}; rs_surfmask(&sp, ro, rn, P);
                 uint64_t npd = 0, pok = 0, gok = 0;
                 for (size_t i = 0; i < nv; i++) if (P[i] && K[i]) { npd++; pok += dg[i] <= 2; }
                 if (!npd || !ng) { fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tpred_vox\t0\n", tag, boxs, thr[t] / 255.0); continue; }
@@ -873,7 +897,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             if (bF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, bt / 255.0, bP, bR, bF, bnp, ng);
             else rc = 1;
             if (hF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1@0.5\t%s\tthr\t0.502\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, hP, hR, hF, hnp, ng);
-            free(G); free(K); free(P); free(dg); free(dp); rs_free(&gv);
+            free(G); free(K); free(P); free(dg); free(dp); rs_free(&gv); rs_free(&gc);
         }
         rs_free(&rv); rs_free(&ph); did = 1;
     }
@@ -900,7 +924,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor((lo[k] - dd - 4) / adiv); n[k] = (int64_t)ceil((hi[k] + dd + 4) / adiv) - o[k] + 1; }
             rs_vol rv = {0};
             if (rvr && rs_load(&rv, rvr, rvk, o, n)) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&rv); skipped++; continue; }
-            const rs_vol *pv = rvr ? &rv : &npv; rs_pred sp = {pv, rvr != nullptr, pt, &ax, adiv, fd};
+            const rs_vol *pv = rvr ? &rv : &npv; rs_pred sp = {pv, isrv, pt, &ax, adiv, fd, shift};
             np++;
             for (int r = 1; r + 1 < h; r += ev) for (int c = 1; c + 1 < w; c += ev) {
                 const size_t i = (size_t)r * w + c;
@@ -914,13 +938,13 @@ int cmd_atlas_rvscore(int argc, char **argv) {
                 const int64_t qz = (int64_t)floor(X[2][i] / adiv), qy = (int64_t)floor(X[1][i] / adiv), qx = (int64_t)floor(X[0][i] / adiv);
                 if (rs_at(pv, qz, qy, qx) <= 0) { skipped++; continue; }
                 int s[2] = {1, 1};
-                if (rvr) for (int k = 0; k < 2; k++) {
+                if (isrv) for (int k = 0; k < 2; k++) {
                     const double sg = k ? -dd : dd, px = X[0][i] + sg * nr[0] / l, py = X[1][i] + sg * nr[1] / l, pz = X[2][i] + sg * nr[2] / l;
                     s[k] = rs_at(pv, (int64_t)floor(pz / adiv), (int64_t)floor(py / adiv), (int64_t)floor(px / adiv));
                 }
                 if (s[0] <= 0 || s[1] <= 0) { skipped++; continue; }
                 nodes++;
-                if (rvr) { outr += s[0] > 128; inv += s[1] <= 128; both += s[0] > 128 && s[1] <= 128; dsum += s[0] - s[1]; }
+                if (isrv) { outr += s[0] > 128; inv += s[1] <= 128; both += s[0] > 128 && s[1] <= 128; dsum += s[0] - s[1]; }
                 int hit = 0;
                 for (int a = -2; a <= 2 && !hit; a++) for (int bb = -2; bb <= 2 && !hit; bb++) for (int e = -2; e <= 2 && !hit; e++)
                     if (a * a + bb * bb + e * e <= 4) hit = rs_surf(&sp, qz + a, qy + bb, qx + e);
@@ -930,7 +954,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
         }
         fclose(f);
         const double N = nodes ? (double)nodes : NAN;
-        if (rvr) fprintf(of, "atlas-rvscore\t%s\tpatches\t%zu\tnodes\t%" PRIu64 "\touter_recto\t%.4f\tinner_verso\t%.4f\tboth\t%.4f\tmean_out_minus_in\t%.2f\trecall2\t%.4f\tskipped\t%" PRIu64 "\n",
+        if (isrv) fprintf(of, "atlas-rvscore\t%s\tpatches\t%zu\tnodes\t%" PRIu64 "\touter_recto\t%.4f\tinner_verso\t%.4f\tboth\t%.4f\tmean_out_minus_in\t%.2f\trecall2\t%.4f\tskipped\t%" PRIu64 "\n",
                          tag, np, nodes, outr / N, inv / N, both / N, dsum / N, near / N, skipped);
         else fprintf(of, "atlas-rvscore\t%s\tpatches\t%zu\tnodes\t%" PRIu64 "\trecall2\t%.4f\tthr\t%.3f\tskipped\t%" PRIu64 "\n", tag, np, nodes, near / N, pt / 255.0, skipped);
         if (!nodes) rc = 1;
@@ -942,4 +966,68 @@ done:
     if (outp) fclose(of);
     rs_free(&npv); free(ax.z); free(ax.y); free(ax.x);
     return rc;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------------------------
+   ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--tag T] [--out F] (2026-11-28, atlas): which way
+   do ATLAS patches face? For every --every-th node the grid normal is oriented away from the axis and the CT (level 0, the patch's voxels)
+   is read at node +- d along it. The recto face (DESIGN 2026-10-09: the recto faces the axis) has its papyrus outward, so CT(+d) > CT(-d).
+   Per patch: the share of nodes with CT(out) > CT(in) (ties and CT 0 skipped); the patch faces the axis when that share is > 0.5.
+   Rows: one "face" row per patch, then a summary (patches, facing share, mean node share, mean CT out - in). */
+int cmd_atlas_face(int argc, char **argv) {
+    const char *idx = argc > 2 && argv[2][0] != '-' ? argv[2] : nullptr, *idsf = at_opt(argc, argv, "--ids", nullptr), *axf = at_opt(argc, argv, "--axis", nullptr);
+    const char *cr = nullptr, *ck = nullptr;
+    for (int i = 2; i + 2 < argc; i++) if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
+    if (!idx || !idsf || !axf || !cr) { fprintf(stderr, "usage: ufsm atlas-face INDEX.tsv --ids FILE --axis AXIS.json --ct ROOT KEY [--d 2] [--every 4] [--tag T] [--out F]\n"); return 2; }
+    const double dd = atof(at_opt(argc, argv, "--d", "2")); const int ev = atoi(at_opt(argc, argv, "--every", "4")); const char *tag = at_opt(argc, argv, "--tag", "-");
+    if (!(dd > 0) || ev < 1) { fprintf(stderr, "atlas-face: --d > 0, --every >= 1\n"); return 2; }
+    au_axis ax; if (au_axis_load(&ax, axf)) { fprintf(stderr, "atlas-face: cannot read --axis %s\n", axf); return 2; }
+    const char *outp = at_opt(argc, argv, "--out", nullptr); FILE *of = outp ? fopen(outp, "a") : stdout;
+    if (!of) { fprintf(stderr, "atlas-face: cannot write %s\n", outp); return 1; }
+    char dir[2048]; snprintf(dir, sizeof dir, "%s", idx); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else snprintf(dir, sizeof dir, ".");
+    FILE *f = fopen(idsf, "r"); if (!f) { fprintf(stderr, "atlas-face: cannot read %s\n", idsf); return 1; }
+    char **ids = nullptr; size_t ni = 0; char ln[4096];
+    while (fgets(ln, sizeof ln, f)) { char *t = strtok(ln, "\t\n "); if (!t) continue; ids = realloc(ids, sizeof *ids * (ni + 1)); ids[ni++] = strdup(t); }
+    fclose(f); qsort(ids, ni, sizeof *ids, au_scmp);
+    f = fopen(idx, "r"); if (!f) { fprintf(stderr, "atlas-face: cannot read %s\n", idx); return 1; }
+    size_t np = 0, facing = 0; double sshare = 0, sdiff = 0; int rc = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "id\t", 3)) continue;
+        char *tok[16]; int nt = 0; for (char *s = strtok(ln, "\t\n"); s && nt < 16; s = strtok(nullptr, "\t\n")) tok[nt++] = s;
+        if (nt < 16) continue;
+        const char *key = tok[0]; if (!bsearch(&key, ids, ni, sizeof *ids, au_scmp)) continue;
+        char d[2600]; float *X[3]; int w = 0, h = 0, w2, h2; static const char *const nm[3] = {"x.tif", "y.tif", "z.tif"};
+        for (int a = 0; a < 3; a++) { snprintf(d, sizeof d, "%s/%s/%s.tifxyz/%s", dir, tok[1], tok[0], nm[a]); X[a] = img_read_f32(d, a ? &w2 : &w, a ? &h2 : &h); }
+        if (!X[0] || !X[1] || !X[2] || w2 != w || h2 != h) { fprintf(stderr, "atlas-face: cannot read %s\n", tok[0]); for (int a = 0; a < 3; a++) free(X[a]); rc = 1; continue; }
+        int64_t o[3], n[3]; const double lo[3] = {atof(tok[12]), atof(tok[11]), atof(tok[10])}, hi[3] = {atof(tok[15]), atof(tok[14]), atof(tok[13])};
+        for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - dd - 2); n[k] = (int64_t)ceil(hi[k] + dd + 2) - o[k] + 1; }
+        rs_vol ct = {0};
+        if (rs_load(&ct, cr, ck, o, n)) { for (int a = 0; a < 3; a++) free(X[a]); rs_free(&ct); rc = 1; continue; }
+        uint64_t nn = 0, nout = 0; double diff = 0;
+        for (int r = 1; r + 1 < h; r += ev) for (int c = 1; c + 1 < w; c += ev) {
+            const size_t i = (size_t)r * w + c;
+            if (X[2][i] < 0 || X[2][i - 1] < 0 || X[2][i + 1] < 0 || X[2][i - w] < 0 || X[2][i + w] < 0) continue;
+            double du[3], dv[3], nr[3];
+            for (int a = 0; a < 3; a++) { du[a] = X[a][i + 1] - X[a][i - 1]; dv[a] = X[a][i + w] - X[a][i - w]; }
+            nr[0] = du[1] * dv[2] - du[2] * dv[1]; nr[1] = du[2] * dv[0] - du[0] * dv[2]; nr[2] = du[0] * dv[1] - du[1] * dv[0];
+            const double l = sqrt(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]); if (!(l > 0)) continue;
+            double cy, cx; au_axis_at(&ax, X[2][i], &cy, &cx);
+            if (nr[0] * (X[0][i] - cx) + nr[1] * (X[1][i] - cy) < 0) for (int a = 0; a < 3; a++) nr[a] = -nr[a];
+            int s[2];
+            for (int k = 0; k < 2; k++) { const double sg = k ? -dd : dd;
+                s[k] = rs_at(&ct, (int64_t)floor(X[2][i] + sg * nr[2] / l + 0.5), (int64_t)floor(X[1][i] + sg * nr[1] / l + 0.5), (int64_t)floor(X[0][i] + sg * nr[0] / l + 0.5)); }
+            if (s[0] <= 0 || s[1] <= 0 || s[0] == s[1]) continue;
+            nn++; nout += s[0] > s[1]; diff += s[0] - s[1];
+        }
+        rs_free(&ct); for (int a = 0; a < 3; a++) free(X[a]);
+        if (!nn) continue;
+        const double sh = (double)nout / nn; np++; facing += sh > 0.5; sshare += sh; sdiff += diff / nn;
+        fprintf(of, "atlas-face\t%s\tpatch\t%s\tnodes\t%" PRIu64 "\tout_brighter\t%.4f\tmean_out_minus_in\t%.2f\n", tag, tok[0], nn, sh, diff / nn);
+    }
+    fclose(f);
+    fprintf(of, "atlas-face\t%s\tsummary\tpatches\t%zu\tfacing_axis\t%.4f\tmean_node_share\t%.4f\tmean_out_minus_in\t%.2f\n", tag, np, np ? (double)facing / np : NAN, np ? sshare / np : NAN, np ? sdiff / np : NAN);
+    if (outp) fclose(of);
+    for (size_t k = 0; k < ni; k++) free(ids[k]);
+    free(ids); free(ax.z); free(ax.y); free(ax.x);
+    return np ? rc : 1;
 }

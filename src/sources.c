@@ -191,6 +191,49 @@ static void arr_generation(const char *dir, int depth, long long *nf, long long 
     }
     closedir(d);
 }
+/* a recto target from q-assigned (or any) surface meshes on the fly (2026-11-28, atlas: ATLAS recto patches for train --task band_affinity
+   --verso): "targets": {"recto": {"onfly": {"meshes": {"dir", "value" ("q.tif"), "map", "level" (0)}, "thick" (1), "known" (4)}}}. The
+   mesh codes (meshcodes.h) of a box are stamped; the label is prob254: 254 within "thick" voxels (Euclidean) of a stamped voxel, 0 within
+   "known" voxels (a cube) of one, 255 (unknown) beyond, so the unlabelled sheets around a patch are never taught "not recto". */
+typedef struct { int thick, known; } mrecto_ctx;
+static int mrecto_read(void *ctx, z3 *base, const int64_t o[3], const int64_t n[3], uint8_t *out, int nthreads) {
+    const mrecto_ctx *c = ctx; const int R = c->known > c->thick ? c->known : c->thick, T = c->thick; const z3_meta *m = z3_meta_of(base);
+    int64_t po[3], pn[3], lo[3], ln[3];
+    for (int k = 0; k < 3; k++) { po[k] = o[k] - R; pn[k] = n[k] + 2 * R; lo[k] = po[k] < 0 ? 0 : po[k]; const int64_t e = po[k] + pn[k] > m->shape[k] ? m->shape[k] : po[k] + pn[k]; ln[k] = e - lo[k]; }
+    const size_t np = (size_t)pn[0] * pn[1] * pn[2]; uint8_t *S = calloc(np, 1), *A = malloc(np), *B = malloc(np);
+    if (!S || !A || !B) { free(S); free(A); free(B); return -1; }
+    if (ln[0] > 0 && ln[1] > 0 && ln[2] > 0) {
+        uint8_t *rb = malloc((size_t)ln[0] * ln[1] * ln[2]);
+        if (!rb || z3_read(base, lo, ln, rb, nthreads)) { free(rb); free(S); free(A); free(B); return -1; }
+        for (int64_t z = 0; z < ln[0]; z++) for (int64_t y = 0; y < ln[1]; y++) for (int64_t x = 0; x < ln[2]; x++)
+            S[((size_t)(z + lo[0] - po[0]) * pn[1] + (y + lo[1] - po[1])) * pn[2] + (x + lo[2] - po[2])] = rb[((size_t)z * ln[1] + y) * ln[2] + x] != 0;
+        free(rb);
+    }
+    /* the known cube: separable running max of S, radius R, along x, y, z (A <- S, B <- A, A <- B) */
+    const int64_t st[3] = {pn[1] * pn[2], pn[2], 1};
+    const uint8_t *src = S; uint8_t *dst = A;
+    for (int ax = 2; ax >= 0; ax--) {
+        for (size_t i = 0; i < np; i++) {
+            const int64_t q = (int64_t)(i / st[ax]) % pn[ax]; uint8_t v = 0;
+            for (int d = -R; d <= R && !v; d++) { const int64_t qq = q + d; if (qq >= 0 && qq < pn[ax]) v = src[(int64_t)i + d * st[ax]]; }
+            dst[i] = v;
+        }
+        src = dst; dst = dst == A ? B : A;
+    }
+    const uint8_t *K = src;   /* (three passes: the result is in A) */
+    for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++) {
+        const int64_t Z = z + R, Y = y + R, X = x + R; const size_t i = ((size_t)Z * pn[1] + Y) * pn[2] + X; uint8_t v = 255;
+        if (K[i]) {
+            v = 0;
+            for (int a = -T; a <= T && !v; a++) for (int b = -T; b <= T && !v; b++) for (int d = -T; d <= T && !v; d++)
+                if (a * a + b * b + d * d <= T * T && S[((size_t)(Z + a) * pn[1] + (Y + b)) * pn[2] + (X + d)]) v = 254;
+        }
+        out[((size_t)z * n[1] + y) * n[2] + x] = v;
+    }
+    free(S); free(A); free(B);
+    return 0;
+}
+
 static z3 *onfly_codes_open(const source *s, const json *e, const json *of, int extra, int plev, char *key, size_t nkey) {
     key[0] = 0;
     const json *mj = json_get(e, "meshes"); if (!mj && e != of) mj = json_get(of, "meshes");
@@ -402,6 +445,24 @@ static sources *sources_load_(const char *path) {
             if (!t && c == CH_FIBV) t = json_get(tg, "fiber_v");
             for (int l = 0; l < MAXLEV; l++) s->tgt_present[c][l] = -1;
             if (!t) continue;
+            if (t->type == J_OBJ && json_get(t, "onfly") && json_get(json_get(t, "onfly"), "meshes")) {   /* the recto band from meshes (mrecto_read) */
+                const json *of = json_get(t, "onfly"), *mj = json_get(of, "meshes");
+                const char *md = json_str(json_get(mj, "dir"), nullptr), *mv = json_str(json_get(mj, "value"), "q.tif"), *mm = json_str(json_get(mj, "map"), nullptr);
+                const int L = (int)json_num(json_get(mj, "level"), json_num(json_get(of, "level"), 0));
+                mrecto_ctx *mc = malloc(sizeof *mc); if (mc) { mc->thick = (int)json_num(json_get(of, "thick"), 1); mc->known = (int)json_num(json_get(of, "known"), 4); }
+                if (c != CH_RECTO || !md || !mc || L < 0 || L >= MAXLEV || mc->thick < 0 || mc->known < 1 || mc->known > 32 || !mesh_codes_open) {
+                    fprintf(stderr, "sources: %s/%s: an onfly \"meshes\" target is \"recto\" with a \"dir\", level 0..%d, thick >= 0, known 1..32 (and meshcodes.o)\n", s->name, CHNAME[c], MAXLEV - 1);
+                    free(mc); json_free(j); sources_free(S); return nullptr; }
+                z3 *ct = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache), *cz = ct ? mesh_codes_open(md, mv, mm, L, ct, 0) : nullptr;
+                z3 *z = cz ? z3_open_derived(cz, 255, mrecto_read, mc, free) : nullptr;
+                if (!z) { if (cz) z3_close(cz); free(mc); fprintf(stderr, "sources: %s/%s: cannot open the onfly meshes %s (level %d of the CT)\n", s->name, CHNAME[c], md, L); json_free(j); sources_free(S); return nullptr; }
+                fprintf(stderr, "sources: %s/%s: recto on the fly from the meshes %s (value %s, level %d): 254 within %d voxels, 0 within %d, unknown beyond\n",
+                        s->name, CHNAME[c], md, mv, L, mc->thick, mc->known);
+                s->tgt_prob[c] = s->tgt_prob254[c] = 1; s->tgt_min_level[c] = L; s->tgt_key[c] = strdup("onfly");
+                for (int l = 0; l < MAXLEV; l++) s->tgt_present[c][l] = 0;
+                s->tgt[c][L] = z; s->tgt_present[c][L] = 1;
+                continue;
+            }
             if (t->type == J_OBJ && json_get(t, "onfly")) {   /* {"onfly": {"segments", "level", "iso", "face", "holdout_file", "cache_mb"}}: the human-ink splat
                                                                  computed per chunk on first read (inksplat.h inkfly_open; == ink-splat --face --merge) */
                 if (!inkfly_open) { fprintf(stderr, "sources: %s/%s: an onfly ink target needs inksplat.o in this binary\n", s->name, CHNAME[c]); json_free(j); sources_free(S); return nullptr; }

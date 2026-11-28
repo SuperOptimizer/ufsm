@@ -375,7 +375,7 @@ wrap-align (unrollrun/sh/cmpviz.sh, area-weighted share of the snapped wraps fol
 
 The C21 middle slice with every arm's wraps (A red, B green, C blue): unrollrun/cmp/viz/c21_ABC.jpg.
 
-## ATLAS-15k as extra labels: import, audit, gate, recto A/B; rejected, no gain on GT (2026-11-27/28, branch atlas-20261127, atlas)
+## ATLAS-15k as extra labels: import, audit, gate, recto A/B (one-sided labels: recto bias) (2026-11-27/28, branch atlas-20261127, atlas)
 
 **Dataset.** huggingface.co/datasets/Qualzz20/ATLAS-15k (rev ac4b982a, CC BY-NC 4.0): 14,678 recto patches on 28 scrolls, 2,306 cm².
 - Each patch is an x / y / z float32 node grid at a 2-voxel spacing, -1 = no node. The mean grid is 221 x 221 nodes (~440 voxels).
@@ -543,11 +543,26 @@ surface band within 2 voxels of the GT sheets over the known-phase region, best 
 Paris4 HOLD 0.69, 1667 C2 0.67, C10 0.59. Peak 2.4 GB per window, 75-126 s per box on card 1. Its from_pretrained pulls unpinned weights;
 run offline from the pinned local files.
 
-### Recto-detection A/B result: ATLAS rejected (2026-11-28, card 0)
+### Recto-detection A/B result: one-sided labels gave a recto bias (2026-11-28, card 0)
 
-**Verdict: no gain; ATLAS stays out of training.** B2 − A2 balanced side accuracy is negative on all 7 GT boxes (−0.006 to −0.017).
-B2 gains only on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035 to +0.058), which are in-distribution for its new labels.
-Surface F2 is mixed within ±0.02. The ATLAS sources json stays an opt-in file; nothing is on by default.
+**Verdict (corrected 11-28 14:30, lead / user): the A/B rejected our one-sided labels, not the ATLAS surfaces.** B2 − A2 balanced side
+accuracy is negative on all 7 GT boxes (−0.006 to −0.017), but it splits into a recto bias:
+
+| box | recto recall A2 → B2 | Δ | verso recall A2 → B2 | Δ |
+|---|---|---|---|---|
+| 139-5 | 0.862 → 0.869 | +0.007 | 0.762 → 0.727 | −0.035 |
+| 139-2 | 0.832 → 0.849 | +0.017 | 0.703 → 0.665 | −0.038 |
+| HOLD | 0.889 → 0.891 | +0.002 | 0.690 → 0.653 | −0.037 |
+| C2 | 0.778 → 0.807 | +0.029 | 0.568 → 0.510 | −0.058 |
+| C10 | 0.869 → 0.888 | +0.019 | 0.677 → 0.641 | −0.036 |
+| C20 | 0.873 → 0.883 | +0.010 | 0.685 → 0.664 | −0.021 |
+| C23 | 0.866 → 0.863 | −0.003 | 0.647 → 0.639 | −0.008 |
+
+The ATLAS labels mark one face per sheet (the recto), and the phase built from a single sheet's q leaves the verso side mostly unknown, so B2
+learned "more recto". The surfaces themselves stay good: they align with the CT better than our meshes on every scroll, and on 0139 vs GT
+they sit at p50 1.65 vox (big 0.995 on the gated set). B2 also gains on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035
+to +0.058), in-distribution. Surface F2 is mixed within ±0.02. Next: a recto / verso net from the surfaces with the radial-direction
+flip (section above, 11-28). The ATLAS sources json stays an opt-in file; nothing is on by default.
 
 Recipe 1 (80 steps = 8 updates with --accum 10, lr 3e-4, no warmup) damaged the control: A vs base side balanced 139-5 0.58 vs 0.83,
 C2 0.51 vs 0.70 (gnorm 426 by step 20 without warmup, 130 with it). Discarded. Recipe 2, used for the table:
