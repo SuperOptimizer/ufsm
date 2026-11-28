@@ -1202,6 +1202,8 @@ static void upload_async(gpu_state *d, const batch *b, int i, int B, int P) {
     }
     if (d->hsplit) {   /* the derived-target planes now (read last by this step's head slabs, ev_hs); input and packed targets with upload_tail */
         nn_stream_wait(1, d->ev_hs);
+        if (d->xsl_on && !b->ct8) {   /* (g_xslab: this label stream would write into the level-0 gradient buffer during the backward: stop before it) */
+            fprintf(stderr, "UFSM_LAT_XSLAB: a training window without its source bytes (a host-built input): run without UFSM_LAT_XSLAB\n"); exit(1); }
         if (!b->ct8 && g_lstream) lab_stream(d, b, i, nullptr, B, P, 1);   /* (--lat: the input buffer is free once the forward has pooled it) */
         if (!b->ct8 && (!g_lstream || g_lcheck)) {   /* (--gpu-aug batches: the label warps read the radial records, which go with the input in the tail) */
             if (g_side) nn_h2d_copy_stream(d->sideb[i], b->side, (size_t)B * p3);
@@ -5424,7 +5426,8 @@ int cmd_train(int argc, char **argv) {
         if (g_xslab) {   /* UFSM_LAT_XSLAB: the input's own buffer goes; it lives in the level-0 gradient buffer, dead from the backward's end (the
                             input goes up after it, upload_tail) to the forward's input conversion; the head slabs write their planes again */
             void *xs_ = nullptr;
-            if (lean && d->hsplit && d->side < 0 && g_xs == 1 && xbytes() == 2) {   /* (the own buffer freed before the build: the plan counted it out) */
+            if (lean && d->hsplit && d->side < 0 && g_xs == 1 && xbytes() == 2 && g_gpu_aug) {   /* (the own buffer freed before the build: the plan counted it out;
+                                                                                                   no device augmentation: every window host-built, nothing to keep) */
                 nn_free(d->xb[0]); d->xb[0] = d->xb[1] = nullptr;
                 unet_build(d->u, (shape5){B, cfg.cin, g_Pz / 4, P / 4, P / 4}, 1); xs_ = xsl_scratch(d);
                 if (!xs_) { d->xb[0] = d->xb[1] = nn_malloc(p3 * 2); d->x = d->xb[d->cur]; }
@@ -5435,7 +5438,7 @@ int cmd_train(int argc, char **argv) {
                 d->xsl = nn_malloc((size_t)(g_hs_z + 2) * P * P * 2); d->xsl_on = 1;
             }
             if (g == 0) fprintf(stderr, "%slatent grid: UFSM_LAT_XSLAB: %s\n", xs_ ? "" : "DEFAULTED: ", xs_ ? "the CT channel in the level-0 gradient buffer, the kept bytes + the slab planes beside it"
-                                : "the CT channel keeps its own buffer (needs lean 2 with the split upload, and a level-0 gradient buffer of 2 B per voxel)");
+                                : "the CT channel keeps its own buffer (needs --gpu-aug in effect, lean 2 with the split upload, and a level-0 gradient buffer of 2 B per voxel)");
         }
         const char *e = nn_check(); if (e) { fprintf(stderr, "GPU %d: %s\n", d->dev, e); return 1; }
     }
