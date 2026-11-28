@@ -1072,7 +1072,8 @@ int cmd_atlas_verso(int argc, char **argv) {
     const char *axf = at_opt(argc, argv, "--axis", nullptr), *od = at_opt(argc, argv, "--out", nullptr), *tag = at_opt(argc, argv, "--tag", "-"), *stp = at_opt(argc, argv, "--stats", nullptr);
     const char *cr = nullptr, *ck = nullptr;
     for (int i = 2; i + 2 < argc; i++) if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
-    if (!idx || !md || !idsf || !axf || !cr || !od) { fprintf(stderr, "usage: ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--contrast 12] [--tmin 2 --tmax 16] [--gmin 1 --gmax 24] [--tag T] [--stats F]\n"); return 2; }
+    if (!idx || !md || !idsf || !axf || !cr || !od) { fprintf(stderr, "usage: ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--contrast 12] [--tmin 2 --tmax 16] [--gmin 1 --gmax 24] [--no-q Q] [--tag T] [--stats F]\n"); return 2; }
+    const char *nqs = at_opt(argc, argv, "--no-q", nullptr); const int noq = nqs != nullptr; const double qc = noq ? atof(nqs) : 0;   /* no q.tif: q = Q (scoring only) */
     const int iso = atoi(at_opt(argc, argv, "--iso", "64")), cmin = atoi(at_opt(argc, argv, "--contrast", "12"));   /* iso: the profile row only */
     const double tmin = atof(at_opt(argc, argv, "--tmin", "2")), tmax = atof(at_opt(argc, argv, "--tmax", "16")), gmin = atof(at_opt(argc, argv, "--gmin", "1")), gmax = atof(at_opt(argc, argv, "--gmax", "24"));
     if (!(tmax > tmin && gmax > gmin && tmin >= 0 && gmin >= 0)) { fprintf(stderr, "atlas-verso: tmin < tmax, gmin < gmax\n"); return 2; }
@@ -1093,7 +1094,9 @@ int cmd_atlas_verso(int argc, char **argv) {
         if (nt < 16) continue;
         const char *key = tok[0]; if (!bsearch(&key, ids, ni, sizeof *ids, au_scmp)) continue;
         char d[2600]; float *X[4]; int w = 0, h = 0, w2, h2; static const char *const nm[4] = {"x.tif", "y.tif", "z.tif", "q.tif"}; int bad = 0;
-        for (int a = 0; a < 4; a++) { snprintf(d, sizeof d, "%s/%s.tifxyz/%s", md, tok[0], nm[a]); X[a] = img_read_f32(d, a ? &w2 : &w, a ? &h2 : &h); bad |= !X[a] || (a && (w2 != w || h2 != h)); }
+        for (int a = 0; a < 4; a++) {
+            if (a == 3 && noq) { X[3] = malloc((size_t)w * h * sizeof **X); if (X[3]) for (size_t k = 0; k < (size_t)w * h; k++) X[3][k] = (float)qc; bad |= !X[3]; continue; }
+            snprintf(d, sizeof d, "%s/%s.tifxyz/%s", md, tok[0], nm[a]); X[a] = img_read_f32(d, a ? &w2 : &w, a ? &h2 : &h); bad |= !X[a] || (a && (w2 != w || h2 != h)); }
         if (bad) { fprintf(stderr, "atlas-verso: cannot read %s/%s.tifxyz (with q.tif)\n", md, tok[0]); for (int a = 0; a < 4; a++) free(X[a]); rc = 1; continue; }
         int64_t o[3], n[3]; const double lo[3] = {atof(tok[12]), atof(tok[11]), atof(tok[10])}, hi[3] = {atof(tok[15]), atof(tok[14]), atof(tok[13])};
         for (int k = 0; k < 3; k++) { o[k] = (int64_t)floor(lo[k] - M); n[k] = (int64_t)ceil(hi[k] + M) - o[k] + 1; }
