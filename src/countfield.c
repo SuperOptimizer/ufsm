@@ -670,6 +670,26 @@ int cmd_count_field(int argc, char **argv) {
     }
     fit_fields_buf g; if (fit_fields_load(in, 0, 0, 0, &g)) { fprintf(stderr, "count-field: cannot load %s\n", in); return 1; }   /* geometry + the axis table */
     const int D = g.shape[0], H = g.shape[1], W = g.shape[2], na = (int)(D * g.h) + 1; const size_t n = (size_t)D * H * W, HW = (size_t)H * W;
+    if (*cf_opt(argc, argv, "--axis-fix", "")) {
+        /* --axis-fix F (ufsm annot-import's axisfix.txt: z y x box-local native per hand-placed umbilicus point): the axis table moved
+           onto those points, the offsets interpolated linearly in z between them and faded to 0 over --axis-fix-taper native voxels
+           (default 512) beyond the first / last; the ref model (--model) carries the moved table */
+        FILE *af = fopen(cf_opt(argc, argv, "--axis-fix", ""), "r"); if (!af) { fprintf(stderr, "count-field: cannot read --axis-fix %s\n", cf_opt(argc, argv, "--axis-fix", "")); return 1; }
+        enum { AFN = 4096 }; static double az[AFN], ady[AFN], adx[AFN]; int nf = 0; double zz, yy, xx;
+        while (nf < AFN && fscanf(af, "%lf %lf %lf", &zz, &yy, &xx) == 3) { az[nf] = zz; ady[nf] = yy - cf_axis_at(g.cy, na, zz); adx[nf] = xx - cf_axis_at(g.cx, na, zz); nf++; }
+        fclose(af);
+        for (int i = 1; i < nf; i++) for (int k = i; k > 0 && az[k] < az[k - 1]; k--) {   /* (by z) */
+            double t = az[k]; az[k] = az[k - 1]; az[k - 1] = t; t = ady[k]; ady[k] = ady[k - 1]; ady[k - 1] = t; t = adx[k]; adx[k] = adx[k - 1]; adx[k - 1] = t; }
+        const double tap = opt_atof("--axis-fix-taper", cf_opt(argc, argv, "--axis-fix-taper", "512")); double dmax = 0;
+        for (int i = 0; nf && i < na; i++) {
+            double dy, dx, f = 1;
+            if (i <= az[0]) { dy = ady[0]; dx = adx[0]; f = tap > 0 ? fmax(0, 1 - (az[0] - i) / tap) : i == az[0]; }
+            else if (i >= az[nf - 1]) { dy = ady[nf - 1]; dx = adx[nf - 1]; f = tap > 0 ? fmax(0, 1 - (i - az[nf - 1]) / tap) : i == az[nf - 1]; }
+            else { int k = 0; while (az[k + 1] < i) k++; const double t = (i - az[k]) / (az[k + 1] - az[k]); dy = ady[k] + t * (ady[k + 1] - ady[k]); dx = adx[k] + t * (adx[k + 1] - adx[k]); }
+            g.cy[i] += (float)(f * dy); g.cx[i] += (float)(f * dx); dmax = fmax(dmax, f * hypot(dy, dx));
+        }
+        fprintf(stderr, "count-field: --axis-fix: %d umbilicus points, the axis moved by up to %.1f native voxels (%.3f mm), taper %g\n", nf, dmax, dmax * g.um / 1000, tap);
+    }
     const double h = g.h;
     int P = opt_atoi("--pool", cf_opt(argc, argv, "--pool", "0"));
     if (P <= 0) { P = 1; while ((size_t)((D + P - 1) / P) * ((H + P - 1) / P) * ((W + P - 1) / P) > 48000000ull) P *= 2; if (P < 2 && n > 4000000) P = 2; }
