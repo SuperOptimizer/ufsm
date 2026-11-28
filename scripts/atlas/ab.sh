@@ -22,9 +22,9 @@ say "card 0 locked"
 # ---- the two arms
 for arm in A B; do
   OUT=$D/runs/$arm; [ -e $OUT.done ] && continue; mkdir -p $OUT
-  SRCJ=$D/sources-$arm.json; ECHOMAX=4; GPUAUG=3; STICK=8; . $D/args.sh
+  SRCJ=$D/sources-$arm.json; ECHOMAX=4; GPUAUG=3; STICK=8; CTGD=0; ONFLYGPU=0; FIBGPU=0; INKGPU=0; P=${TP:-640}; . $D/args.sh   # P 640: at 768 the 16 GB 5060 Ti plan left no room for the 0.96 GB first-step buffer (11-28)   # device indices inside CVD=0
   t0=$(date +%s)
-  CUDA_VISIBLE_DEVICES=0 UFSM_SAMPLER_THP=0 UFSM_NCPU=${NCPU:-16} timeout -k 30 $((STEPS * 60 + 900)) ~/bin/memcap -t -m 80G $U train "${A[@]}" > $OUT/train.log 2>&1
+  CUDA_VISIBLE_DEVICES=0 UFSM_SAMPLER_THP=0 UFSM_INKFLY_GPU_MB=${INKMB:-1024} UFSM_NCPU=${NCPU:-16} timeout -k 30 $((STEPS * 60 + 900)) ~/bin/memcap -t -m 80G $U train "${A[@]}" > $OUT/train.log 2>&1
   rc=$?; say "train $arm rc $rc $(( $(date +%s) - t0 )) s, DEFAULTED $(grep -c DEFAULTED $OUT/train.log), last: $(ls $OUT/*.ckpt 2> /dev/null | sort -V | tail -1)"
   [ $rc = 0 ] && touch $OUT.done
 done
@@ -63,12 +63,12 @@ flock -u 9; flock -u 8; exec 9>&- 8>&-
 touch $DONE; say "card 0 released ($DONE)"
 # ---- CPU scoring: one table (score.tsv)
 S=$D/score.tsv; : > $S
-sc() { UFSM_NCPU=6 ~/bin/memcap -m 16G $U atlas-rvscore "$@" --out $S 2>> $D/score.err; }
+sc() { UFSM_NCPU=6 ~/bin/memcap -m 16G ${US:-/vesuvius/ufsm/atlas/bin/ufsm-atlas-9} atlas-rvscore "$@" --out $S 2>> $D/score.err; }
 for arm in base A B mini; do
   while IFS=$'\t' read b k um lv box ax adiv kind; do
     read z y x nz ny nx < <(echo $box | tr , ' ')
     if [ $arm = mini ]; then [ -s $MI/out/${b}_m16.npy ] || continue; P=(--prob $MI/out/${b}_m16.npy --prob-origin $((z - 16)),$((y - 16)),$((x - 16)))
-    else o=$D/pred/$arm/$b; [ -e $o.ok ] || continue; P=(--rv $o rv/$(ls $o/rv | sort -g | head -1)); fi
+    else o=$D/pred/$arm/$b; [ -e $o.ok ] || continue; P=(--rv $o rv/$(ls $o/rv | grep -v json | sort -g | head -1)); fi
     case $kind in
       g139)  X=(--box $box --phase $G PHerc0139-wind-20261016/phase/18.72 --phase-div 2 --codes $G PHerc0139-wind-20261016/codes/18.72 --codes-scale 2);;
       gp4)   X=(--box $box --phase $G paris4-phaseA-evalboxes-20261114/phaseA/9.6 --codes $G paris4-q9p6/q-9p6.zarr/9.6 --codes-scale 1);;
