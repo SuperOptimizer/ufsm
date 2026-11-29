@@ -1,6 +1,10 @@
 /* ufsm annot-import: the winding annotator's marks (claude.ai artifact db, exported per collection to DB_DIR/{umbilicus,marks}/*.json)
    as count-field constraints in a fit-field set's frame (annot-20261128, lead 11-28).
-   ufsm annot-import DB_DIR SCROLL FIELDS OUT [--um U] [--unsure-w 0.5] [--pins 1 --dir D [--w-off O]] [--slice ID]
+   ufsm annot-import DB_DIR SCROLL FIELDS OUT --ref MODEL [--gate-thr 0.5] | --no-gate 1  [--um U] [--unsure-w 0.5] [--pins 1 --dir D [--w-off O]] [--slice ID]
+   The gate (default, lead 11-28): each ray step is checked against the current ref (a count-field model of FIELDS): its residual
+   W(b) - W(a) + dir (theta_b - theta_a - dtheta) / 2 pi - 1 (annot-check's); |res| >= --gate-thr is held out of pairs.f32 and listed in
+   OUT/review.json (mark id, step, ref turns, hand turns) for the annotator's review. Traces and links go in ungated. The first 1667
+   rays (level-1 tiles) counted 27 turns where the GT has 34; imposed ungated at --anchor-w 100 they cost 2 of 5 GT spans (DESIGN).
    The db (level-0 voxels of the mark's volume, x / y in the slice at z):
      umbilicus  one doc per slice {x, y, z, scroll}: the axis point at that z
      marks      kind "ray": origin (the umbilicus) and pts [[x, y], ..] at z, each point the next sheet outward (W + 1 per point; w a
@@ -16,6 +20,7 @@
    The volume's voxel size is parsed from the mark's "volume" ("...-2.399um-..."), else --um, else 2.399 with a DEFAULTED: line. */
 #include "json.h"
 #include "optcheck.h"
+#include "fit.h"
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
@@ -83,6 +88,14 @@ static int an_xy(const json *p, double *x, double *y) {
     *x = json_num(json_at(p, 0), NAN); *y = json_num(json_at(p, 1), NAN); return *x == *x && *y == *y;
 }
 
+/* the ref's W at a box-local native point and theta around the ref's own axis table */
+static double an_refW(const fit_model *m, const double q[3], double *th) {
+    const int na = (int)(m->D * m->h) + 1; double z = q[0], cy, cx;
+    if (z <= 0) { cy = m->cy[0]; cx = m->cx[0]; } else if (z >= na - 1) { cy = m->cy[na - 1]; cx = m->cx[na - 1]; }
+    else { const int i = (int)z; const double t = z - i; cy = m->cy[i] + t * (m->cy[i + 1] - m->cy[i]); cx = m->cx[i] + t * (m->cx[i + 1] - m->cx[i]); }
+    *th = atan2(q[1] - cy, q[2] - cx); return fit_W(m, q[0], q[1], q[2]);
+}
+
 typedef struct { char **name; int n, cap; } an_list;
 static int an_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static an_list an_dir(const char *dir) {   /* the *.json of dir, sorted (reproducible record order) */
@@ -100,13 +113,17 @@ typedef struct { char slice[128]; double x, y, z; } an_umb;
 
 int cmd_annot_import(int argc, char **argv) {
     if (argc < 6) {
-        fprintf(stderr, "usage: ufsm annot-import DB_DIR SCROLL FIELDS OUT [--um U] [--unsure-w 0.5] [--pins 1 --dir D [--w-off O]] [--slice ID]\n"
+        fprintf(stderr, "usage: ufsm annot-import DB_DIR SCROLL FIELDS OUT --ref MODEL [--gate-thr 0.5] | --no-gate 1 [--um U] [--unsure-w 0.5] [--pins 1 --dir D [--w-off O]] [--slice ID]\n"
                         "  the winding annotator's marks as count-field --anchor-pairs / --anchor-pins / --axis-fix files in FIELDS' frame\n");
         return 2;
     }
     const char *db = argv[2], *scroll = argv[3], *fields = argv[4], *out = argv[5];
     const double um_opt = opt_atof("--um", an_opt(argc, argv, "--um", "0")), unsure_w = opt_atof("--unsure-w", an_opt(argc, argv, "--unsure-w", "0.5"));
     const int pins = opt_atoi("--pins", an_opt(argc, argv, "--pins", "0")), dir = opt_atoi("--dir", an_opt(argc, argv, "--dir", "0"));
+    const int nogate = opt_atoi("--no-gate", an_opt(argc, argv, "--no-gate", "0")); const double gthr = opt_atof("--gate-thr", an_opt(argc, argv, "--gate-thr", "0.5"));
+    const char *refp = an_opt(argc, argv, "--ref", "");
+    if (!nogate && !*refp) { fprintf(stderr, "annot-import: the ray steps are gated against the current ref: pass --ref MODEL (count-field --model of FIELDS), or --no-gate 1\n"); return 2; }
+    fit_model *ref = nogate ? nullptr : fit_load(refp); if (!nogate && !ref) { fprintf(stderr, "annot-import: cannot load --ref %s\n", refp); return 1; }
     const double woff = opt_atof("--w-off", an_opt(argc, argv, "--w-off", "0")); const char *only = an_opt(argc, argv, "--slice", "");
     if (pins && dir != 1 && dir != -1) { fprintf(stderr, "annot-import: --pins 1 needs --dir 1 or -1 (U' = W + dir theta / 2 pi)\n"); return 2; }
     an_frame F = {0}; if (an_fields(fields, &F)) return 1;
@@ -130,6 +147,9 @@ int cmd_annot_import(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/pairs.f32", out); FILE *fp = fopen(p, "wb");
     snprintf(p, sizeof p, "%s/pins.f32", out); FILE *fi = pins ? fopen(p, "wb") : nullptr;
     if (!fp || (pins && !fi)) { fprintf(stderr, "annot-import: cannot write into %s\n", out); return 1; }
+    snprintf(p, sizeof p, "%s/review.json", out); FILE *fr = fopen(p, "w"); if (!fr) { fprintf(stderr, "annot-import: cannot write %s\n", p); return 1; }
+    fprintf(fr, "{\"scroll\": \"%s\", \"ref\": \"%s\", \"gate_thr\": %g, \"held\": [", scroll, nogate ? "" : refp, nogate ? 0 : gthr);
+    int nheld = 0, ngated = 0;
     int nmark[3] = {0, 0, 0}, npair = 0, npin = 0, nout = 0, nnoz = 0, ninward = 0, nother = 0, nunsure = 0;
     snprintf(p, sizeof p, "%s/marks", db); an_list Lm = an_dir(p);
     for (int i = 0; i < Lm.n; i++) {
@@ -147,18 +167,30 @@ int cmd_annot_import(int argc, char **argv) {
         if (ray || trace) {
             nmark[ray ? 0 : 1]++;
             const json *pts = json_get(j, "pts"); double org[2] = {NAN, NAN}; an_xy(json_get(j, "origin"), &org[0], &org[1]);
-            double qp[3] = {0, 0, 0}; int havep = 0; double rp = -1;
+            double qp[3] = {0, 0, 0}; int havep = 0; double rp = -1; size_t kp = 0;
             for (size_t k = 0; pts && k < pts->n; k++) {
                 double x, y, q[3]; if (!an_xy(json_at(pts, k), &x, &y)) continue;
                 const int in = an_map(&F, um0, x, y, z, q);
                 if (ray && org[0] == org[0]) { const double r = hypot(x - org[0], y - org[1]); if (r <= rp) ninward++; rp = r; }
                 if (!in) { nout++; havep = 0; continue; }   /* (a step is only written between two points inside the box) */
-                if (havep) { const float rec[8] = {(float)qp[0], (float)qp[1], (float)qp[2], (float)q[0], (float)q[1], (float)q[2], ray ? 1.0f : 0.0f, wn}; fwrite(rec, 4, 8, fp); npair++; }
+                if (havep) {
+                    const float rec[8] = {(float)qp[0], (float)qp[1], (float)qp[2], (float)q[0], (float)q[1], (float)q[2], ray ? 1.0f : 0.0f, wn}; int keep = 1;
+                    if (ray && ref) {
+                        double ta, tb; const double wa = an_refW(ref, qp, &ta), wb = an_refW(ref, q, &tb); double dt = tb - ta; dt -= 2 * M_PI * floor((dt + M_PI) / (2 * M_PI));
+                        const double turns = wb - wa + ref->dir * (tb - ta - dt) / (2 * M_PI); ngated++;
+                        if (!(fabs(turns - 1) < gthr)) {
+                            keep = 0; const size_t ln = strlen(Lm.name[i]) - 5;
+                            json_fprintf(fr, "%s\n  {\"mark\": \"%.*s\", \"slice\": \"%s\", \"step\": %zu, \"from\": %zu, \"to\": %zu, \"ref_turns\": %.3f, \"hand_turns\": 1}",
+                                         nheld++ ? "," : "", (int)ln, Lm.name[i], sl, k - 1, kp, k, turns);
+                        }
+                    }
+                    if (keep) { fwrite(rec, 4, 8, fp); npair++; }
+                }
                 if (fi && wabs) {
                     double cy, cx; an_axis(&F, q[0], &cy, &cx); const double th = atan2(q[1] - cy, q[2] - cx);
                     const float rec[5] = {(float)q[0], (float)q[1], (float)q[2], (float)(w0 + (ray ? (double)k : 0) + woff + dir * th / (2 * M_PI)), wn}; fwrite(rec, 4, 5, fi); npin++;
                 }
-                memcpy(qp, q, sizeof q); havep = 1;
+                memcpy(qp, q, sizeof q); havep = 1; kp = k;
             }
         } else if (link) {
             nmark[2]++;
@@ -172,6 +204,9 @@ int cmd_annot_import(int argc, char **argv) {
         json_free(j);
     }
     an_list_free(&Lm); fclose(fp); if (fi) fclose(fi);
+    fprintf(fr, "]}\n"); fclose(fr);
+    if (ref) fprintf(stderr, "annot-import: gate vs %s: %d of %d ray steps held out (|ref turns - 1| >= %g) -> %s/review.json\n", refp, nheld, ngated, gthr, out);
+    else fprintf(stderr, "annot-import: --no-gate 1: every ray step imposed unchecked\n");
     if (defaulted_um) fprintf(stderr, "DEFAULTED: annot-import: %d marks without a voxel size in their volume name: 2.399 um (pass --um)\n", defaulted_um);
     if (nout) fprintf(stderr, "DEFAULTED: annot-import: %d mark points outside the FIELDS box dropped (their steps too)\n", nout);
     if (nnoz) fprintf(stderr, "DEFAULTED: annot-import: %d marks without a z (none of their own, no umbilicus for their slice) skipped\n", nnoz);
@@ -180,7 +215,7 @@ int cmd_annot_import(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/axisfix.txt", out); FILE *fa = fopen(p, "w"); snprintf(p, sizeof p, "%s/annot.json", out); FILE *fj = fopen(p, "w");
     if (!fa || !fj) { fprintf(stderr, "annot-import: cannot write into %s\n", out); return 1; }
     json_fprintf(fj, "{\"scroll\": \"%s\", \"fields\": \"%s\", \"rays\": %d, \"traces\": %d, \"links\": %d, \"pairs\": %d, \"pins\": %d, \"unsure\": %d, "
-                     "\"dropped_outside\": %d, \"no_z\": %d, \"inward\": %d, \"other_scroll\": %d,\n \"umbilicus\": [", scroll, fields, nmark[0], nmark[1], nmark[2], npair, npin, nunsure, nout, nnoz, ninward, nother);
+                     "\"held_for_review\": %d, \"dropped_outside\": %d, \"no_z\": %d, \"inward\": %d, \"other_scroll\": %d,\n \"umbilicus\": [", scroll, fields, nmark[0], nmark[1], nmark[2], npair, npin, nunsure, nheld, nout, nnoz, ninward, nother);
     int nfix = 0; const double umu = um_opt > 0 ? um_opt : um_seen > 0 ? um_seen : 2.399;   /* (umbilicus docs carry no volume: --um, else the marks') */
     if (nu && !(um_opt > 0) && !(um_seen > 0)) fprintf(stderr, "DEFAULTED: annot-import: no voxel size for the umbilicus docs (no --um, no mark volume): 2.399 um\n");
     for (int k = 0; k < nu; k++) {
@@ -197,6 +232,6 @@ int cmd_annot_import(int argc, char **argv) {
     fprintf(stderr, "annot-import: %s: %d rays, %d traces, %d links -> %d pairs%s", scroll, nmark[0], nmark[1], nmark[2], npair, pins ? "" : "\n");
     if (pins) fprintf(stderr, ", %d pins (w offset %g, dir %d)\n", npin, woff, dir);
     fprintf(stderr, "annot-import: %d umbilicus points -> %s/axisfix.txt\n", nfix, out);
-    free(U); free(F.cy); free(F.cx);
+    free(U); free(F.cy); free(F.cx); if (ref) fit_free(ref);
     return 0;
 }

@@ -111,6 +111,7 @@ int cmd_ink_ext(int argc, char **argv);   /* src/inkext.c */
 int cmd_ink_ensemble(int argc, char **argv);
 int cmd_wl_dump(int argc, char **argv);
 int cmd_dinovol_embed(int argc, char **argv);   /* src/dinovol.c */
+int cmd_atlas_mini(int argc, char **argv);      /* src/atlasmini.c */
 int cmd_hercuvit(int argc, char **argv);   /* src/hercuvit.c */
 int cmd_surfrecto_predict(int argc, char **argv);   /* src/surfrecto.c */
 int cmd_villawind(int argc, char **argv);   /* src/villawind.c */
@@ -173,9 +174,10 @@ static int usage(void) {
         "  ufsm sysinfo [--ncpu | --avail-gb | --limit-gb] [--disk PATH]   real cgroup CPU / RAM limits, GPUs (MIG), CUDA, free disk\n"
         "  ufsm codec-fit <basis.lcb> <root> <ct-group> <level> [--cl 20 --lambda L]   the learned input codec (stage 1): train + score against the KLT ladder\n"
         "  ufsm latvol  <basis.lcb> <root> <ct-group> <out-group> --levels L,.. [--c 29 --step 0.25 --gpu 0]   a CT group as latent cells: a drop-in CT source (latvol-check: against its source)\n"
+        "  ufsm get     URL OUT [--bearer TOKEN]   one object over HTTP(S) (or a path) into the file OUT: downloads where there is no curl\n"
         "  ufsm info    <root> <array-or-group-key> [--cache DIR]\n"
         "  ufsm read    <root> <array-key> z y x nz ny nx <out.raw> [--cache DIR] [--threads N]\n"
-        "  ufsm slice   <root> <array-key> z <out.pgm> [--cache DIR] [--threads N]     (whole z slice)\n"
+        "  ufsm slice   <root> <array-key> z <out.pgm|.png|.jpg> [--crop Y0,X0,NY,NX] [--cache DIR] [--threads N]   (a z slice, whole or one window)\n"
         "  ufsm regions <root> <regions-dir-key>                 -> JSON list of region origins\n"
         "  ufsm mirror  <root> <array-key> <out-dir> [--threads 4] [--mbps 0] [--link-from DIR] [--verify N]  local copy of one array's shard files\n"
         "  ufsm scanprep <root> <group-key> --level L --out PREFIX [...]   per-scan object mask + CT statistics (src/scanprep.h)\n"
@@ -258,6 +260,7 @@ static int usage(void) {
         "  ufsm ink-atlas-check SURF-DIR MESH-DIR --ref WRAP:MAP.tif:DU ..   atlas reader-v3 forward / reverse vs our +N reader3 map where the meshes meet\n"
         "  ufsm ct-resample ROOT KEY OUT --um U0 --to U [--level L] --box z,y,x,nz,ny,nx [--box ..]   a CT level trilinear to U um over boxes (one-level OME group)\n"
         "  ufsm wl-dump <weights> [key]   the tensors of a safetensors / torch zip weight file\n"
+        "  ufsm atlas-mini ROOT KEY OUTARR --hf DIR --box z,y,x,nz,ny,nx   atlas-mini-h recto band probability (CC BY-NC) into a uint8 array\n"
         "  ufsm dinovol-embed ROOT KEY OUT --ckpt PT --box z,y,x,nz,ny,nx   scrollprize dinovol tokens / dense / ink embeddings (zarr v3)\n"
         "  ufsm hercuvit ROOT KEY OUT --ckpt PTH --box z,y,x,nz,ny,nx   HercuViT v0 sheet surface probability + per-window instance ids\n"
         "  ufsm surfrecto-predict CKPT ROOT KEY OUT --box z0,y0,x0,z1,y1,x1   scrollprize/surface_recto_3dunet recto probability (2.4 um CT) -> uint8 zarr\n"
@@ -5069,6 +5072,7 @@ int cmd_reg(int argc, char **argv);   /* src/reg_cli.c */
 int cmd_sr_pairs(int argc, char **argv);   /* src/srpairs.c */
 static int ufsm_main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "sysinfo")) return cmd_sysinfo(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "get")) return cmd_get(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "train")) return cmd_train(argc, argv);
     if (argc < 3) return usage();
     const char *cmd = argv[1];
@@ -5220,6 +5224,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "ink-ensemble")) return cmd_ink_ensemble(argc, argv);
     if (!strcmp(cmd, "wl-dump")) return cmd_wl_dump(argc, argv);
     if (!strcmp(cmd, "dinovol-embed")) return cmd_dinovol_embed(argc, argv);
+    if (!strcmp(cmd, "atlas-mini")) return cmd_atlas_mini(argc, argv);
     if (!strcmp(cmd, "hercuvit")) return cmd_hercuvit(argc, argv);
     if (!strcmp(cmd, "surfrecto-predict")) return cmd_surfrecto_predict(argc, argv);
     if (!strcmp(cmd, "villawind")) return cmd_villawind(argc, argv);
@@ -5371,6 +5376,19 @@ static int ufsm_main(int argc, char **argv) {
             o[0] = atoll(argv[4]); o[1] = o[2] = 0;
             n[0] = 1; n[1] = m->shape[1]; n[2] = m->shape[2];
             out = argv[5];
+            /* --crop Y0,X0,NY,NX: one window of the slice (the annotation tool's 512^2 tiles, lead 11-28) */
+            const char *cr = opt(argc, argv, "--crop", "");
+            if (*cr) {
+                long long c[4];
+                if (sscanf(cr, "%lld,%lld,%lld,%lld", &c[0], &c[1], &c[2], &c[3]) != 4 || c[0] < 0 || c[1] < 0 || c[2] < 1 || c[3] < 1 ||
+                    c[0] + c[2] > m->shape[1] || c[1] + c[3] > m->shape[2]) {
+                    fprintf(stderr, "slice: --crop Y0,X0,NY,NX must lie inside the %lld x %lld slice\n", (long long)m->shape[1],
+                            (long long)m->shape[2]);
+                    z3_close(z); return 2;
+                }
+                o[1] = c[0]; o[2] = c[1]; n[1] = c[2]; n[2] = c[3];
+            }
+            if (m->esize != 1) { fprintf(stderr, "slice: 8-bit arrays only (esize %d)\n", m->esize); z3_close(z); return 2; }
         }
         size_t nv = (size_t)n[0] * n[1] * n[2]; const int es = m->esize, dt_ = m->dtype;
         uint8_t *buf = malloc(nv * es);
@@ -5393,7 +5411,19 @@ static int ufsm_main(int argc, char **argv) {
         }
         fprintf(stderr, "read %zu voxels in %.2fs (%.1f Mvox/s), nonzero %.1f%%, mean %.2f\n", nv, dt, nv / dt / 1e6,
                 100.0 * nz / nv, sum / nv);
-        if (!strcmp(cmd, "slice")) rc = write_pgm(out, buf, n[2], n[1]);
+        if (!strcmp(cmd, "slice")) {   /* the output format from the extension: .png lossless gray, .jpg q95, else PGM */
+            const size_t L = strlen(out);
+            const bool png = L > 4 && !strcasecmp(out + L - 4, ".png"), jpg = L > 4 && (!strcasecmp(out + L - 4, ".jpg") ||
+                             (L > 5 && !strcasecmp(out + L - 5, ".jpeg")));
+            if (jpg) rc = jpeg_write_gray(out, (int)n[2], (int)n[1], buf, 95);
+            else if (png) {
+                uint8_t *rgb = malloc(nv * 3);
+                if (!rgb) rc = -1;
+                else { for (size_t i = 0; i < nv; i++) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = buf[i];
+                       rc = png_write_rgb(out, (int)n[2], (int)n[1], rgb); free(rgb); }
+            } else rc = write_pgm(out, buf, n[2], n[1]);
+            if (rc) fprintf(stderr, "slice: writing %s failed\n", out);
+        }
         else { FILE *f = fopen(out, "wb"); rc = f ? (fwrite(buf, es, nv, f) == nv ? 0 : -1) : -1; if (f) fclose(f); }
         free(buf);
         z3_close(z);

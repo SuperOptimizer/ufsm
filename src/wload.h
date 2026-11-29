@@ -22,3 +22,7 @@ const wl_tensor *wl_getf(const wl_dict *d, const char *fmt, ...) __attribute__((
 double wl_num(const wl_dict *d, const char *key, double dflt);          /* top-level number of a .pth (bools 0/1) */
 const char *wl_str(const wl_dict *d, const char *key);                  /* top-level string of a .pth, nullptr if absent */
 const char *wl_error(void);
+wl_dict *wl_new(void);                                                  /* an empty dict (wl_overlay target) */
+/* every tensor of o, named pfx + name, into d: replaces a tensor of that name or appends it; o's data moves (o keeps names, no data;
+   free it with wl_free). Returns the number replaced, -1 out of memory. */
+int wl_overlay(wl_dict *d, wl_dict *o, const char *pfx);
