@@ -6,6 +6,47 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
+
+Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
+constraints on the global count. `ufsm annot-import DB SCROLL FIELDS OUT` reads them and writes count-field's existing GT-anchor
+records in the fields' box-local native frame. The voxel size comes from each mark's volume name, x um / fields um.
+- `pairs.f32`: ray steps (dW +1), trace steps (dW 0), links (dk). Unsure marks get n 0.5.
+- `pins.f32`, opt-in (`--pins 1 --dir D --w-off O`): the annotator's absolute w. The two r3 rays both start at w 1, at radii
+  4.5 and 3.0 mm, so that w is a start label, not a global turn number.
+- `axisfix.txt`: the hand umbilicus points, for count-field `--axis-fix` (interpolated in z, tapered over 512 native voxels).
+
+`ufsm annot-check PAIRS MODEL [BASE]` gives each record's residual W(b) - W(a) + dir dtheta / 2 pi - dW. Given BASE, it also gives
+the share of a 32-voxel grid that moves by > 0.5 turn, binned by z distance from the marks. Tests: test_annotimport (records,
+frame, weights, pins, umbilicus offset). test_countfield: the band under-count is fixed by 24 imported hand rays (0.000 of
+sector cells off, vs > 0.3 without).
+
+PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone). Recipe: the u1 cf-ref plus `--dir -1`, CPU,
+6 threads, 10 min, 6.7 GB per solve. GT check: 5 ray spans whose ends lie on GT segments (codes 4.798, z 16682).
+
+| ref | hand steps met (\|res\| < 0.5) | mean res / step | GT spans met (mean \|res\|) | moved > 0.5 turn, \|dz\| <= 64 / 256 / 1024 / > 4096 |
+|---|---|---|---|---|
+| base | 22/38 | +0.38 | 5/5 (0.11) | - |
+| anchors w 10 | 22/38 | +0.37 | 5/5 (0.17) | 0.0011 / 0.0006 / 0.0003 / 0.0002 |
+| anchors w 100 | 25/38 | +0.34 | 3/5 (0.37) | 0.0064 / 0.0049 / 0.0031 / 0.0014 |
+| w 10 + axis-fix | 22/38 | +0.37 | 5/5 (0.17) | 0.123 / 0.110 / 0.062 / 0.0005 |
+
+- **The hand rays undercount.** Over the 5 GT spans the rays mark 27 turns where the GT has 34 (12 vs 9, 5 vs 3, 9 vs 7, 3 vs
+  2; one span has 6 vs 5). The base ref matches the GT on every span to within 0.18 turn. The tiles are level 1 (4.8 um), so
+  packed sheets merge on screen.
+- **Imposing the rays makes the ref worse.** At w 100 the ref meets more of the marks (25/38) but loses 2 of the 5 GT spans.
+  At w 10 the 38 rows barely move the solve.
+- **The axis-fix moves include a gauge change.** The hand umbilicus is 1.65 mm from umbilicus-full-resolution.json at that z.
+  Its "moves" near the marks are largely W re-measured around another axis (W carries -dir theta / 2 pi), not count changes.
+  The GT spans are unchanged.
+- **Far-z moves are solver noise.** The moves beyond 4096 voxels (0.0002-0.0014) come from CG convergence noise of the changed
+  system.
+- Gate before marks go into a ref: annotate at level 0, and run annot-check of the marks against the current ref. Steps with
+  \|res\| >= 0.5 go back to the annotator for review; they are not imposed. Traces and links carry no skip risk.
+
+PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
+count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
+
 ## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
 
 **Checkpoints (lead / user request).**
