@@ -95,6 +95,142 @@ template <int B> __global__ void k_am_in_mx(const __half *u, const __half *s, co
         r[0] = __half2float(ct[v]); }
     mx_store_row_b<B>(y, mx_sc<B>(y, 1, 96, S), i, 32, r);
 }
+/* the fused tail input (UFSM_AM_FUSEIN): u = up0(x2) (ConvTranspose3d k2 s2, 56 -> 32, + bias) and s = silu(GN8(skip0 1x1 conv(k0)))
+   computed per voxel in fp32 from the /2 decoder output x2 [T/2]^3 x 56 and the stem skip k0 [T]^3 x 32 (fp16 NDHWC), straight into the
+   96-channel MX rows (the xnet tconv + shuffle + 1x1 conv + GN passes at full resolution were ~4.9 ms of a 52 ms window).
+   uw [8 octants][56][32], ub [32], kw [32 out][32 in]; st: double [16] (group sums, sums of squares) */
+__global__ void k_am_sk0_stats(const __half *k0, size_t S, const float *kw, double *st) {
+    __shared__ __align__(16) float w[32 * 32]; __shared__ double red[16];
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) w[i] = kw[i];
+    if (threadIdx.x < 16) red[threadIdx.x] = 0.0;
+    __syncthreads();
+    float ps[8] = {0}, pq[8] = {0};
+    for (size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; v < S; v += (size_t)gridDim.x * blockDim.x) {
+        float x[32];
+#pragma unroll
+        for (int k = 0; k < 32; k += 2) { const __half2 h = *(const __half2 *)(k0 + v * 32 + k); x[k] = __low2float(h); x[k + 1] = __high2float(h); }
+#pragma unroll
+        for (int c = 0; c < 32; c++) { float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < 32; k += 4) { const float4 q = *(const float4 *)(w + c * 32 + k); a = fmaf(q.w, x[k + 3], fmaf(q.z, x[k + 2], fmaf(q.y, x[k + 1], fmaf(q.x, x[k], a)))); }
+            ps[c >> 2] += a; pq[c >> 2] += a * a; }
+    }
+#pragma unroll
+    for (int g = 0; g < 8; g++) {
+        float a = ps[g], b = pq[g];
+        for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(~0u, a, o); b += __shfl_xor_sync(~0u, b, o); }
+        if ((threadIdx.x & 31) == 0) { atomicAdd(&red[g], (double)a); atomicAdd(&red[8 + g], (double)b); }
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) atomicAdd(&st[threadIdx.x], red[threadIdx.x]);
+}
+__global__ void k_am_sk0_fin(const double *st, size_t S, float eps, float *mr) {   /* mr: mean [8], rstd [8] */
+    const int g = threadIdx.x; if (g >= 8) return;
+    const double n = 4.0 * (double)S, m = st[g] / n, var = st[8 + g] / n - m * m;
+    mr[g] = (float)m; mr[8 + g] = (float)(1.0 / sqrt((var > 0 ? var : 0) + eps));
+}
+template <int B> __global__ void __launch_bounds__(128) k_am_in_mx2(const __half *x2, const __half *k0, const __half *ct, int T, const float *uw, const float *ub, const float *kw,
+                                            const float *mr, const float *gg, const float *gb, uint8_t *y) {
+    /* a block = 4 warps on 4 x-row segments of 128 voxels at y = y0 + 2 warp (T % 128 == 0; one z, one y parity), so only 2 x-parity
+       octants' up0 weights are staged; lane l does the 4 voxels x0 + 8 (l >> 1) + (l & 1) + 2 j of one parity (a weight read feeds 4) */
+    __shared__ __align__(16) float w[32 * 32], wu[2][56 * 32];
+    const size_t S = (size_t)T * T * T; const int nxb = T / 128;
+    size_t bi = blockIdx.x; const int xb = (int)(bi % nxb); bi /= nxb; const int yp = (int)(bi % 2); bi /= 2; const int yg = (int)(bi % (T / 8)); const int z = (int)(bi / (T / 8));
+    const int yy = 8 * yg + yp + 2 * (threadIdx.x >> 5);
+    const size_t v0 = ((size_t)z * T + yy) * T + 128 * xb;
+    const int zy0 = (z & 1) << 2 | yp << 1;
+    for (int i = threadIdx.x; i < 1024; i += 128) w[i] = kw[i];
+    for (int i = threadIdx.x; i < 2 * 56 * 32; i += 128) wu[i / (56 * 32)][i % (56 * 32)] = uw[(size_t)(zy0 | (i / (56 * 32))) * 56 * 32 + i % (56 * 32)];
+    __syncthreads();
+    uint8_t *sc = mx_sc<B>(y, 1, 96, S);
+    const int l = threadIdx.x & 31, par = l & 1, x0 = 128 * xb + 8 * (l >> 1) + par, h = T / 2;
+    const __half *xp = x2 + (((size_t)(z >> 1) * h + (yy >> 1)) * h + (x0 >> 1)) * 56; const float *wo = wu[par];
+    float r[4][32];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int c = 0; c < 32; c++) r[j][c] = ub[c];
+    for (int k = 0; k < 56; k += 2) {
+        float2 a[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) a[j] = __half22float2(*(const __half2 *)(xp + j * 56 + k));   /* (parents x0 / 2 + j: consecutive) */
+#pragma unroll
+        for (int c = 0; c < 32; c += 4) {
+            const float4 p = *(const float4 *)(wo + k * 32 + c), q = *(const float4 *)(wo + (k + 1) * 32 + c);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                r[j][c] = fmaf(a[j].y, q.x, fmaf(a[j].x, p.x, r[j][c])); r[j][c + 1] = fmaf(a[j].y, q.y, fmaf(a[j].x, p.y, r[j][c + 1]));
+                r[j][c + 2] = fmaf(a[j].y, q.z, fmaf(a[j].x, p.z, r[j][c + 2])); r[j][c + 3] = fmaf(a[j].y, q.w, fmaf(a[j].x, p.w, r[j][c + 3]));
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) mx_store_row_b<B>(y, sc, v0 - 128 * xb + x0 + 2 * j, 32, r[j]);
+#pragma unroll 1
+    for (int j = 0; j < 4; j++) {
+        const size_t v = v0 - 128 * xb + x0 + 2 * j; float xk[32], o[32];
+#pragma unroll
+        for (int k = 0; k < 32; k += 2) { const __half2 hh = *(const __half2 *)(k0 + v * 32 + k); xk[k] = __low2float(hh); xk[k + 1] = __high2float(hh); }
+#pragma unroll
+        for (int c = 0; c < 32; c++) { float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < 32; k += 4) { const float4 q = *(const float4 *)(w + c * 32 + k); a = fmaf(q.w, xk[k + 3], fmaf(q.z, xk[k + 2], fmaf(q.y, xk[k + 1], fmaf(q.x, xk[k], a)))); }
+            const float t = (a - mr[c >> 2]) * mr[8 + (c >> 2)] * gg[c] + gb[c]; o[c] = t / (1.f + __expf(-t)); }
+        mx_store_row_b<B>(y, sc, S + v, 32, o);
+#pragma unroll
+        for (int k = 0; k < 32; k++) o[k] = 0.f;
+        o[0] = __half2float(ct[v]);
+        mx_store_row_b<B>(y, sc, 2 * S + v, 32, o);
+    }
+}
+extern "C" void am_in_mx2(int bits, const void *x2, const void *k0, const void *ct, int T, const float *uw, const float *ub, const float *kw, const float *gg, const float *gb,
+                          void *scratch, void *y) {
+    cudaStream_t st = (cudaStream_t)xnet_stream(); const size_t S = (size_t)T * T * T;
+    double *acc = (double *)scratch; float *mr = (float *)(acc + 16);
+    cudaMemsetAsync(acc, 0, 16 * sizeof(double), st);
+    k_am_sk0_stats<<<592, 256, 0, st>>>((const __half *)k0, S, kw, acc);
+    k_am_sk0_fin<<<1, 32, 0, st>>>(acc, S, 1e-5f, mr);
+    const unsigned nb = (unsigned)(S / 512);   /* (T % 128 == 0) */
+    if (bits == 4) k_am_in_mx2<4><<<nb, 128, 0, st>>>((const __half *)x2, (const __half *)k0, (const __half *)ct, T, uw, ub, kw, mr, gg, gb, (uint8_t *)y);
+    else k_am_in_mx2<8><<<nb, 128, 0, st>>>((const __half *)x2, (const __half *)k0, (const __half *)ct, T, uw, ub, kw, mr, gg, gb, (uint8_t *)y);
+}
+/* the /2 decoder block (block1, 56 channels = GroupNorm 8 x 7) on MX (UFSM_AM_MID): 56 -> 64 channels by one zero channel per group
+   (padded c = 8 g + j, j < 7 real), so the MX widths are multiples of 32 and the conv epilogue's 8 GN groups are the real groups plus a
+   zero; am_gnfix rescales those statistics to the 7 real channels */
+__device__ __forceinline__ float pad56(const __half *x, int pc) { const int j = pc & 7; return j == 7 ? 0.f : __half2float(x[(pc >> 3) * 7 + j]); }
+template <int B> __global__ void k_am_in56(const __half *u, const __half *s, size_t S, uint8_t *y) {   /* 128 MX channels: u 0..63, s 64..127 */
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (i >= 4 * S) return;
+    const int blk = (int)(i / S); const size_t v = i % S; float r[32];
+    const __half *x = (blk < 2 ? u : s) + v * 56; const int c0 = (blk & 1) * 32;
+#pragma unroll
+    for (int k = 0; k < 32; k++) r[k] = pad56(x, c0 + k);
+    mx_store_row_b<B>(y, mx_sc<B>(y, 1, 128, S), i, 32, r);
+}
+__global__ void k_am_gnfix(float *m, float *r, float eps) {   /* 8-channel groups with 1 zero channel -> statistics of the 7 */
+    const int g = threadIdx.x; if (g >= 8) return;
+    const float m8 = m[g], e8 = 1.f / (r[g] * r[g]) - eps + m8 * m8, m7 = m8 * (8.f / 7.f), v7 = e8 * (8.f / 7.f) - m7 * m7;
+    m[g] = m7; r[g] = rsqrtf(fmaxf(v7, 0.f) + eps);
+}
+template <int B> __global__ void k_am_out56(const uint8_t *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, __half *o) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (i >= 2 * S) return;
+    const int blk = (int)(i / S); const size_t v = i % S; float r[32];
+    mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 64, S), i, 32, r);
+#pragma unroll
+    for (int k = 0; k < 32; k++) {
+        const int pc = blk * 32 + k, q = pc >> 3, j = pc & 7; if (j == 7) continue;
+        const int c = q * 7 + j; const float t = (r[k] - m[q]) * rs[q] * g[c] + b[c] + res[(size_t)pc * S + v];
+        o[v * 56 + c] = __float2half_rn(t / (1.f + __expf(-t)));
+    }
+}
+extern "C" void am_in56(int bits, const void *u, const void *s, size_t S, void *y) {
+    const unsigned nb = (unsigned)((4 * S + 255) / 256); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_in56<4><<<nb, 256, 0, st>>>((const __half *)u, (const __half *)s, S, (uint8_t *)y); else k_am_in56<8><<<nb, 256, 0, st>>>((const __half *)u, (const __half *)s, S, (uint8_t *)y);
+}
+extern "C" void am_gnfix(float *m, float *r, float eps) { k_am_gnfix<<<1, 32, 0, (cudaStream_t)xnet_stream()>>>(m, r, eps); }
+extern "C" void am_out56(int bits, const void *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, void *o) {
+    const unsigned nb = (unsigned)((2 * S + 255) / 256); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_out56<4><<<nb, 256, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, (__half *)o); else k_am_out56<8><<<nb, 256, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, (__half *)o);
+}
 template <int B> __global__ void k_am_out_mx(const uint8_t *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, uint8_t *aq, float *af) {
     const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
     float r[32]; mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 32, S), v, 32, r);

@@ -52,7 +52,9 @@ typedef struct {
     xconv up2, up1, up0, nrm1;
     float *band_w; float band_b;
     int lp;                                                    /* UFSM_AM_LP: 4 / 8 the full-resolution tail on MX-fp4 / MX-fp8 storage, 0 xnet fp16 */
-    float *lw0f, *lw0s, *lw0k, *lwr1, *lwr2, *lzero;           /* its fp32 weights: block0 first [32][96][27] (u 0..31, s 32..63, CT 64), second, skip [32][96], refine */
+    float *lw0f, *lw0s, *lw0k, *lwr1, *lwr2, *lzero, *fuw, *fub, *fkw; int fusein;
+    float *mw1, *mw2, *mwk, *mg1, *mb1, *mz; int mid;   /* UFSM_AM_MID: block1 on MX, 56 -> 64 padded: first [64][128][27], second [64][64][27], skip [64][128], GN1 affine (64) */   /* fuw/fub/fkw: up0 [8][56][32] + bias, skip0 [32][32] (fused tail input) */
+    /* its fp32 weights: block0 first [32][96][27] (u 0..31, s 32..63, CT 64), second, skip [32][96], refine */
 } am_net;
 
 static const wl_tensor *need(const wl_dict *d, const char *name) {
@@ -108,7 +110,7 @@ static void am_free(am_net *n) {
         if (bs[i]->has_skip) xconv_free(&bs[i]->skip);
     }
     xconv_free(&n->up2); xconv_free(&n->up1); xconv_free(&n->up0); xconv_free(&n->nrm1); xfree_dev(n->band_w);
-    float *lw[] = {n->lw0f, n->lw0s, n->lw0k, n->lwr1, n->lwr2, n->lzero}; for (int i = 0; i < 6; i++) if (lw[i]) xfree_dev(lw[i]);
+    float *lw[] = {n->lw0f, n->lw0s, n->lw0k, n->lwr1, n->lwr2, n->lzero, n->fuw, n->fub, n->fkw, n->mw1, n->mw2, n->mwk, n->mg1, n->mb1, n->mz}; for (int i = 0; i < 15; i++) if (lw[i]) xfree_dev(lw[i]);
     free(n);
 }
 
@@ -158,8 +160,34 @@ static am_net *am_load(const char *hf, const char *base_pt) {
             n->lw0f = xdev_floats(wf, (size_t)32 * 96 * 27); n->lw0k = xdev_floats(wk, 32 * 96); free(wf); free(wk);
             n->lw0s = xdev_floats(s2->data, s2->numel); n->lwr1 = xdev_floats(r1->data, r1->numel); n->lwr2 = xdev_floats(r2->data, r2->numel); n->lzero = xdev_floats(z, 32);
             nn_set_prec(n->lp == 4 ? 3 : 2);
+            { const char *e = getenv("UFSM_AM_FUSEIN"); n->fusein = e ? atoi(e) : 1; }
+            const wl_tensor *uw = need(d, "decoder.up0.weight"), *ub = need(d, "decoder.up0.bias"), *kw = need(d, "decoder.skip0.0.weight");
+            if (n->fusein && uw && ub && kw && uw->shape[0] == 56 && uw->shape[1] == 32 && kw->numel == 1024) {
+                float *t = malloc((size_t)8 * 56 * 32 * 4);   /* ConvTranspose3d [ci][co][kd][kh][kw] -> [octant kd kh kw][ci][co] */
+                for (int ci = 0; ci < 56; ci++) for (int co = 0; co < 32; co++) for (int q = 0; q < 8; q++) t[((size_t)q * 56 + ci) * 32 + co] = uw->data[((size_t)ci * 32 + co) * 8 + q];
+                n->fuw = xdev_floats(t, (size_t)8 * 56 * 32); n->fub = xdev_floats(ub->data, 32); n->fkw = xdev_floats(kw->data, 1024); free(t);
+                fprintf(stderr, "atlas-mini: up0 + skip0 fused into the MX tail input (UFSM_AM_FUSEIN)\n");
+            } else n->fusein = 0;
+            { const char *e = getenv("UFSM_AM_MID"); n->mid = e ? atoi(e) : 0; }
+            const wl_tensor *m1 = need(d, "decoder.block1.first.weight"), *m2 = need(d, "decoder.block1.second.weight"), *mk = need(d, "decoder.block1.skip.weight"),
+                            *g1 = need(d, "decoder.block1.norm_first.weight"), *b1 = need(d, "decoder.block1.norm_first.bias");
+            if (n->mid && m1 && m2 && mk && g1 && b1 && m1->shape[0] == 56 && m1->shape[1] == 112) {
+#define P56(c) ((c) / 7 * 8 + (c) % 7)
+                float *w1 = calloc((size_t)64 * 128 * 27, 4), *w2 = calloc((size_t)64 * 64 * 27, 4), *wk = calloc(64 * 128, 4), *gg = calloc(64, 4), *gb = calloc(64, 4), z64[64] = {0};
+                for (int o = 0; o < 56; o++) {
+                    for (int i = 0; i < 112; i++) { const int pi = i < 56 ? P56(i) : 64 + P56(i - 56);
+                        memcpy(w1 + ((size_t)P56(o) * 128 + pi) * 27, m1->data + ((size_t)o * 112 + i) * 27, 27 * 4); wk[P56(o) * 128 + pi] = mk->data[o * 112 + i]; }
+                    for (int i = 0; i < 56; i++) memcpy(w2 + ((size_t)P56(o) * 64 + P56(i)) * 27, m2->data + ((size_t)o * 56 + i) * 27, 27 * 4);
+                    gg[P56(o)] = g1->data[o]; gb[P56(o)] = b1->data[o];
+                }
+#undef P56
+                n->mw1 = xdev_floats(w1, (size_t)64 * 128 * 27); n->mw2 = xdev_floats(w2, (size_t)64 * 64 * 27); n->mwk = xdev_floats(wk, 64 * 128);
+                n->mg1 = xdev_floats(gg, 64); n->mb1 = xdev_floats(gb, 64); n->mz = xdev_floats(z64, 64); free(w1); free(w2); free(wk); free(gg); free(gb);
+                fprintf(stderr, "atlas-mini: /2 decoder block on MX-fp%d, 56 -> 64 channels (UFSM_AM_MID)\n", n->lp);
+            } else n->mid = 0;
             const char *se = getenv("UFSM_AM_STEM"); const int sb = se ? atoi(se) : n->lp;   /* the conv stem's full-res blocks: the same format unless set */
-            dv_set_mx(sb); { const char *m = getenv("UFSM_AM_STEMS"); dv_set_mx_stages(m ? atoi(m) : 1); } if (sb) fprintf(stderr, "atlas-mini: conv-stem full-resolution blocks on MX-fp%d (UFSM_AM_STEM)\n", sb);
+            dv_set_mx(sb); { const char *m = getenv("UFSM_AM_STEMS"); dv_set_mx_stages(m ? atoi(m) : 3); }   /* (stages /1 + /2 gated 11-28; 7 put C2 at +0.0050) */
+            if (sb) fprintf(stderr, "atlas-mini: conv-stem blocks on MX-fp%d (UFSM_AM_STEM, stages mask UFSM_AM_STEMS)\n", sb);
             fprintf(stderr, "atlas-mini: full-resolution decoder tail on MX-fp%d storage (UFSM_AM_LP)\n", n->lp);
         }
     }
@@ -195,14 +223,44 @@ void am_zero(void *p, size_t bytes);
    epilogue, GN + SiLU of the input in their staging). u: up0 output, s: reduce(skip /1), ct: the standardised CT (fp16 NDHWC xnet) */
 static int g_prof = -1; static double g_pt[16];   /* mgpu: single-device. UFSM_AM_PROF=1: synchronised stage times (backbone, decoder /8../2, tail) */
 static void prof_mark(int k) { static double t; if (g_prof <= 0) return; xnet_sync(); nn_sync(); const double u = am_now(); if (k >= 0) g_pt[k] += u - t; t = u; }
+void am_in56(int bits, const void *u, const void *s, size_t S, void *y);
+void am_gnfix(float *m, float *r, float eps);
+void am_out56(int bits, const void *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, void *o);
+/* block1 (the /2 level) on the MX conv kernels: u = up1 output, s = skip1 output (fp16 56 ch) -> the block output (fp16 56 ch) */
+static xt am_mid_lp(am_net *n, xt u, xt s) {
+    const int T = u.d, bits = n->lp; const size_t S = (size_t)T * T * T;
+    const shape5 x128 = {1, 128, T, T, T}, x64 = {1, 64, T, T, T};
+    const size_t b128 = bits == 4 ? lp_mx4_bytes(1, 128, S) : lp_mx8_bytes(1, 128, S), b64 = bits == 4 ? lp_mx4_bytes(1, 64, S) : lp_mx8_bytes(1, 64, S);
+    void *xm = xmalloc_dev(b128), *y1 = xmalloc_dev(b64), *y2 = xmalloc_dev(b64); float *skf = xmalloc_dev(S * 64 * 4), *st = xmalloc_dev(32 * 4);
+    xt o = xt_new(1, T, T, T, 56);
+    am_in56(bits, u.p, s.p, S, xm);
+    xnet_sync();
+    nn_set_storage(xm, b128, bits); nn_set_storage(y1, b64, bits); nn_set_storage(y2, b64, bits);
+    float *m1 = st, *r1 = st + 8, *m2 = st + 16, *r2 = st + 24; int rc = 0;
+    nn_set_layer(26); rc |= nn_conv3d_fwd_x((float *)xm, nullptr, nullptr, nullptr, 0, 0, x128, n->mw1, n->mz, 64, 3, 1, (float *)y1, AM_G, 1e-5f, m1, r1);
+    nn_set_layer(28); rc |= nn_conv3d_fwd_x((float *)xm, nullptr, nullptr, nullptr, 0, 0, x128, n->mwk, n->mz, 64, 1, 1, skf, 0, 0.f, nullptr, nullptr);
+    nn_sync(); am_gnfix(m1, r1, 1e-5f); xnet_sync();
+    nn_gn_t g1 = {n->mg1, n->mb1, m1, r1, AM_G};
+    nn_set_layer(27); rc |= nn_conv3d_fwd_x((float *)y1, &g1, nullptr, nullptr, 0, 0, x64, n->mw2, n->mz, 64, 3, 1, (float *)y2, AM_G, 1e-5f, m2, r2);
+    nn_sync(); am_gnfix(m2, r2, 1e-5f);
+    am_out56(bits, y2, S, n->b1.second.g, n->b1.second.b, m2, r2, skf, o.p);
+    xnet_sync();
+    nn_storage_forget(xm); nn_storage_forget(y1); nn_storage_forget(y2);
+    xfree_dev(xm); xfree_dev(y1); xfree_dev(y2); xfree_dev(skf); xfree_dev(st);
+    if (rc) { fprintf(stderr, "atlas-mini: an MX conv (block1) was not available\n"); abort(); }
+    return o;
+}
+void am_in_mx2(int bits, const void *x2, const void *k0, const void *ct, int T, const float *uw, const float *ub, const float *kw, const float *gg, const float *gb, void *scratch, void *y);
+/* u, s: the up0 / skip0 outputs, or (n->fusein) the /2 decoder output and the stem skip /1 (up0 + skip0 then fused into the input kernel) */
 static int am_tail_lp(am_net *n, xt u, xt s, xt ct, float *band_dev) {
-    const int T = u.d, bits = n->lp, sdt = n->lp; const size_t S = (size_t)T * T * T;   /* nn storage codes: 4 MX-fp4, 8 MX-fp8 */
+    const int T = ct.d, bits = n->lp, sdt = n->lp; const size_t S = (size_t)T * T * T;   /* nn storage codes: 4 MX-fp4, 8 MX-fp8 */
     const shape5 x96 = {1, 96, T, T, T}, x32 = {1, 32, T, T, T};
-    float *skf = xmalloc_dev(S * 32 * 4), *a0 = xmalloc_dev(S * 32 * 4), *st = xmalloc_dev(4 * 8 * 4);
+    float *skf = xmalloc_dev(S * 32 * 4), *a0 = xmalloc_dev(S * 32 * 4), *st = xmalloc_dev(4 * 16 * 4);   /* (st: 16 doubles + 16 floats for am_in_mx2) */
     const size_t b96 = bits == 4 ? lp_mx4_bytes(1, 96, S) : lp_mx8_bytes(1, 96, S), b32 = bits == 4 ? lp_mx4_bytes(1, 32, S) : lp_mx8_bytes(1, 32, S);
     void *xm = xmalloc_dev(b96), *y1 = xmalloc_dev(b32), *y2 = xmalloc_dev(b32);
     prof_mark(-1);
-    am_in_mx(bits, u.p, s.p, ct.p, S, xm);
+    if (n->fusein) am_in_mx2(bits, u.p, s.p, ct.p, T, n->fuw, n->fub, n->fkw, n->sk0.g, n->sk0.b, st, xm);   /* (st: scratch for the GN sums, rewritten below) */
+    else am_in_mx(bits, u.p, s.p, ct.p, S, xm);
     xnet_sync();
     nn_set_storage(xm, b96, sdt); nn_set_storage(y1, b32, sdt); nn_set_storage(y2, b32, sdt);
     prof_mark(3);
@@ -247,6 +305,13 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
     if (g_prof > 1) prof_mark(8);
     const ablock *bl[3] = {&n->b2, &n->b1, &n->b0}; const xconv *up[3] = {&n->up2, &n->up1, &n->up0}; const cgn *sk[3] = {&n->sk2, &n->sk1, &n->sk0};
     for (int l = 0; l < 3; l++) {
+        if (l == 2 && n->fusein && n->lp && !nrm_dev && !getenv("UFSM_AM_NOTAIL") && x.c == 56 && x.d * 2 == T && T % 128 == 0 && skip_xt(n->bb, 0).c == 32) {   /* up0 + skip0 inside the MX tail's input kernel */
+            prof_mark(g_prof > 1 ? 11 : 1);
+            const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
+            xt ct = xinput_u8(u8_dev, 1, T, T, T, &lo, &hi, &sa, &sb);
+            const int r = am_tail_lp(n, x, skip_xt(n->bb, 0), ct, band_dev); xt_free(&ct); xt_free(&x);
+            prof_mark(2); return r;
+        }
         xt u = xconv_fwd(up[l], x, nullptr, XA_NONE); xt_free(&x);
         xt s = cgn_fwd(sk[l], skip_xt(n->bb, 2 - l), nullptr);
         if (l == 2) prof_mark(g_prof > 1 ? 11 : 1);
@@ -256,6 +321,7 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
             const int r = am_tail_lp(n, u, s, ct, band_dev); xt_free(&ct); xt_free(&u); xt_free(&s);
             prof_mark(2); return r;
         }
+        if (l == 1 && n->mid && !nrm_dev && u.c == 56 && s.c == 56) { x = am_mid_lp(n, u, s); xt_free(&u); xt_free(&s); if (g_prof > 1) prof_mark(10); continue; }
         xt c = xconcat(u, s); xt_free(&u); xt_free(&s);
         if (l == 2) {   /* ++ the standardised CT (channel 0 of an 8-channel unfold; the padded weights of channels 65..71 are zero) */
             const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
