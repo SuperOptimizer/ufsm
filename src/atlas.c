@@ -767,18 +767,34 @@ static void rs_edt(const uint8_t *m, const int64_t n[3], float *d) {
     free(f); free(o); free(zz); free(v);
 }
 /* the predicted surface over region (o, n) of the prediction grid: rv recto face (axis) or prob >= t */
-typedef struct { const rs_vol *pv; int isrv, t; const au_axis *ax; double adiv, fd, shift; } rs_pred;
+typedef struct { const rs_vol *pv; int isrv, t; const au_axis *ax; double adiv, fd, shift; int half; const rs_vol *ct; int iso; double hd; } rs_pred;
 /* the radial unit vector (y, x) away from the axis at prediction voxel (z, y, x); 0 on the axis */
 static int rs_radial(const au_axis *ax, double adiv, int64_t z, int64_t y, int64_t x, double *uy, double *ux) {
     double cy, cx; au_axis_at(ax, (z + 0.5) * adiv, &cy, &cx); cy = cy / adiv - 0.5; cx = cx / adiv - 0.5;
     const double dy = y - cy, dx = x - cx, l = sqrt(dy * dy + dx * dx); if (!(l > 0)) return 0;
     *uy = dy / l; *ux = dx / l; return 1;
 }
+/* --half 1 (with --probz and --gt-face; 2026-11-29, atlas: dense half-sheet nets): the volume is p(recto half) on papyrus. Faces are where the
+   labelled regions meet void or each other, told apart by the radial order (recto = the axis-facing face): a recto face voxel is a recto-
+   half papyrus voxel (p >= t, CT >= iso) whose voxel --half-d (1) towards the axis is void or verso-half (a contact with the sheet inside);
+   a verso face voxel a verso-half voxel whose voxel outward is void or recto-half. A recto half outside a verso half (outward) is the
+   mid-surface of one sheet: not a face. */
+static int rs_half_face(const rs_pred *p, int side, int64_t z, int64_t y, int64_t x) {
+    const int r = rs_at(p->pv, z, y, x), c = rs_at(p->ct, z, y, x); if (r <= 0 || c < p->iso) return 0;
+    if ((side == 1) != (r >= p->t)) return 0;
+    double uy, ux; if (!rs_radial(p->ax, p->adiv, z, y, x, &uy, &ux)) return 0;
+    const double sg = side == 1 ? -p->hd : p->hd; const int64_t yy = (int64_t)llround(y + sg * uy), xx = (int64_t)llround(x + sg * ux);
+    const int c2 = rs_at(p->ct, z, yy, xx), r2 = rs_at(p->pv, z, yy, xx);
+    if (c2 < 0) return 0;
+    if (c2 < p->iso) return 1;
+    return r2 > 0 && (side == 1 ? r2 < p->t : r2 >= p->t);
+}
 static int rs_surf(const rs_pred *p, int64_t z, int64_t y, int64_t x) {
     if (p->shift != 0) {   /* --shift S: the surface map moved S voxels away from the axis (the recto map as a verso guess) */
         double uy, ux; if (!p->ax || !rs_radial(p->ax, p->adiv, z, y, x, &uy, &ux)) return 0;
         y = (int64_t)llround(y - p->shift * uy); x = (int64_t)llround(x - p->shift * ux);
     }
+    if (p->half) return rs_half_face(p, p->half, z, y, x);
     const int r = rs_at(p->pv, z, y, x); if (r <= 0) return 0;
     if (!p->isrv) return r >= p->t;
     if (r < p->t) return 0;
@@ -943,6 +959,8 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             rs_free(&ct);
         }
         const char *gfs = at_opt(argc, argv, "--gt-face", nullptr); const int gface = !gfs ? 0 : !strcmp(gfs, "recto") ? 1 : !strcmp(gfs, "verso") ? 2 : -1;
+        const int half = atoi(at_opt(argc, argv, "--half", "0")); const double hd = atof(at_opt(argc, argv, "--half-d", "1"));
+        if (half && (!gface || !probz || shift != 0 || !(hd > 0))) { fprintf(stderr, "atlas-rvscore: --half 1 needs --probz and --gt-face (no --shift), --half-d > 0\n"); rs_free(&rv); rs_free(&ph); rc = 2; goto done; }
         if (gface < 0 || (gface && !axf)) { fprintf(stderr, "atlas-rvscore: --gt-face recto|verso (needs --axis and --ct)\n"); rs_free(&rv); rs_free(&ph); rc = 2; goto done; }
         if (gr || gface) {   /* F1 of the surface vs the GT sheets (codes) or the GT recto / verso face (CT + phase) */
             const double cs = gface ? 1 : atof(at_opt(argc, argv, "--codes-scale", "1"));
@@ -971,7 +989,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             rs_edt(G, rn, dg);
             double bF = -1, bP = 0, bR = 0, hF = -1, hP = 0, hR = 0; int bt = 0; uint64_t bnp = 0, hnp = 0;
             for (int t = 0; t < nthr; t++) {
-                rs_pred sp = {pv, isrv, thr[t], axf ? &ax : nullptr, adiv, fd, shift}; rs_surfmask(&sp, ro, rn, P);
+                rs_pred sp = {pv, isrv, thr[t], axf ? &ax : nullptr, adiv, fd, shift, half ? gface : 0, &gc, iso, hd}; rs_surfmask(&sp, ro, rn, P);
                 uint64_t npd = 0, pok = 0, gok = 0;
                 for (size_t i = 0; i < nv; i++) if (P[i] && K[i]) { npd++; pok += dg[i] <= 2; }
                 if (!npd || !ng) { fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tpred_vox\t0\n", tag, boxs, thr[t] / 255.0); continue; }
@@ -986,7 +1004,7 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             else rc = 1;
             if (hF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1@0.5\t%s\tthr\t0.502\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, hP, hR, hF, hnp, ng);
             if (gface && bF >= 0 && atoi(at_opt(argc, argv, "--errors", "0"))) {
-                rs_pred sp = {pv, isrv, bt, &ax, adiv, fd, shift};
+                rs_pred sp = {pv, isrv, bt, &ax, adiv, fd, shift, half ? gface : 0, &gc, iso, hd};
                 if (rs_errors(of, tag, boxs, &sp, &ax, adiv, fd, gface, &gc, &ph, S, iso, ro, rn, G, K, P, dg, dp)) rc = 1;
             }
             free(G); free(K); free(P); free(dg); free(dp); rs_free(&gv); rs_free(&gc);
