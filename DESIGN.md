@@ -6,6 +6,41 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## mcc pin 14f8d76 -> cde3b96: microc main fixes, A/B even, mcc built by mcc writes cc-built mcc's output (2026-11-28, branch mccpin-20261128, mccdecl)
+
+microc main moved 83 commits (cba6278) and five fix rounds went in on top (microc docs/x64-host-round-20261128.md):
+- x64 sel_vec: 64-bit-lane EQ / NE read past a 3-entry opcode table. A cc-built mcc picked paddb (right but always scalar); an
+  mcc-built one picked pcmpgtb, so search loops over longs / pointers skipped matches (tests/c/vsrch64: 1286 of 16340 wrong).
+  Kill switch: MCC_NOV64EQ.
+- C leaves argument order open, and calls with two IR-making or register-naming arguments depended on it: opt_vec, parse, ir,
+  ptx.c's reg() inside P(), x64 / arm64 reg_of(). These now evaluate in the cc-built order. Result:
+  - mcc-built mcc writes the same output as cc-built mcc for all 178 ufsm .cu PTX texts (174 differed before) and 529 host objects
+    (171 differed);
+  - cc-built output is unchanged (ufsm's PTX and host code are byte-identical to 14f8d76's successor 28c9e0f).
+- x64 cs_list was sorted by qsort on the instruction alone, so the order of equal keys was up to the C library's qsort. It is now
+  a stable sort, and the hostfs image's mcc rebuilds itself to its own bytes.
+- `make hostfs` builds natively on x86-64 Linux, and the libc gained what the static ufsm needs (ftw, posix_spawn, FICLONE,
+  scanf nan / inf); see the hostfs section.
+
+ufsm suite with the new pin:
+- CPU half: 192 PASS (1 SKIP test_zarr).
+- GPU fast tier (gpuslot at ad470712): 237 PASS.
+- 2-GPU tests: test_predict_gpus2 and test_grad_ar~2gpu pass.
+- At cde3b96 on master e823869e, test_mgpu_lint fails on master's own nn_dinovol.cu:742-790 statics (8dc45720), not on the pin.
+
+A/B on card 0: A = pin 14f8d76, B = 89a297a (whose ufsm output equals cde3b96's), same ufsm source bd458e61, interleaved pairs.
+
+| part | A | B | outputs |
+|---|---|---|---|
+| train replay (w24, P 640), samp/s | 0.3127 / 0.3633 / 0.3627 | 0.3447 / 0.3547 / 0.3647 | losses identical, 19 / 19 windows x 3 |
+| predict try9cool 384^3, Mvox/s (fields) | 13.7 / 13.7 / 13.8 | 13.5 / 13.5 / 14.2 | identical but the provenance json (binary path) |
+| ink-ext reader3, 3 crops, s | 2.92 / 2.87 / 2.93 | 4.56 / 2.98 / 2.88 | identical |
+| count-field 1299-u2m, s | 245 / 244 / 246 | 252 / 243 / 242 | identical |
+| fit, 4 slabs, s | 12.76 / 12.94 / 12.92 | 13.19 / 12.74 / 13.10 | delta.f32 differs: mean 0.01 vox, max 1.3; losses 0.57028 / 0.62741 / 0.60334 / 0.52192 vs 0.57031 / 0.62739 / 0.60334 / 0.52196 |
+
+The fit differences come from the 83 upstream commits (host codegen: different float sums under fast math), not from the fixes.
+They are deterministic: A vs A and B vs B are identical.
+
 ## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
 
 Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
