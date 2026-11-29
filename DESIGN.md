@@ -40,7 +40,21 @@ head's voxels (src/nn_inkpu.cu); the default stays BCE.
   - test_ink_pu_ref.py transcribes their forward into numpy float64. The device loss is within 8e-8 relative of it, and the gradient
     is within 2e-8 of central differences of their formula (max |g| 8e-5).
 - **A/B** (/vesuvius/ufsm/inklabelfix/abpu.sh, card 1). E2D2-avg + 2000 steps, seeds 3 and 4, muon lr 0.001 / cooldown 0.5, full
-  masks. Arms: A = BCE (smoothing 0.1); P = brier-nnpu, alpha 1.25, + 0.25 BCE. Results below once scored.
+  masks. Arms: A = BCE (smoothing 0.1); P = brier-nnpu, alpha 1.25, + 0.25 BCE.
+
+  | seed | arm | 1447 | 0841 | PU windows active / clamped |
+  |---|---|---|---|---|
+  | (E2D2-avg, no fine-tune) | | 0.645 | 0.823 | |
+  | 3 | A control | 0.641 | 0.829 | |
+  | 3 | P brier-nnpu + 0.25 BCE | -0.004 +- 0.004 | +0.001 +- 0.006 | 80 % / 0 % |
+  | 4 | A control | 0.639 | 0.824 | |
+  | 4 | P brier-nnpu + 0.25 BCE | -0.004 +- 0.005 | +0.001 +- 0.008 | 80 % / 25 % |
+
+  - On full masks the PU loss is null to slightly negative: 1447 -0.004 on both seeds (each inside 1 SE), 0841 +0.001.
+  - With alpha ~1 it is close to a Brier loss toward 0.25 / 0.82 on our labels. ScribblePU's gain is for sparse scribbles (P covering
+    < 10 % of the ink), which our labels are not.
+  - The flag stays opt-in. The centreline-only label arm (3-px spines as P) was not run, because the full-mask arm was not positive.
+  - Logs: /vesuvius/ufsm/inklabelfix/abpu/ (tags ilf-pu-s{3,4}-{A,P}).
 
 ## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
 
