@@ -141,7 +141,7 @@ int cmd_field_fill(int argc, char **argv) {
     fit_set_threads(opt_atoi("--threads", ff_opt(argc, argv, "--threads", "0")));
     if (J.conf <= 0 || J.conf > 1 || J.reach <= 0 || J.rmax < 0.5 || J.tol <= 0 || J.tol > 0.5 || J.scale <= 0) { fprintf(stderr, "field-fill: bad --conf / --reach / --reach-max / --tol / --fill-scale\n"); return 2; }
     store *st = store_open(in); if (!st) { fprintf(stderr, "field-fill: cannot open %s\n", in); return 1; }
-    static const char *nm[10] = {"pc", "ps", "t0", "t1", "t2", "t3", "t4", "t5", "sp", "w"};
+    const char *const nm[10] = {"pc", "ps", "t0", "t1", "t2", "t3", "t4", "t5", "sp", "w"};
     z3 *z[10]; for (int k = 0; k < 10; k++) if (!(z[k] = z3_open(st, nm[k], nullptr))) { fprintf(stderr, "field-fill: %s: no zarr plane %s (zarr fields only)\n", in, nm[k]); return 1; }
     const z3_meta *mt = z3_meta_of(z[0]); J.D = (int)mt->shape[0]; J.H = (int)mt->shape[1]; J.W = (int)mt->shape[2];
     const size_t nc = (size_t)J.D * J.H * J.W;
