@@ -1862,16 +1862,22 @@ __global__ void k_gnpart(const __half *x, int C, long long S, int nchunk, double
         double *o = part + (((size_t)n * nchunk + blockIdx.x) * C + c) * 2; o[0] = a; o[1] = q;
     }
 }
-__global__ void k_gnfin(const __half *x, const double *part, int n, int C, int G, long long S, int nchunk, float eps, float *gm, float *rs) {   /* thread per (n, group) */
-    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n * G) return;
-    const int nn = i / G, g = i % G, cpg = C / G; double sx = 0.0, sxx = 0.0;
-    for (int c = g * cpg; c < (g + 1) * cpg; c++) {
-        double a = 0.0, q = 0.0; const double m = __half2float(x[(size_t)nn * S * C + c]);
-        for (int k = 0; k < nchunk; k++) { const double *p = part + (((size_t)nn * nchunk + k) * C + c) * 2; a += p[0]; q += p[1]; }
-        sx += a + (double)S * m; sxx += q + 2.0 * m * a + (double)S * m * m;
+__global__ void __launch_bounds__(256) k_gnfin(const __half *x, const double *part, int n, int C, int G, long long S, int nchunk, float eps, float *gm, float *rs) {
+    /* block per (n, group): the threads split the (channel, chunk) partials (one thread per group did them serially: 0.13 ms a call) */
+    __shared__ double ra[256], rq[256];
+    const int i = blockIdx.x, nn = i / G, g = i % G, cpg = C / G, t = threadIdx.x; double sx = 0.0, sxx = 0.0;
+    for (int j = t; j < cpg * nchunk; j += blockDim.x) {
+        const int c = g * cpg + j / nchunk, k = j % nchunk; const double m = __half2float(x[(size_t)nn * S * C + c]);
+        const double *p = part + (((size_t)nn * nchunk + k) * C + c) * 2;
+        sx += p[0]; sxx += p[1] + 2.0 * m * p[0];
+        if (k == 0) { sx += (double)S * m; sxx += (double)S * m * m; }
     }
-    const double N = (double)S * cpg, mean = sx / N, var = fmax(sxx / N - mean * mean, 0.0); const float r = (float)(1.0 / sqrt(var + eps));
-    for (int c = g * cpg; c < (g + 1) * cpg; c++) { gm[(size_t)nn * C + c] = (float)mean; rs[(size_t)nn * C + c] = r; }
+    ra[t] = sx; rq[t] = sxx; __syncthreads();
+    for (int o = blockDim.x / 2; o; o >>= 1) { if (t < o) { ra[t] += ra[t + o]; rq[t] += rq[t + o]; } __syncthreads(); }
+    if (t == 0) {
+        const double N = (double)S * cpg, mean = ra[0] / N, var = fmax(rq[0] / N - mean * mean, 0.0); const float r = (float)(1.0 / sqrt(var + eps));
+        for (int c = g * cpg; c < (g + 1) * cpg; c++) { gm[(size_t)nn * C + c] = (float)mean; rs[(size_t)nn * C + c] = r; }
+    }
 }
 __global__ void k_gn_apply(const __half *x, const float *gm, const float *rs, const float *gamma, const float *beta, const __half *res, int act, __half *y, int C, long long S, size_t total) {
     for (size_t i = (blockIdx.x * (size_t)blockDim.x + threadIdx.x) * 2; i < total; i += (size_t)gridDim.x * blockDim.x * 2) {
@@ -1895,7 +1901,7 @@ extern "C" float *xgn_stats(xt x, int groups, float eps) {
     double *part = (double *)xmalloc_dev((size_t)n * nchunk * C * 2 * sizeof(double)); float *gm = (float *)xmalloc_dev((size_t)n * C * 4 * 2), *rs = gm + (size_t)n * C;
     const int pairs = C / 2, rows = pairs <= 256 ? 256 / pairs : 1;
     k_gnpart<<<dim3(nchunk, n), 256, (size_t)rows * C * 2 * sizeof(float), g_st>>>((const __half *)x.p, C, S, nchunk, part);
-    k_gnfin<<<nblk((size_t)n * groups, 64), 64, 0, g_st>>>((const __half *)x.p, part, n, C, groups, S, nchunk, eps, gm, rs);
+    k_gnfin<<<(unsigned)(n * groups), 256, 0, g_st>>>((const __half *)x.p, part, n, C, groups, S, nchunk, eps, gm, rs);
     xfree_dev(part);
     return gm;
 }
