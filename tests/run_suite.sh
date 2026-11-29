@@ -361,7 +361,7 @@ run_one() {
   rm -f "$OUT/tmp/$n.pid"
   if [ -s "$OUT/tmp/$n.klog" ]; then   # a passing GPU test's kernel list replaces its old one (-J)
     local kt="$KLOGD/$n.$BASHPID"   # (not $BASHPID in the redirect: that expands in sort's forked child)
-    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
+    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && LC_ALL=C sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
     rm -f "$OUT/tmp/$n.klog"
   fi
   for fd in "${fds[@]}"; do exec {fd}>&-; done
