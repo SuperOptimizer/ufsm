@@ -2396,7 +2396,7 @@ static void gc_report(gpu_state *d, int step) {   /* the tasks' cosines at the h
    not convolution reach), then exits. UFSM_ERF_REPEAT=1 forwards the unperturbed window twice instead (the noise floor: 0 if the forward
    is deterministic); UFSM_ERF_GNFROZEN=1 normalises the perturbed forward with the base forward's GroupNorm statistics (the convolution
    reach alone, no window-statistics coupling) */
-static int g_erf_every, g_erf_step, g_erf_done = -1;   /* --erf-every N (base model v0, 2026-11-29): the probe every N steps on the first GPU, logged, training goes on */
+static int g_erf_every, g_erf_step, g_erf_done = -1;   /* mgpu: main -- --erf-every N (config), the main loop's step, the last probed step (the probe runs on the first GPU only); --erf-every N (base model v0, 2026-11-29): the probe every N steps on the first GPU, logged, training goes on */
 static void erf_probe(gpu_state *d, shape5 ls, int P, int ret) {
     const int vox = !g_lat_hs && g_head_slab && d->hs_lg;   /* a voxel net with head slabs (base model v0, 2026-11-29): cells = 4^3 voxel blocks, each read at
                                                                its voxel (1, 1, 1) (the full per-voxel base would be 16 P^3 x 2 B on the host) */
@@ -2406,7 +2406,7 @@ static void erf_probe(gpu_state *d, shape5 ls, int P, int ret) {
     const int Dc = g_Pz / 4, Hc = P / 4, st = vox ? g_hs_z : g_hs_z / 4 > 0 ? g_hs_z / 4 : 1, CH = unet_cfg_of(d->u)->cout, C = CH < 16 ? CH : 16; const size_t pl = (size_t)Hc * Hc, nc = (size_t)Dc * pl;
     _Float16 *base = malloc(nc * C * 2), *ch = malloc((size_t)st * (vox ? (size_t)P * P : pl) * CH * 2);   /* (the first 16 head channels: the task outputs, not the guide coefficients) */ float *m = calloc(nc, sizeof(float));
     if (!base || !ch || !m) { fprintf(stderr, "UFSM_ERF: host memory\n"); exit(2); }
-    static uint8_t sav[16 * 16 * 16 * 4];   /* (ret: the perturbed rows' original bytes) */
+    static uint8_t sav[16 * 16 * 16 * 4];   /* mgpu: main -- (ret: the perturbed rows' original bytes; the probe runs on the first GPU only) */
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && !rep) {   /* the central 4^3 cells of the CT channel (B 1: [Pz][P][P] in the upload's format) */
             const int cor = ufsm_env_on("UFSM_ERF_CORNER"), z0 = cor ? 0 : 2 * Dc - 8, y0 = cor ? 0 : 2 * Hc - 8; const size_t xb = xbytes(); uint8_t row[16 * 4];   /* (UFSM_ERF_CORNER=1: the (0, 0, 0) block) */
