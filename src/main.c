@@ -175,7 +175,7 @@ static int usage(void) {
         "  ufsm latvol  <basis.lcb> <root> <ct-group> <out-group> --levels L,.. [--c 29 --step 0.25 --gpu 0]   a CT group as latent cells: a drop-in CT source (latvol-check: against its source)\n"
         "  ufsm info    <root> <array-or-group-key> [--cache DIR]\n"
         "  ufsm read    <root> <array-key> z y x nz ny nx <out.raw> [--cache DIR] [--threads N]\n"
-        "  ufsm slice   <root> <array-key> z <out.pgm> [--cache DIR] [--threads N]     (whole z slice)\n"
+        "  ufsm slice   <root> <array-key> z <out.pgm|.png|.jpg> [--crop Y0,X0,NY,NX] [--cache DIR] [--threads N]   (a z slice, whole or one window)\n"
         "  ufsm regions <root> <regions-dir-key>                 -> JSON list of region origins\n"
         "  ufsm mirror  <root> <array-key> <out-dir> [--threads 4] [--mbps 0] [--link-from DIR] [--verify N]  local copy of one array's shard files\n"
         "  ufsm scanprep <root> <group-key> --level L --out PREFIX [...]   per-scan object mask + CT statistics (src/scanprep.h)\n"
@@ -5368,6 +5368,19 @@ static int ufsm_main(int argc, char **argv) {
             o[0] = atoll(argv[4]); o[1] = o[2] = 0;
             n[0] = 1; n[1] = m->shape[1]; n[2] = m->shape[2];
             out = argv[5];
+            /* --crop Y0,X0,NY,NX: one window of the slice (the annotation tool's 512^2 tiles, lead 11-28) */
+            const char *cr = opt(argc, argv, "--crop", "");
+            if (*cr) {
+                long long c[4];
+                if (sscanf(cr, "%lld,%lld,%lld,%lld", &c[0], &c[1], &c[2], &c[3]) != 4 || c[0] < 0 || c[1] < 0 || c[2] < 1 || c[3] < 1 ||
+                    c[0] + c[2] > m->shape[1] || c[1] + c[3] > m->shape[2]) {
+                    fprintf(stderr, "slice: --crop Y0,X0,NY,NX must lie inside the %lld x %lld slice\n", (long long)m->shape[1],
+                            (long long)m->shape[2]);
+                    z3_close(z); return 2;
+                }
+                o[1] = c[0]; o[2] = c[1]; n[1] = c[2]; n[2] = c[3];
+            }
+            if (m->esize != 1) { fprintf(stderr, "slice: 8-bit arrays only (esize %d)\n", m->esize); z3_close(z); return 2; }
         }
         size_t nv = (size_t)n[0] * n[1] * n[2]; const int es = m->esize, dt_ = m->dtype;
         uint8_t *buf = malloc(nv * es);
@@ -5390,7 +5403,19 @@ static int ufsm_main(int argc, char **argv) {
         }
         fprintf(stderr, "read %zu voxels in %.2fs (%.1f Mvox/s), nonzero %.1f%%, mean %.2f\n", nv, dt, nv / dt / 1e6,
                 100.0 * nz / nv, sum / nv);
-        if (!strcmp(cmd, "slice")) rc = write_pgm(out, buf, n[2], n[1]);
+        if (!strcmp(cmd, "slice")) {   /* the output format from the extension: .png lossless gray, .jpg q95, else PGM */
+            const size_t L = strlen(out);
+            const bool png = L > 4 && !strcasecmp(out + L - 4, ".png"), jpg = L > 4 && (!strcasecmp(out + L - 4, ".jpg") ||
+                             (L > 5 && !strcasecmp(out + L - 5, ".jpeg")));
+            if (jpg) rc = jpeg_write_gray(out, (int)n[2], (int)n[1], buf, 95);
+            else if (png) {
+                uint8_t *rgb = malloc(nv * 3);
+                if (!rgb) rc = -1;
+                else { for (size_t i = 0; i < nv; i++) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = buf[i];
+                       rc = png_write_rgb(out, (int)n[2], (int)n[1], rgb); free(rgb); }
+            } else rc = write_pgm(out, buf, n[2], n[1]);
+            if (rc) fprintf(stderr, "slice: writing %s failed\n", out);
+        }
         else { FILE *f = fopen(out, "wb"); rc = f ? (fwrite(buf, es, nv, f) == nv ? 0 : -1) : -1; if (f) fclose(f); }
         free(buf);
         z3_close(z);
