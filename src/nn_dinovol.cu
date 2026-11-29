@@ -313,7 +313,34 @@ __global__ void __launch_bounds__(128) k_flash48(const __half *__restrict__ qkv,
         }
 }
 static int g_fa = -1;
+__global__ void k_f2h(const float *x, __half *y, int n);
+/* dv_set_attn8(1): the attention on the MX-fp8 tensor-core core of the trainer (src/lp_attn8.cu at_fa8_fwd) instead of k_flash48:
+   qkv [N][3 E] -> head-major fp16 packs [3][H][N + 64][48], fp32 output -> fp16 (atlas-mini) */
+#include "attn.h"
+static int g_attn8;   /* mgpu: single-device */
+extern "C" void dv_set_attn8(int on) { g_attn8 = on; }
+__global__ void k_qkv_pack(const __half *qkv, __half *p, int N, int H, long long Tp) {
+    const long long total = 3LL * H * Tp * 48;
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const int d = (int)(i % 48); const long long t = (i / 48) % Tp; const int ph = (int)(i / (48 * Tp)), part = ph / H, h = ph % H;
+        p[i] = t < N ? qkv[(size_t)t * 3 * H * 48 + (size_t)part * H * 48 + h * 48 + d] : __float2half(0.f);
+    }
+}
+static int attn8(const void *qkv, void *out, int N, int H) {
+    static void *pk; static size_t pkn; static float *o32, *lse; static size_t on;
+    const long long Tp = N + 64; const size_t need = (size_t)3 * H * Tp * 48 * 2, onb = (size_t)N * H * 48 * 4;
+    if (need > pkn) { if (pk) xfree_dev(pk); pk = xmalloc_dev(need); pkn = need; }
+    if (onb > on) { if (o32) { xfree_dev(o32); xfree_dev(lse); } o32 = (float *)xmalloc_dev(onb); lse = (float *)xmalloc_dev((size_t)H * Tp * 4 * 2); on = onb; }
+    k_qkv_pack<<<nb_of(3LL * H * Tp * 48, 256), 256, 0, ST>>>((const __half *)qkv, (__half *)pk, N, H, Tp);
+    cudaStreamSynchronize(ST);
+    at_geom g = {0}; g.nseq = 1; g.S = N;
+    if (at_fa8_fwd(pk, o32, lse, &g, H, H * 48)) return -1;
+    cudaDeviceSynchronize();
+    k_f2h<<<(N * H * 48 + 255) / 256, 256, 0, ST>>>(o32, (__half *)out, N * H * 48);
+    return 0;
+}
 extern "C" void dv_attention48(const void *qkv, void *out, int N, int H) {
+    if (g_attn8 && !attn8(qkv, out, N, H)) return;
     const float sl2 = (float)(1.4426950408889634 / sqrt(48.0));
     if (g_fa < 0) g_fa = getenv("UFSM_DV_ATTN") ? atoi(getenv("UFSM_DV_ATTN")) : 3;   /* bit 0: two m-tiles per warp, bit 1: fp16 tile accumulation (default 3; 0 = fp32 accumulation) */
     const int MT = g_fa & 1 ? 2 : 1; dim3 g((unsigned)((N + 64 * MT - 1) / (64 * MT)), (unsigned)H);

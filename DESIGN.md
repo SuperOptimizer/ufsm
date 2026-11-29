@@ -31,8 +31,37 @@ the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmin
 | zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
 | speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
 
-Next (step 2): MX-fp8 / fp4 ViT linears and attention, MX decoder convs, batched windows, CUDA graphs. Gate: F2 within 0.005 of this
-fp16 port on the 7 GT boxes; Mvox/s for the venv, this port and the final; nsys.
+**Step 2 (Blackwell, desk card 1 RTX PRO 6000, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
+F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 port:
+
+| config | Mvox/s | F2 vs the fp16 port |
+|---|---|---|
+| venv (atlas run_pred.py, bf16 autocast) | 1.7 | the port = venv within 0.0001 on all 7 |
+| topoloss's Python bf16, batch 8 | 4.25 | |
+| fp16 port, blend on the host | 7.8 | 0 |
+| + the blend on the device (CT sliding window, ring accumulator) | 10.4 | 0 (uint8 max abs diff 1 on 251 voxels) |
+| + full-res decoder tail (block0 + refine + band) on MX-fp4 | 13.5 | -0.0013..+0.0017 |
+| + conv-stem full-res blocks on MX-fp4 (**default**, UFSM_AM_LP=4) | 14.6 | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
+
+How the MX steps work:
+- **The MX path:** the trainer's level-0 kernels via nn_conv3d_fwd_x on MX storage, with the GN statistics in the epilogue and GN + SiLU
+  in staging. Fused kernels (src/nn_atlasmini.cu) build the 96-channel MX input from the xnet tensors (u, s, CT; channels 65..95
+  zero), apply silu(GN(y) + res) and the band head, and do the stem blocks' channel LayerNorm + residual + ReLU.
+- **MX-fp8** (UFSM_AM_LP=8) is within 0.0003 everywhere but 7 % slower.
+- **One 128^3 window vs fp32 PyTorch:** the MX-fp4 logits are off by mean 0.24 (fp16: 0.0012). The F2 gate is what decides.
+
+Tried, no gain:
+- xnet MX-fp4 convs (UFSM_XNET_MX 5 / 6): slower, 4.4-5.6.
+- F16ACC; other conv tile configs.
+- cuBLASLt autotune over the top 16 heuristics (dv_gemm_tune, UFSM_AM_LTTUNE).
+- Every ViT linear on cuBLAS (UFSM_DV_CUBLAS=2).
+- MX-fp8 attention (dv_set_attn8, UFSM_AM_ATTN8: pack + sync, 14.1 vs 14.6).
+
+Kernel time per window, 56 ms (nsys):
+- ViT ~21 ms: fc1 / proj as xconv GEMMs, flash48 5.5.
+- /2 and /4 decoder and stem convs ~10.
+- xnet GN ~3.5, tconv shuffles 2.
+- MX tail ~9.
 
 ## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
 

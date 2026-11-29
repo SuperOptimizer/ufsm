@@ -129,6 +129,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
     const int rep = wl_overlay(d, o, ""); wl_free(o);
     if (rep != nbb) { fprintf(stderr, "atlas-mini: %d of the %d released backbone tensors replace a base tensor\n", rep, nbb); wl_free(d); return nullptr; }
     am_net *n = calloc(1, sizeof *n); int rc = 0;
+    { const char *e = getenv("UFSM_AM_ATTN8"); dv_set_attn8(e ? atoi(e) : 0); }
     { const char *e = getenv("UFSM_AM_LTTUNE"); dv_gemm_tune(e ? atoi(e) : 0); }   /* UFSM_AM_LTTUNE=1: the fastest of cuBLASLt's top 16 per GEMM (C10: no gain, 14.6 vs 14.6 Mvox/s) */
     n->bb = dv_load_dict(d, p);
     if (!n->bb || dv_embed_dim(n->bb) != 480 || dv_patch(n->bb) != 8) { fprintf(stderr, "atlas-mini: backbone not the 480-wide patch-8 g256\n"); rc = -1; }
@@ -143,7 +144,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
         const wl_tensor *bw = need(d, "decoder.band.weight"), *bb = need(d, "decoder.band.bias");
         if (!bw || !bb || bw->numel != 32) rc = -1; else { n->band_w = xdev_floats(bw->data, 32); n->band_b = bb->data[0]; }
     }
-    { const char *e = getenv("UFSM_AM_LP"); n->lp = e ? atoi(e) : 0; }
+    { const char *e = getenv("UFSM_AM_LP"); n->lp = e ? atoi(e) : 4; }   /* default MX-fp4 (7 GT boxes: F2 within -0.0013..+0.0017 of the fp16 port); 0 = xnet fp16 */
     if (!rc && n->lp) {
         if (n->lp != 4 && n->lp != 8) { fprintf(stderr, "atlas-mini: UFSM_AM_LP 4 or 8\n"); rc = -1; }
         const wl_tensor *f = need(d, "decoder.block0.first.weight"), *k = need(d, "decoder.block0.skip.weight"), *s2 = need(d, "decoder.block0.second.weight"),
@@ -392,7 +393,7 @@ int cmd_atlas_mini(int argc, char **argv) {
         return 2;
     }
     if (xnet_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
-    if (getenv("UFSM_AM_LP") && nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
+    if ((!getenv("UFSM_AM_LP") || atoi(getenv("UFSM_AM_LP"))) && nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
     double t0 = am_now();
     am_net *n = am_load(hf, opt(argc, argv, "--base", nullptr)); if (!n) return 1;
     fprintf(stderr, "atlas-mini: model loaded in %.1f s\n", am_now() - t0);

@@ -45,6 +45,7 @@ void dv_glu_il(const void *a, void *g, long long n);   /* g[i] = silu(a[2i]) a[2
 void dv_gelu(void *x, long long n);
 void dv_gelu_add_ln(const void *x, const void *res, const float *w, const float *b, float eps, void *y, long long M, int C);   /* y = LN(gelu(x) + res) */
 void dv_gemm_set(int on);
+void dv_set_attn8(int on);                 /* 1: the attention on the MX-fp8 core (src/lp_attn8.cu; atlas-mini), 0 k_flash48 */
 void dv_gemm_tune(int on);                  /* time the top cuBLASLt heuristics on each GEMM shape's first call, keep the fastest (default off) */
 void dv_finish(const float *acc, int any, int anx, int CA, int y0, int x0, int nz, int ny, int nx, int c0, int C, int wch, int unit,
                const uint8_t *mask, int dtype, void *out, void *scale, int unit8);

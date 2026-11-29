@@ -5,7 +5,8 @@ window: band logits max / mean |delta|, band probability max |delta|, normal |co
 Needs the pinned atlas-mini-h tree (UFSM_ATLAS_MINI, default /vesuvius/ufsm/atlas/mini: src/atlas-mini-h, src/villa/dinovol, hf/ with
 base_backbone.safetensors + atlas-mini-h.safetensors, in/C10.ct.raw 576^3) and a python with torch + safetensors + timm (UFSM_ATLAS_PY, default
 that tree's venv/bin/python; the test re-runs itself under it). Skips (exit 0) when any of these, the GPU or build/ufsm is missing.
-Bounds (fp16 vs fp32): logits mean |d| <= 0.02 and max |d| <= 0.5, probability max |d| <= 0.03, normal |cos| mean >= 0.999."""
+Bounds (fp16, UFSM_AM_LP=0, vs fp32): logits mean |d| <= 0.02 and max |d| <= 0.5, probability max |d| <= 0.03, normal |cos| mean >= 0.999.
+The default MX-fp4 tail + stem (2026-11-28: mean |d| 0.24, gated by F2 on the 7 GT boxes instead): logits mean |d| <= 0.35, prob mean |d| <= 0.02."""
 import os, pathlib, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -40,14 +41,18 @@ def main():
     ct = np.fromfile(A / "in/C10.ct.raw", np.uint8).reshape(576, 576, 576)
     o = int(os.environ.get("UFSM_ATLAS_TILE_AT", "224"))
     tile = np.ascontiguousarray(ct[o:o + W, o:o + W, o:o + W]); del ct
-    with tempfile.TemporaryDirectory() as td:
-        tp = pathlib.Path(td) / "tile.u8"; tile.tofile(tp)
-        r = subprocess.run([str(UFSM), "atlas-mini", "--hf", str(A / "hf"), "--raw-in", str(tp), "--tile-out", td], capture_output=True, text=True)
-        print(r.stderr.strip())
-        if r.returncode != 0:
-            print("FAIL: ufsm atlas-mini rc", r.returncode); sys.exit(1)
-        band_c = np.fromfile(pathlib.Path(td) / "band.f32", np.float32).reshape(W, W, W)
-        nrm_c = np.fromfile(pathlib.Path(td) / "normal.f32", np.float32).reshape(3, W, W, W)
+    def run_c(lp):   # UFSM_AM_LP=0: the fp16 xnet decoder (with normals); 4: the default MX-fp4 tail + stem (band only)
+        with tempfile.TemporaryDirectory() as td:
+            tp = pathlib.Path(td) / "tile.u8"; tile.tofile(tp)
+            r = subprocess.run([str(UFSM), "atlas-mini", "--hf", str(A / "hf"), "--raw-in", str(tp), "--tile-out", td], capture_output=True, text=True,
+                               env=dict(os.environ, UFSM_AM_LP=str(lp)))
+            print(r.stderr.strip())
+            if r.returncode != 0:
+                print("FAIL: ufsm atlas-mini rc", r.returncode); sys.exit(1)
+            return (np.fromfile(pathlib.Path(td) / "band.f32", np.float32).reshape(W, W, W),
+                    np.fromfile(pathlib.Path(td) / "normal.f32", np.float32).reshape(3, W, W, W))
+    band_c, nrm_c = run_c(0)
+    band_4, _ = run_c(4)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
     net = am.AtlasMiniH()
@@ -63,7 +68,9 @@ def main():
     cos = np.abs((nrm_c * nrm_r).sum(0))[on] if on.any() else np.ones(1)
     print(f"band logits: max |d| {d.max():.4f}, mean |d| {d.mean():.5f} (ref range {band_r.min():.2f}..{band_r.max():.2f}); prob max |d| {np.abs(pc - pr).max():.4f}; "
           f"band voxels {on.mean():.4f}; normal |cos| mean {cos.mean():.6f} min {cos.min():.4f}")
-    ok = d.mean() <= 0.02 and d.max() <= 0.5 and np.abs(pc - pr).max() <= 0.03 and cos.mean() >= 0.999
+    d4 = np.abs(band_4.astype(np.float64) - band_r); p4 = 1 / (1 + np.exp(-band_4.astype(np.float64)))
+    print(f"MX-fp4 default: band logits max |d| {d4.max():.4f}, mean |d| {d4.mean():.5f}; prob mean |d| {np.abs(p4 - pr).mean():.5f}")
+    ok = d.mean() <= 0.02 and d.max() <= 0.5 and np.abs(pc - pr).max() <= 0.03 and cos.mean() >= 0.999 and d4.mean() <= 0.35 and np.abs(p4 - pr).mean() <= 0.02
     print("PASS" if ok else "FAIL"); sys.exit(0 if ok else 1)
 
 
