@@ -284,6 +284,7 @@ static int usage(void) {
         "  ufsm faces <wraps-dir> <out-dir> --ct ROOT KEY --ct-um U [--umb JSON --umb-um U]   recto (inner) / verso (outer) faces of the sheet under each wrap\n"
         "  ufsm flatten-warp <in.jpg|tif> <flat-wrap-dir> <out.jpg|tif> --src-px P [--scale S]   a render of the original wrap onto the flat one\n"
         "  ufsm strip <wraps-dir> <out-dir> [--first K] [--last K] [--every E]   the wraps joined at the theta cut: ONE continuous spiral surface (strip.sfc)\n"
+        "  ufsm strip-fibdir <strip-dir> <out.f32> --ct ROOT KEY [--sub 4] [--sigma 8]   the horizontal fibre direction per strip grid vertex from the CT texture (strip-flatten --fib)\n"
         "  ufsm strip-flatten <strip-dir> [--decim D] [--stride S] [--stripe-px 60000] [--flip-rows 1] [--cg-fp32 1]   the whole strip flattened (chunk SLIM + blend) -> render stripes\n"
         "  ufsm strip-mosaic <flat-dir> <render-dir> <out-dir> [--ct-level 80]   stripe JPEGs, overview, on-papyrus share along the strip\n"
         "  ufsm strip-distort <flat-dir> <out-dir> [--div 8] [--trust 0.05]   flattening distortion per stripe: worst linear stretch, area ratio, folds (images + tsv)\n"
@@ -5037,6 +5038,7 @@ int cmd_faces(int argc, char **argv);           /* src/faces_cli.c */
 int cmd_flatten_warp(int argc, char **argv);
 int cmd_strip(int argc, char **argv);           /* src/strip.c */
 int cmd_strip_flatten(int argc, char **argv);
+int cmd_strip_fibdir(int argc, char **argv);   /* src/stripfib.c */
 int cmd_strip_mosaic(int argc, char **argv);
 int cmd_strip_crop(int argc, char **argv);
 int cmd_fiber_check(int argc, char **argv);    /* src/fibercheck.c */
@@ -5142,6 +5144,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "flatten-warp")) return cmd_flatten_warp(argc, argv);
     if (!strcmp(cmd, "strip")) return cmd_strip(argc, argv);
     if (!strcmp(cmd, "strip-flatten")) return cmd_strip_flatten(argc, argv);
+    if (!strcmp(cmd, "strip-fibdir")) return cmd_strip_fibdir(argc, argv);
     if (!strcmp(cmd, "strip-mosaic")) return cmd_strip_mosaic(argc, argv);
     if (!strcmp(cmd, "strip-distort")) return cmd_strip_distort(argc, argv);
     if (!strcmp(cmd, "wrap-repair")) return cmd_wrap_repair(argc, argv);

@@ -21,6 +21,8 @@ typedef struct {
     double smax_p95, smin_p05;  /* area-weighted 95th percentile of s1, 5th of s2 */
     double area_ratio;          /* sum of uv areas / sum of 3D areas */
     long long flips, nt;        /* triangles with det J <= 0; triangles */
+    double fib_dev, fib_area;   /* with flat_opts.fib (flat_grid only): the area-weighted mean |angle| (deg) of the mapped fibre direction J f
+                                   from the u axis over the triangles with a fibre, and their 3D area (0: no fibre input) */
 } flat_stats;
 
 /* stats of the map uv (2 per vertex) of triangles tri (3 per triangle, P 3 per vertex, any units); triangles with a NaN uv corner skipped */
@@ -45,7 +47,21 @@ typedef struct {
                            the CPU solver). 0 (default): CPU */
     int gpu_dev;        /* the CUDA device of the GPU solver (-1: the thread's current device) */
     int cg_fp32;        /* 1: the GPU CG's matvec in fp32 (dots and vectors fp64) */
+    /* the fibre-alignment term (research ledger #11, 2026-11-29; opt-in): fib = 3 floats (x, y, z: a 3D direction, any length; NaN or 0:
+       none) per input grid vertex (w h, the X / Y / Z grid's order), the horizontal fibre direction on the sheet. fib_w > 0 adds
+       fib_w sum_t A_t (e_v . J_t f_t)^2 to the energy: f_t the triangle's fibre (its vertices' mean, sign-aligned) in its own 2D frame,
+       unit length, scaled by its in-plane share; the term is zero when the fibre maps onto the u axis (a straight horizontal line).
+       Quadratic in uv, so SLIM's global step takes it exactly; the line search uses the true energy. CPU solver only (the GPU one has no
+       term: with fib_w > 0 the iterations run on the CPU). fib with fib_w 0: the stats' fib_dev only. */
+    const float *fib;
+    double fib_w;
 } flat_opts;
+/* the fibre term of one triangle mesh at uv (2 per vertex): its energy sum_t c_t A_t (e_v . J_t f_t)^2 and, with grad (2 per vertex,
+   zeroed here), its gradient in uv. f (2 per triangle, the triangle frame of tri_frame) and c (1 per triangle, 0: none). For the tests. */
+double flat_fib_energy(const double *P, int nv, const int *tri, int nt, const double *f, const double *c, const double *uv, double *grad);
+/* the per-triangle frame fibres of a mesh from per-vertex 3D directions (3 per vertex, NaN / 0: none): f (2 per triangle), c (1: the
+   in-plane share |proj| / |f| of the mean direction, 0: none). For the tests and flat_grid. */
+void flat_fib_frame(const double *P, const int *tri, int nt, const double *fv, double *f, double *c);
 flat_opts flat_opts_default(void);
 /* CUDA devices the GPU solver can use (0: none, or a binary without nn_flat.o) */
 int flat_gpu_devices(void);

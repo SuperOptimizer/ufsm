@@ -457,12 +457,13 @@ static int tri_sv(const double p[3][3], const double uv[3][2], double *s1, doubl
     *s1 = Q + R; *s2 = Q - R; *area = 0.5 * nl; return 0;
 }
 enum { HB = 2000 };   /* aniso histogram: log(s1/s2) in [0, 2) over HB bins */
-typedef struct { double area, flips_area, energy, a12; double h[HB + 1]; long long nt, flips; } dstat;
+typedef struct { double area, flips_area, energy, a12; double h[HB + 1]; long long nt, flips; double s12, fdev, farea; } dstat;   /* s12: s1 > 1.2 or s2 < 1 / 1.2; fdev / farea: --fib's mapped fibres' |angle| from u (deg) x area, their area */
 static void dstat_add(dstat *s, double s1, double s2, double area, double det) {
     s->nt++; s->area += area;
     if (!(det > 0) || !(s2 > 0)) { s->flips++; s->flips_area += area; return; }
     const double r = s1 / s2; int b = (int)(log(r) / 2.0 * HB); if (b < 0) b = 0; if (b > HB) b = HB; s->h[b] += area;
     if (r > 1.2) s->a12 += area;
+    if (s1 > 1.2 || s2 < 1 / 1.2) s->s12 += area;
     s->energy += area * (s1 * s1 + 1 / (s1 * s1) + s2 * s2 + 1 / (s2 * s2));
 }
 static double dstat_q(const dstat *s, double q) {
@@ -479,6 +480,7 @@ static void dstat_print(FILE *f, const char *label, const dstat *s) {
 /* ======================= ufsm strip-flatten ======================= */
 typedef struct {
     st_strip S; int w, h, D, lw, lh, Sst; double step, max_edge;
+    const float *fib; double fib_w;   /* --fib FILE (strip-fibdir: 3 floats per strip grid vertex, h x w) and --fib-w: the fibre term (ledger #11; opt-in) */
     double *U;              /* per strip column: the frame's arc length (voxels) */
     float *du, *dv, *wt;    /* per lattice vertex: the blended uv minus the frame T, and the weight sum (after: du / dv final, wt 1 or 0) */
 } sflat;
@@ -555,6 +557,27 @@ static void lattice_stats(const sflat *F, const float *X, const float *Y, const 
             if (tri_sv(p, u1, &s1, &s2, &ar, &det)) continue;
             dstat_add(after, s1, s2, ar, det);
             if (segs) dstat_add(&segs[j / segl], s1, s2, ar, det);
+            if (F->fib) {   /* --fib: the mapped fibre's angle from u in the frame T (before) and the result (after) */
+                double d[3] = {0, 0, 0}; int nd = 0;
+                for (int k = 0; k < 3; k++) {
+                    const int v = cand[q][k]; const float *fv = F->fib + 3 * ((size_t)LC[v][0] * D * F->w + (size_t)LC[v][1] * D);
+                    if (!isfinite(fv[0]) || !isfinite(fv[1]) || !isfinite(fv[2])) continue;
+                    const double sg = nd && fv[0] * d[0] + fv[1] * d[1] + fv[2] * d[2] < 0 ? -1 : 1; for (int c = 0; c < 3; c++) d[c] += sg * fv[c]; nd++;
+                }
+                if (nd) {
+                    double e1[3], e2[3]; for (int c = 0; c < 3; c++) { e1[c] = p[1][c] - p[0][c]; e2[c] = p[2][c] - p[0][c]; }
+                    const double a11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2], a12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2], a22 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2];
+                    const double b1 = d[0] * e1[0] + d[1] * e1[1] + d[2] * e1[2], b2 = d[0] * e2[0] + d[1] * e2[1] + d[2] * e2[2], dt = a11 * a22 - a12 * a12;
+                    if (dt > 0) {
+                        const double al = (b1 * a22 - b2 * a12) / dt, be = (b2 * a11 - b1 * a12) / dt;   /* d's in-plane part = al e1 + be e2 */
+                        for (int pass = 0; pass < 2; pass++) {
+                            double (*uu)[2] = pass ? u1 : u0; const double mu = al * (uu[1][0] - uu[0][0]) + be * (uu[2][0] - uu[0][0]), mv = al * (uu[1][1] - uu[0][1]) + be * (uu[2][1] - uu[0][1]);
+                            if (!(fabs(mu) + fabs(mv) > 0)) continue;
+                            dstat *ds = pass ? after : before; ds->fdev += ar * atan(fabs(mv) / fmax(fabs(mu), 1e-300)) * 180 / M_PI; ds->farea += ar;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -661,6 +684,12 @@ static void *sf_worker(void *arg) {
                 flat_opts o = flat_opts_default(); o.decim = F->D; o.iters = X->iters; o.cg_iters = X->cg; o.nthreads = X->nth; o.max_edge = F->max_edge;
                 o.all_components = 1; o.verbose = X->verbose; o.tol = X->tol; o.gpu = X->ngpu > 0; o.gpu_dev = X->ngpu > 0 ? A->w % X->ngpu : -1;
                 double *cu = malloc((size_t)nc * 8); for (int c = 0; c < nc; c++) cu[c] = T_u(F, a + c) - T_u(F, a); o.col_u = cu;   /* SLIM from the frame */
+                float *fc = nullptr;
+                if (F->fib) {   /* the chunk's columns of --fib */
+                    fc = malloc(n * 12); if (!fc) atomic_store(&X->fail, 1);
+                    else for (int r = 0; r < F->h; r++) memcpy(fc + 3 * (size_t)r * nc, F->fib + 3 * ((size_t)r * F->w + a), (size_t)nc * 12);
+                    o.fib = fc; o.fib_w = F->fib_w;
+                }
                 if (flat_grid(Xs, Ys, Zs, nc, F->h, F->step, &o, &m, &sb, &sa)) {
                     /* (audit 11-14 #7: this was skipped with exit 0. A full-size chunk (2 S + 1 columns) with surface in it that gives no mesh
                        leaves its columns to the neighbours' hat tails alone: fail. A narrow edge chunk (1299: the last, 11 columns) is counted) */
@@ -673,7 +702,7 @@ static void *sf_worker(void *arg) {
                     fprintf(stderr, "strip-flatten: chunk %d (columns %d..%d, %zu valid vertices): no mesh%s\n", j, a, b, nvalid, full ? " (a full-size chunk: counted against --nomesh-max)" : " (narrow chunk: its columns from the neighbours)");
                 }
                 else { align_components(F, &m, a, nc); have = 1; }
-                free(cu);
+                free(cu); free(fc);
             }
             free(Xs); free(Ys); free(Zs);
         }
@@ -758,12 +787,19 @@ static void *ss_worker(void *arg) {
 }
 
 int cmd_strip_flatten(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: ufsm strip-flatten <strip-dir> [--out DIR] [--decim D] [--stride S] [--iters 30] [--cg 200] [--threads 16] [--ostep S] [--stripe-px 60000] [--px-scale 1] [--flip-rows 1] [--max-edge 3] [--nomesh-max 0.001] [--blend cos2|hat] [--reuse 1] [--gpu 1] [--jobs J] [--stripe-jobs 3] [--chunks J0,J1] [--tol 1e-5 (CG relative tolerance)] [--verbose 0]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: ufsm strip-flatten <strip-dir> [--out DIR] [--decim D] [--stride S] [--iters 30] [--cg 200] [--threads 16] [--ostep S] [--stripe-px 60000] [--px-scale 1] [--flip-rows 1] [--max-edge 3] [--nomesh-max 0.001] [--blend cos2|hat] [--reuse 1] [--gpu 1] [--jobs J] [--stripe-jobs 3] [--chunks J0,J1] [--tol 1e-5 (CG relative tolerance)] [--verbose 0] [--fib FIELD.f32 --fib-w W (the fibre term, CPU; strip-fibdir)]\n"); return 2; }
     const char *sd = argv[2]; char od[1400]; snprintf(od, sizeof od, "%s", sopt(argc, argv, "--out", "")); if (!*od) snprintf(od, sizeof od, "%s/flat", sd);
     sflat F; memset(&F, 0, sizeof F);
     if (st_open(sd, &F.S)) return 1;
     F.w = F.S.w; F.h = F.S.h; F.step = F.S.step; F.D = opt_atoi("--decim", sopt(argc, argv, "--decim", "1")); if (F.D < 1) F.D = 1;
     F.max_edge = opt_atof("--max-edge", sopt(argc, argv, "--max-edge", "3"));
+    F.fib_w = opt_atof("--fib-w", sopt(argc, argv, "--fib-w", "0"));
+    if (sopt(argc, argv, "--fib", nullptr)) {   /* the fibre field (ufsm strip-fibdir) */
+        const size_t nf = (size_t)F.w * F.h * 3; float *fb = malloc(nf * 4); FILE *ff = fopen(sopt(argc, argv, "--fib", ""), "rb");
+        if (!fb || !ff || fread(fb, 4, nf, ff) != nf || fgetc(ff) != EOF) { fprintf(stderr, "strip-flatten: --fib %s is not a %d x %d x 3 float32 field of this strip\n", sopt(argc, argv, "--fib", ""), F.w, F.h); return 1; }
+        fclose(ff); F.fib = fb;
+        if (F.fib_w > 0) fprintf(stderr, "strip-flatten: the fibre term on (--fib-w %g): SLIM on the CPU (the GPU solver has no term)\n", F.fib_w);
+    } else if (F.fib_w > 0) { fprintf(stderr, "strip-flatten: --fib-w needs --fib FILE\n"); return 2; }
     const int nth = ufsm_threads(opt_atoi("--threads", sopt(argc, argv, "--threads", "0")), 16);
     int S = opt_atoi("--stride", sopt(argc, argv, "--stride", "0")); if (S <= 0) S = F.h / 2; S = S / F.D * F.D; if (S < 4 * F.D) S = 4 * F.D; F.Sst = S;
     F.lw = (F.w - 1) / F.D + 1; F.lh = (F.h - 1) / F.D + 1;
@@ -867,6 +903,9 @@ int cmd_strip_flatten(int argc, char **argv) {
     printf("strip-flatten: strip %d x %d step %g, flattened length %.2f cm x height %.2f cm, mesh area %.2f cm2\n", F.w, F.h, F.step, L_cm, H_cm, A_cm2);
     dstat_print(stdout, "strip-flatten: frame T (arc-length columns x z) ", before);
     dstat_print(stdout, "strip-flatten: flattened (chunk SLIM + blend)", after);
+    if (F.fib) printf("strip-flatten: fibre term w %g: fibres on %.4f of the area; mapped fibre |angle| from u: frame T %.3f deg, flattened %.3f deg; stretch>1.2 frame %.2f%% flattened %.2f%%\n",
+                      F.fib_w, after->area > 0 ? after->farea / after->area : 0, before->farea > 0 ? before->fdev / before->farea : 0, after->farea > 0 ? after->fdev / after->farea : 0,
+                      before->area > 0 ? 100 * before->s12 / before->area : 0, after->area > 0 ? 100 * after->s12 / after->area : 0);
     fflush(stdout);
     if (sub) { printf("strip-flatten: chunks %d..%d only (lattice columns %d..%d): no stripes, %.1fs\n", j0, j1, j0 * S / F.D, j1 * S / F.D, snow() - t0);
                free(before); free(after); free(sg); free(cumin); free(cumax); free(F.U); free(F.du); free(F.dv); free(F.wt); free(segs); st_close(&F.S); return 0; }

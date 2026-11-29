@@ -134,11 +134,15 @@ typedef struct {
     double part[PF_MAX][2];
     const double *src; double *dst;   /* matvec operand / result */
     double alpha, beta;
+    double *fb, *fc;         /* the fibre term (flat_opts.fib): per triangle the frame fibre f (2) and its weight c = fib_w x in-plane share (1); nullptr: off */
 } slim;
 
-static void k_energy(void *c, long lo, long hi, int tid) {   /* part[tid][0] = sum A E at S->src */
+static void k_energy(void *c, long lo, long hi, int tid) {   /* part[tid][0] = sum A E at S->src (+ the fibre term) */
     slim *S = c; double e = 0, a = 0;
-    for (long t = lo; t < hi; t++) { if (!(S->A[t] > 0)) continue; double J[4]; tri_jac(S->g + 6 * t, S->src, S->tri + 3 * t, J); e += S->A[t] * sd_energy(J); a += S->A[t]; }
+    for (long t = lo; t < hi; t++) {
+        if (!(S->A[t] > 0)) continue; double J[4]; tri_jac(S->g + 6 * t, S->src, S->tri + 3 * t, J); e += S->A[t] * sd_energy(J); a += S->A[t];
+        if (S->fc && S->fc[t] > 0) { const double *f = S->fb + 2 * t, jv = J[2] * f[0] + J[3] * f[1]; e += S->A[t] * S->fc[t] * jv * jv; }
+    }
     S->part[tid][0] = e; S->part[tid][1] = a;
 }
 static double energy_at(slim *S, const double *x) {
@@ -166,6 +170,9 @@ static void k_triq(void *c, long lo, long hi, int tid) {   /* Q_t = A M J(src) *
     for (long t = lo; t < hi; t++) {
         double J[4]; tri_jac(S->g + 6 * t, S->src, S->tri + 3 * t, J); const double *M = S->M + 3 * t, A = S->A[t]; double *Q = S->Q + 4 * t;
         Q[0] = A * (M[0] * J[0] + M[1] * J[2]); Q[1] = A * (M[0] * J[1] + M[1] * J[3]); Q[2] = A * (M[1] * J[0] + M[2] * J[2]); Q[3] = A * (M[1] * J[1] + M[2] * J[3]);
+        if (S->fc && S->fc[t] > 0) {   /* the fibre term's Hessian: A c (J_v . f) f on the v row */
+            const double *f = S->fb + 2 * t, s = A * S->fc[t] * (J[2] * f[0] + J[3] * f[1]); Q[2] += s * f[0]; Q[3] += s * f[1];
+        }
     }
 }
 static void k_gather(void *c, long lo, long hi, int tid) {   /* dst = sum over incident triangles Q_t g_k + lam src; part[tid][0] = src . dst */
@@ -193,6 +200,7 @@ static void k_rhs(void *c, long lo, long hi, int tid) {   /* rhs = sum A M R g +
         for (int i = S->vo[v]; i < S->vo[v + 1]; i++) {
             const int t = S->vl[i] / 3, k = S->vl[i] % 3; const double *B = S->MR + 4 * t, *g = S->g + 6 * t + 2 * k, *M = S->M + 3 * t, gg = g[0] * g[0] + g[1] * g[1];
             a += B[0] * g[0] + B[1] * g[1]; b += B[2] * g[0] + B[3] * g[1]; da += S->A[t] * M[0] * gg; db += S->A[t] * M[2] * gg;
+            if (S->fc && S->fc[t] > 0) { const double *f = S->fb + 2 * t, gf = g[0] * f[0] + g[1] * f[1]; db += S->A[t] * S->fc[t] * gf * gf; }
         }
         S->rhs[2 * v] = a; S->rhs[2 * v + 1] = b; S->diag[2 * v] = da; S->diag[2 * v + 1] = db;
     }
@@ -259,7 +267,74 @@ static int slim_init(slim *S, const double *P, int nv, const int *tri, int nt, i
 }
 static void slim_free(slim *S) {
     free(S->g); free(S->A); free(S->M); free(S->MR); free(S->Q); free(S->vo); free(S->vl);
-    free(S->d); free(S->rhs); free(S->diag); free(S->r); free(S->z); free(S->p); free(S->q); free(S->xt);
+    free(S->d); free(S->rhs); free(S->diag); free(S->r); free(S->z); free(S->p); free(S->q); free(S->xt); free(S->fb); free(S->fc);
+}
+
+/* ---- the fibre term (flat_opts.fib) ---- */
+void flat_fib_frame(const double *P, const int *tri, int nt, const double *fv, double *f, double *c) {
+    for (int t = 0; t < nt; t++) {
+        const int *v = tri + 3 * t; f[2 * t] = f[2 * t + 1] = 0; c[t] = 0;
+        double m[3] = {0, 0, 0}; int n = 0;
+        for (int k = 0; k < 3; k++) {   /* the vertices' mean direction, each sign-aligned to the first valid (a fibre is an axis) */
+            const double *d = fv + 3 * v[k]; const double l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (!(l > 0) || !isfinite(l)) continue;
+            const double s = n && d[0] * m[0] + d[1] * m[1] + d[2] * m[2] < 0 ? -1 / l : 1 / l;
+            for (int q = 0; q < 3; q++) m[q] += s * d[q];
+            n++;
+        }
+        if (!n) continue;
+        const double ml = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]); if (!(ml > 0)) continue;
+        const double *p0 = P + 3 * v[0], *p1 = P + 3 * v[1], *p2 = P + 3 * v[2];
+        double e1[3], e2[3]; for (int q = 0; q < 3; q++) { e1[q] = p1[q] - p0[q]; e2[q] = p2[q] - p0[q]; }
+        const double l1 = sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]); if (!(l1 > 0)) continue;
+        double a[3], b[3]; for (int q = 0; q < 3; q++) a[q] = e1[q] / l1;
+        const double qx = e2[0] * a[0] + e2[1] * a[1] + e2[2] * a[2];
+        for (int q = 0; q < 3; q++) b[q] = e2[q] - qx * a[q];
+        const double bl = sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]); if (!(bl > 0)) continue;
+        for (int q = 0; q < 3; q++) b[q] /= bl;   /* (tri_frame's frame: e1 / l1 and the in-plane normal to it on e2's side) */
+        const double fa = (m[0] * a[0] + m[1] * a[1] + m[2] * a[2]) / ml, fbv = (m[0] * b[0] + m[1] * b[1] + m[2] * b[2]) / ml, pl = sqrt(fa * fa + fbv * fbv);
+        if (!(pl > 1e-6)) continue;
+        f[2 * t] = fa / pl; f[2 * t + 1] = fbv / pl; c[t] = pl;
+    }
+}
+double flat_fib_energy(const double *P, int nv, const int *tri, int nt, const double *f, const double *c, const double *uv, double *grad) {
+    if (grad) memset(grad, 0, (size_t)nv * 2 * sizeof(double));
+    double e = 0;
+    for (int t = 0; t < nt; t++) {
+        if (!(c[t] > 0)) continue;
+        const int *v = tri + 3 * t; double g[6], A, J[4]; if (tri_frame(P + 3 * v[0], P + 3 * v[1], P + 3 * v[2], g, &A)) continue;
+        tri_jac(g, uv, v, J); const double *ft = f + 2 * t, jv = J[2] * ft[0] + J[3] * ft[1];
+        e += c[t] * A * jv * jv;
+        if (grad) for (int k = 0; k < 3; k++) grad[2 * v[k] + 1] += 2 * c[t] * A * jv * (g[2 * k] * ft[0] + g[2 * k + 1] * ft[1]);
+    }
+    return e;
+}
+/* the term on S from per-vertex directions fv (3 per mesh vertex); w = fib_w */
+static int slim_fib(slim *S, const double *P, const double *fv, double w) {
+    S->fb = malloc((size_t)S->nt * 2 * sizeof(double)); S->fc = malloc((size_t)S->nt * sizeof(double)); if (!S->fb || !S->fc) return -1;
+    flat_fib_frame(P, S->tri, S->nt, fv, S->fb, S->fc);
+    for (int t = 0; t < S->nt; t++) S->fc[t] *= w;
+    return 0;
+}
+/* per mesh vertex its grid vertex's fibre (3 per vertex; nullptr on allocation failure) */
+static double *grid_fv(const flat_mesh *m, const float *fib) {
+    double *fv = malloc((size_t)(m->nv ? m->nv : 1) * 3 * sizeof(double)); if (!fv) return nullptr;
+    for (int v = 0; v < m->nv; v++) for (int q = 0; q < 3; q++) fv[3 * v + q] = fib[3 * (size_t)m->gi[v] + q];
+    return fv;
+}
+/* the mapped fibres' area-weighted mean |angle| from the u axis (deg) and their area */
+static void fib_dev(const double *P, const int *tri, int nt, const double *fv, const double *uv, double *dev, double *area) {
+    double *f = malloc((size_t)nt * 2 * sizeof(double)), *c = malloc((size_t)nt * sizeof(double)); *dev = *area = 0;
+    if (!f || !c) { free(f); free(c); return; }
+    flat_fib_frame(P, tri, nt, fv, f, c); double s = 0, a = 0;
+    for (int t = 0; t < nt; t++) {
+        if (!(c[t] > 0)) continue;
+        const int *v = tri + 3 * t; double g[6], A, J[4]; if (tri_frame(P + 3 * v[0], P + 3 * v[1], P + 3 * v[2], g, &A)) continue;
+        tri_jac(g, uv, v, J); const double mu = J[0] * f[2 * t] + J[1] * f[2 * t + 1], mv = J[2] * f[2 * t] + J[3] * f[2 * t + 1];
+        if (!isfinite(mu) || !isfinite(mv) || (mu == 0 && mv == 0)) continue;
+        s += A * atan(fabs(mv) / fmax(fabs(mu), 1e-300)) * 180 / M_PI; a += A;
+    }
+    *dev = a > 0 ? s / a : 0; *area = a; free(f); free(c);
 }
 
 /* src/nn_flat.cu (weak: binaries without it, e.g. test_flatten, link CPU-only) */
@@ -270,7 +345,7 @@ int flat_gpu_devices(void) { return flat_gpu_count ? flat_gpu_count() : 0; }
 
 /* SLIM iterations on S (S->x = the current uv, flip-free) */
 static double slim_run(slim *S, const flat_opts *o, int iters, const char *tag) {
-    if (o->gpu && flat_slim_gpu) {
+    if (o->gpu && flat_slim_gpu && !S->fc) {   /* (the fibre term: CPU only) */
         /* a full device (a shared card: the per-wrap lanes beside the strip renders) waits for memory, up to UFSM_FLAT_GPU_WAIT s (300), instead
            of the CPU solver: 0332 e2e 2026-11-17, three wraps fell back at full resolution and took 179-246 s against ~25 s on the GPU */
         const char *we = getenv("UFSM_FLAT_GPU_WAIT"); const double wmax = we ? atof(we) : 300; double waited = 0, E;
@@ -557,6 +632,10 @@ int flat_grid(const float *X, const float *Y, const float *Z, int w, int h, doub
         flat_mesh *m = &L[l].m;
         if (l < nl - 1) prolongate(&L[l + 1], &L[l], o);
         slim S; if (slim_init(&S, m->P, m->nv, m->tri, m->nt, o->nthreads)) { slim_free(&S); rc = -1; break; }
+        if (o->fib && o->fib_w > 0) {   /* the fibre term on this level's triangles */
+            double *fv = grid_fv(m, o->fib); if (!fv || slim_fib(&S, m->P, fv, o->fib_w)) { free(fv); slim_free(&S); rc = -1; break; }
+            free(fv);
+        }
         S.x = m->uv; char tag[64]; snprintf(tag, sizeof tag, "level D%d", L[l].D);
         const double t0 = fnow(); const double E = slim_run(&S, o, l ? 2 * o->iters : o->iters, tag);
         if (o->verbose) fprintf(stderr, "flatten: %s done: energy %.5f in %.1fs\n", tag, E, fnow() - t0);
@@ -583,6 +662,11 @@ int flat_grid(const float *X, const float *Y, const float *Z, int w, int h, doub
     }
     for (int v = 0; v < m->nv; v++) for (int k = 0; k < 2; k++) m->uv[2 * v + k] -= lo[k];
     if (o->verbose) fprintf(stderr, "flatten: aligned to the grid map (rotation %.3f deg)\n", th * 180 / M_PI);
+    if (o->fib && (before || after)) {   /* the mapped fibres' deviation from u: the grid map's and the final (aligned) map's */
+        double *fv = grid_fv(m, o->fib);
+        if (fv) { if (before) fib_dev(m->P, m->tri, m->nt, fv, m->uv0, &before->fib_dev, &before->fib_area); if (after) fib_dev(m->P, m->tri, m->nt, fv, m->uv, &after->fib_dev, &after->fib_area); }
+        free(fv);
+    }
     *out = *m;
     return 0;
 }
