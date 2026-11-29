@@ -1,6 +1,8 @@
 /* ufsm atlas-mini's window blend on the device (src/atlasmini.c): gather a 128^3 window from the device CT region, accumulate its ramp-
    weighted sigmoid into a ring of z planes, finish planes to uint8. On the host the blend took 25 % of the wall time (2026-11-28). */
 #include "xnet.h"
+#include "lp_mxops.cuh"
+#include "lp_common.cuh"
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -77,4 +79,81 @@ extern "C" void am_gn_res_silu(const float *y, size_t S, int C, int G, const flo
 }
 extern "C" void am_head(const float *a, size_t S, int C, const float *w, float b, float *o) {
     k_am_head<<<am_nblk(S, 256), 256, 0, (cudaStream_t)xnet_stream()>>>(a, S, C, w, b, o);
+}
+
+/* fused MX tail steps (row ri = block * S + v of an N = 1 tensor): the block0 input [u 32 | s 32 | CT, 0 x 31] from the xnet fp16 tensors;
+   a block output silu(GN(y) + res) as MX rows (+ fp32 planes for the next residual); the last block output dotted with the band head */
+template <int B> __global__ void k_am_in_mx(const __half *u, const __half *s, const __half *ct, size_t S, uint8_t *y) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (i >= 3 * S) return;
+    const int blk = (int)(i / S); const size_t v = i % S; float r[32];
+    if (blk < 2) { const __half *x = (blk ? s : u) + v * 32;
+#pragma unroll
+        for (int k = 0; k < 32; k += 2) { const __half2 h = *(const __half2 *)(x + k); r[k] = __low2float(h); r[k + 1] = __high2float(h); } }
+    else {
+#pragma unroll
+        for (int k = 0; k < 32; k++) r[k] = 0.f;
+        r[0] = __half2float(ct[v]); }
+    mx_store_row_b<B>(y, mx_sc<B>(y, 1, 96, S), i, 32, r);
+}
+template <int B> __global__ void k_am_out_mx(const uint8_t *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, uint8_t *aq, float *af) {
+    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
+    float r[32]; mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 32, S), v, 32, r);
+#pragma unroll
+    for (int c = 0; c < 32; c++) { const int q = c >> 2; const float t = (r[c] - m[q]) * rs[q] * g[c] + b[c] + res[(size_t)c * S + v]; r[c] = t / (1.f + __expf(-t)); af[(size_t)c * S + v] = r[c]; }
+    mx_store_row_b<B>(aq, mx_sc<B>(aq, 1, 32, S), v, 32, r);
+}
+template <int B> __global__ void k_am_out_head(const uint8_t *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, const float *w, float hb, float *o) {
+    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
+    float r[32]; mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 32, S), v, 32, r); float acc = hb;
+#pragma unroll
+    for (int c = 0; c < 32; c++) { const int q = c >> 2; const float t = (r[c] - m[q]) * rs[q] * g[c] + b[c] + res[(size_t)c * S + v]; acc += w[c] * (t / (1.f + __expf(-t))); }
+    o[v] = acc;
+}
+extern "C" void am_in_mx(int bits, const void *u, const void *s, const void *ct, size_t S, void *y) {
+    const unsigned nb = (unsigned)((3 * S + 255) / 256); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_in_mx<4><<<nb, 256, 0, st>>>((const __half *)u, (const __half *)s, (const __half *)ct, S, (uint8_t *)y);
+    else k_am_in_mx<8><<<nb, 256, 0, st>>>((const __half *)u, (const __half *)s, (const __half *)ct, S, (uint8_t *)y);
+}
+extern "C" void am_out_mx(int bits, const void *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, void *aq, float *af) {
+    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_out_mx<4><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, (uint8_t *)aq, af);
+    else k_am_out_mx<8><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, (uint8_t *)aq, af);
+}
+extern "C" void am_out_head(int bits, const void *yq, size_t S, const float *g, const float *b, const float *m, const float *rs, const float *res, const float *w, float hb, float *o) {
+    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_out_head<4><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, w, hb, o);
+    else k_am_out_head<8><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, g, b, m, rs, res, w, hb, o);
+}
+
+/* the dinovol conv stem's full-resolution blocks on MX (src/dinovol_net.c bblock_fwd_mx): fp16 NDHWC 32 ch -> MX rows; channel LayerNorm
+   (+ fp16 residual) (ReLU) of MX rows into MX rows and / or fp16 NDHWC */
+template <int B> __global__ void k_am_h16_to_mx(const __half *x, size_t S, uint8_t *y) {
+    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
+    float r[32];
+#pragma unroll
+    for (int k = 0; k < 32; k += 2) { const __half2 h = *(const __half2 *)(x + v * 32 + k); r[k] = __low2float(h); r[k + 1] = __high2float(h); }
+    mx_store_row_b<B>(y, mx_sc<B>(y, 1, 32, S), v, 32, r);
+}
+template <int B> __global__ void k_am_ln_mx(const uint8_t *yq, size_t S, const float *w, const float *b, float eps, const __half *res, int relu, uint8_t *oq, __half *o16) {
+    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
+    float r[32]; mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 32, S), v, 32, r);
+    float m = 0.f; for (int c = 0; c < 32; c++) m += r[c]; m *= 1.f / 32.f;
+    float q = 0.f; for (int c = 0; c < 32; c++) { const float d = r[c] - m; q += d * d; }
+    const float is = rsqrtf(q * (1.f / 32.f) + eps);
+#pragma unroll
+    for (int c = 0; c < 32; c++) { float t = (r[c] - m) * is * w[c] + b[c]; if (res) t += __half2float(res[v * 32 + c]); r[c] = relu ? fmaxf(t, 0.f) : t; }
+    if (o16) {
+#pragma unroll
+        for (int c = 0; c < 32; c += 2) *(__half2 *)(o16 + v * 32 + c) = __floats2half2_rn(r[c], r[c + 1]);
+    }
+    if (oq) mx_store_row_b<B>(oq, mx_sc<B>(oq, 1, 32, S), v, 32, r);
+}
+extern "C" void am_h16_to_mx(int bits, const void *x, size_t S, void *y) {
+    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_h16_to_mx<4><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else k_am_h16_to_mx<8><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y);
+}
+extern "C" void am_ln_mx(int bits, const void *yq, size_t S, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16) {
+    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
+    if (bits == 4) k_am_ln_mx<4><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, w, b, eps, (const __half *)res, relu, (uint8_t *)oq, (__half *)o16);
+    else k_am_ln_mx<8><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, w, b, eps, (const __half *)res, relu, (uint8_t *)oq, (__half *)o16);
 }

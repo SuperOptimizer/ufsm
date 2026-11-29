@@ -619,7 +619,9 @@ extern "C" void dv_region2(void *dst, int dh, int dny, int dnx, int dy0, int dx0
 /* ---- cuBLASLt GEMMs (fp16 inputs, fp32 accumulation): D[m][n] = sum_k A[m][k] W[n][k] (+ bias[n]) (+ D when beta, fp32 D), W rows of ldw ---- */
 #include <cublasLt.h>
 static cublasLtHandle_t g_lt = nullptr; static void *g_ltws = nullptr; static const size_t LTWS = 64u << 20;
-typedef struct { int M, N, K, ldw, dt, epi, beta; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, d; cublasLtMatmulAlgo_t algo; int ok; } ltplan;
+typedef struct { int M, N, K, ldw, dt, epi, beta; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, d; cublasLtMatmulAlgo_t algo; int ok, tuned; } ltplan;
+static int g_lt_tune;   /* mgpu: config. dv_gemm_tune(1): time the top cuBLASLt heuristics on each plan's first call, keep the fastest (atlas-mini) */
+extern "C" void dv_gemm_tune(int on) { g_lt_tune = on; }
 static ltplan g_plans[128]; static int g_nplans = 0;
 static int g_use_lt = -1;
 extern "C" int dv_gemm_on(void) { if (g_use_lt < 0) { const char *e = getenv("UFSM_DV_CUBLAS"); g_use_lt = e ? atoi(e) : 1; } return g_use_lt; }
@@ -660,6 +662,21 @@ extern "C" int dv_gemm(const void *A, int M, int K, const void *W, int ldw, int 
     if (!p || !p->ok) return -1;
     if (bias) { const void *bp = d_fp32 ? (const void *)bias : bias16(bias, N); cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof bp); }
     const float one = 1.f, bz = beta ? 1.f : 0.f;
+    if (g_lt_tune && !p->tuned) {   /* into a scratch D (beta: garbage in, garbage out), 2 warm + 5 timed runs per candidate */
+        p->tuned = 1; cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &LTWS, sizeof LTWS);
+        cublasLtMatmulHeuristicResult_t h[16]; int nh = 0;
+        cublasLtMatmulAlgoGetHeuristic(g_lt, p->op, p->a, p->b, p->d, p->d, pref, 16, h, &nh); cublasLtMatmulPreferenceDestroy(pref);
+        void *Dt = xmalloc_dev((size_t)M * N * (d_fp32 ? 4 : 2)); cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1); float best = 1e30f; int bi = -1;
+        for (int i = 0; i < nh; i++) {
+            int bad = 0; for (int r = 0; r < 2 && !bad; r++) bad = cublasLtMatmul(g_lt, p->op, &one, W, p->a, A, p->b, &bz, Dt, p->d, Dt, p->d, &h[i].algo, g_ltws, LTWS, ST) != CUBLAS_STATUS_SUCCESS;
+            if (bad) continue;
+            cudaEventRecord(e0, ST); for (int r = 0; r < 5; r++) cublasLtMatmul(g_lt, p->op, &one, W, p->a, A, p->b, &bz, Dt, p->d, Dt, p->d, &h[i].algo, g_ltws, LTWS, ST);
+            cudaEventRecord(e1, ST); cudaEventSynchronize(e1); float ms; cudaEventElapsedTime(&ms, e0, e1); if (ms < best) { best = ms; bi = i; }
+        }
+        if (bi >= 0) p->algo = h[bi].algo;
+        cudaEventDestroy(e0); cudaEventDestroy(e1); xfree_dev(Dt);
+    }
     const cublasStatus_t s = cublasLtMatmul(g_lt, p->op, &one, W, p->a, A, p->b, &bz, D, p->d, D, p->d, &p->algo, g_ltws, LTWS, ST);
     if (s != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "dv_gemm: cublasLtMatmul failed (%d)\n", (int)s); return -1; }
     return 0;

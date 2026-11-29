@@ -58,6 +58,7 @@ ufsm_exe(test_atlas SUITE tests/test_atlas.c OBJS atlas parquet zarr3 z3w store 
 ufsm_exe(test_annot SUITE tests/test_annot.c OBJS annot z3w zarr3 store json tfx imgops jpegpar tiffw tiff surfcomp LIBS LDLIBS)
 ufsm_exe(test_attn SUITE tests/test_attn.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_xnet_oom SUITE tests/test_xnet_oom.c OBJS NN LP LIBS LDLIBS CUDA)
+ufsm_exe(test_xnet_concat SUITE tests/test_xnet_concat.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_attn_dfm SUITE tests/test_attn_dfm.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_attn_h16 SUITE tests/test_attn_h16.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_attn_ray SUITE tests/test_attn_ray.c OBJS NN LP LIBS LDLIBS CUDA)
