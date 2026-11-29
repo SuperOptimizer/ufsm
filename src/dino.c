@@ -103,6 +103,9 @@ int cmd_dino_halves(int argc, char **argv) {
 #include <unistd.h>
 #include <signal.h>
 #include "dino_pts.h"
+#include "meshcodes.h"
+#include "dn_dk.h"
+[[gnu::weak]] z3 *mesh_codes_open(const char *, const char *, const char *, int, z3 *, int);   /* (weak: binaries without meshcodes.o: "meshes" fails to open) */
 
 enum { DN_MAXSRC = 512, DN_MAXBOX = 256, DN_SLOTS = 64, DN_MAXW = 16 };   /* (slots / workers: at most; --slots / --workers) */
 typedef struct {
@@ -470,7 +473,19 @@ static int load_sources(const char *path, dn_data *D, int nthreads) {
         if (ctb) { S->cb = z3_open(st, ctb, cache); if (!S->cb) { fprintf(stderr, "dino-train: %s: cannot open %s\n", S->name, ctb); return -1; } S->halves = 1; }
         memcpy(S->shape, z3_meta_of(S->ca)->shape, sizeof S->shape);
         const json *cj = json_get(s, "codes");
-        if (cj) {
+        const json *mc = cj ? json_get(cj, "meshes") : nullptr;
+        if (mc) {   /* codes stamped on read from q-assigned meshes (meshcodes.h; pods: no codes raster leaves the desk, 2026-11-29): {"dir", "value"
+                       ("q.tif"), "map" (reg.json: the meshes' scan -> this CT), "level" (the CT level whose grid the codes take; "scale" = 2^(level - min_level)), "grid" (that level's
+                       array key, default ct/level)} */
+            const char *md = json_str(json_get(mc, "dir"), nullptr), *mv = json_str(json_get(mc, "value"), "q.tif"), *mm = json_str(json_get(mc, "map"), nullptr);
+            const int lv = (int)json_num(json_get(mc, "level"), json_num(json_get(s, "min_level"), 0));
+            char lk[1100]; snprintf(lk, sizeof lk, "%s/%d", json_str(json_get(s, "ct"), ""), lv);
+            if (json_get(mc, "grid")) snprintf(lk, sizeof lk, "%s", json_str(json_get(mc, "grid"), ""));   /* ("grid": the array whose meta gives the codes' grid, when the CT group's levels are not named 0, 1, ...) */
+            z3 *lz = md && mesh_codes_open ? z3_open(st, lk, cache) : nullptr;
+            S->codes = lz ? mesh_codes_open(md, mv, mm, lv, lz, 0) : nullptr;
+            if (!S->codes) { fprintf(stderr, "dino-train: %s: cannot open the mesh codes %s (value %s, CT level %s)\n", S->name, md ? md : "?", mv, lk); return -1; }
+            fprintf(stderr, "dino-train: %s: codes from the meshes %s%s%s at CT level %d\n", S->name, md, mm ? " via " : "", mm ? mm : "", lv);
+        } else if (cj) {
             store *cs = store_open(json_str(json_get(cj, "root"), "")); S->codes = cs ? z3_open(cs, json_str(json_get(cj, "key"), ""), nullptr) : nullptr;
             if (!S->codes) { fprintf(stderr, "dino-train: %s: cannot open the codes\n", S->name); return -1; }
         }
@@ -690,9 +705,17 @@ static int dn_load_ckpt(unet *u, const char *path) {
 static int dn_embed_dim(const unet_cfg *c) { return c->cout == 48 ? 32 : c->cout; }   /* (48: the 32-d embedding + the recipe's dense heads; otherwise all head channels, e.g. --dim 64 distilled) */
 
 /* the EMA network over a box (CT array coords) -> unit int8 embeddings [nz][ny][nx][D] (host), tiles of P with halo h */
+/* dino-pfeats --trunk 1 / --norm window (base model v0, 2026-11-29): a train.c net's features: dec[0]'s output (the head input, widths[0]
+   channels, unet_head_feat_z) instead of the head's, and each window z-scored over all its voxels as train's draw() (nn_aug.cu aug_norm_k)
+   with the radial channels zero (valid 0: train's ct_only windows) */
+static int g_pf_trunk, g_pf_zwin;   /* mgpu: config (dino-pfeats, one thread) */
+/* dino-pfeats' gather (11-29): the pool cubes of the tile's points read straight from the device tile (K rows of K voxels each), no host copy of
+   the whole box: a 448^3 x 16 B box was a 1.4 GB calloc + d2h + memcpy per tile (pod: 1.9 s per tile at 0.9 cores, ~1.8 h for 3300 tiles) */
+typedef struct { int64_t t[3]; long i; } dnp_key;
+static struct { int on, K; long a, b; const int64_t *lo; const dnp_key *ky; float *feat; } g_pf_g;   /* mgpu: config (dino-pfeats, one thread) */
 static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h, float center, float scale, int nthreads, int ema, const float *axz, float ars) {
-    const int D = dn_embed_dim(unet_cfg_of(u)), CO = unet_cfg_of(u)->cout, in = P - 2 * h; const size_t p3 = (size_t)P * P * P;
-    int8_t *out = calloc((size_t)box[3] * box[4] * box[5] * D, 1);
+    const int D = g_pf_trunk ? unet_cfg_of(u)->widths[0] : dn_embed_dim(unet_cfg_of(u)), CO = g_pf_trunk ? D : unet_cfg_of(u)->cout, in = P - 2 * h; const size_t p3 = (size_t)P * P * P;
+    int8_t *out = g_pf_g.on ? malloc(1) : calloc((size_t)box[3] * box[4] * box[5] * D, 1);
     const int cin = unet_cfg_of(u)->cin; float *ayh = malloc((size_t)P * 8), *ayd = nn_malloc((size_t)P * 8);
     uint8_t *cth = malloc(p3), *ctd = nn_malloc(p3); float *x = nn_malloc(p3 * 4 * cin);
     int8_t *td = nn_malloc((size_t)in * in * in * D), *th = malloc((size_t)in * in * in * D);
@@ -704,7 +727,10 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
         const int64_t o[3] = {box[0] + tz - h, box[1] + ty - h, box[2] + tx - h}, nn[3] = {P, P, P};
         if (z3_read(ct, o, nn, cth, nthreads)) { fprintf(stderr, "dino: embed read: %s\n", z3_error()); return nullptr; }
         nn_h2d(ctd, cth, p3);
+        if (g_pf_zwin) { double sm = 0, sq = 0; for (size_t v = 0; v < p3; v++) { sm += cth[v]; sq += (double)cth[v] * cth[v]; }
+                         const double mu = sm / (double)p3, var = sq / (double)p3 - mu * mu; center = (float)mu; scale = (float)(sqrt(var > 0 ? var : 0) + 1e-3); }
         dn_input(ctd, x, P, g0, center, scale, 1.f, 0.f, 0.f, 0, 0, 0.f, 0, 0.f);
+        if (cin == 4) nn_zero(x + p3, p3 * 4 * 3);   /* (a train.c net: the radial channels, valid 0) */
         if (cin == 5) {   /* (a recipe net with the axis input: train's radial channels from the axis when given, else valid 0) */
             static dr_xf *xid; if (!xid) { xid = nn_malloc(sizeof(dr_xf)); }
             const dr_xf t0 = {{0, 0, 0}, {0, 1, 2}, {0, 0, 0}, P, P, 0}; nn_h2d(xid, &t0, sizeof t0);
@@ -719,18 +745,32 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
             for (int z = 0; z < P; z++) { int64_t gz = o[0] + z; gz = gz < 0 ? 0 : gz >= nzv ? nzv - 1 : gz; ayh[2 * z] = axz[2 * gz] - (float)o[1]; ayh[2 * z + 1] = axz[2 * gz + 1] - (float)o[2]; }
             nn_h2d(ayd, ayh, (size_t)P * 8); dn_input_axis(x + p3, P, g0, ayd, ars);
         }
-        const void *lg = unet_forward(u, x, xs, 0);
+        const void *lg = unet_forward(u, x, xs, unet_head_ext_on(u));   /* (head slabs: a training forward keeps dec[0]'s output for unet_head_fwd_z, as in
+                                                                             training; EMA weights / past the gn-ema warm-up: no running-statistics update) */
         const int nz = (int)(box[3] - tz < in ? box[3] - tz : in), ny = (int)(box[4] - ty < in ? box[4] - ty : in), nx = (int)(box[5] - tx < in ? box[5] - tx : in);
-        if (lg) dn_tile_out(lg, unet_logits_h16(u), P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
+        if (lg && !g_pf_trunk) dn_tile_out(lg, unet_logits_h16(u), P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
         else {   /* a head-slab training build (dino-train --head-slab): the head per z-slab */
             const int Z = 16; const size_t hw = (size_t)P * P;
             if (!hsl) hsl = nn_malloc((size_t)CO * Z * hw * 2);
             for (int z0 = 0; z0 < P; z0 += Z) {
                 const int z1 = z0 + Z < P ? z0 + Z : P;
                 if (z1 <= h || z0 >= h + nz) continue;
-                if (unet_head_fwd_z(u, z0, z1, hsl)) { fprintf(stderr, "dino: the slab head is not covered\n"); return nullptr; }
+                if (g_pf_trunk ? unet_head_feat_z(u, z0, z1, hsl) : unet_head_fwd_z(u, z0, z1, hsl)) { fprintf(stderr, "dino: the slab head is not covered\n"); return nullptr; }
                 dn_tile_out_z(hsl, (size_t)(z1 - z0) * hw, (size_t)z0 * hw, P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
             }
+        }
+        if (g_pf_g.on) {   /* (pfeats: the box is one tile, in = its edge: each point's K x K rows of K voxels) */
+            const int K = g_pf_g.K; int8_t row[64 * 64];
+            if ((size_t)K * D > sizeof row || nz != box[3] || ny != box[4] || nx != box[5]) { fprintf(stderr, "dino-pfeats: gather: pool %d x D %d too large or a split box\n", K, D); return nullptr; }
+            for (long q = g_pf_g.a; q < g_pf_g.b; q++) {
+                const long i = g_pf_g.ky[q].i; float *o = g_pf_g.feat + (size_t)i * D;
+                for (int z = 0; z < K; z++) for (int y = 0; y < K; y++) {
+                    const int64_t lz = g_pf_g.lo[3 * i] + z - box[0], ly = g_pf_g.lo[3 * i + 1] + y - box[1], lx = g_pf_g.lo[3 * i + 2] - box[2];
+                    nn_d2h(row, td + (((size_t)lz * ny + ly) * nx + lx) * D, (size_t)K * D);
+                    for (int x = 0; x < K; x++) for (int k = 0; k < D; k++) o[k] += row[x * D + k] / 127.f;
+                }
+            }
+            continue;
         }
         nn_d2h(th, td, (size_t)nz * ny * nx * D);
         for (int z = 0; z < nz; z++) for (int y = 0; y < ny; y++)
@@ -2476,8 +2516,8 @@ static int dn_recipe(unet *u, const unet_cfg *cfg, dn_data *Dd, int argc, char *
         }
         if (step % save_every == 0 || step == steps || g_dn_stop) {
             char cp[1200], ex[256]; snprintf(cp, sizeof cp, "%s/step%06d.ckpt", outd, step);
-            if (CO >= ED + 12) snprintf(ex, sizeof ex, "\"task\":\"dino\",\"recipe\":1,\"embed_dim\":%d,\"dense\":{\"phase\":%d,\"normals\":%d,\"wind4\":%d,\"ink_prob\":%d}", ED, ED, ED + 2, ED + 9, ED + 11);
-            else snprintf(ex, sizeof ex, "\"task\":\"dino\",\"recipe\":1,\"embed_dim\":%d", ED);
+            if (CO >= ED + 12) snprintf(ex, sizeof ex, "{\"task\":\"dino\",\"recipe\":1,\"embed_dim\":%d,\"dense\":{\"phase\":%d,\"normals\":%d,\"wind4\":%d,\"ink_prob\":%d}}", ED, ED, ED + 2, ED + 9, ED + 11);
+            else snprintf(ex, sizeof ex, "{\"task\":\"dino\",\"recipe\":1,\"embed_dim\":%d}", ED);
             if (unet_save(u, cp, step, ex)) fprintf(stderr, "dino-train: cannot save %s\n", cp);
             char hpth[1300]; snprintf(hpth, sizeof hpth, "%s.heads", cp);   /* DINO head (student, teacher), then the iBOT head's */
             FILE *hf = fopen(hpth, "wb");
@@ -2505,6 +2545,77 @@ static int dn_recipe(unet *u, const unet_cfg *cfg, dn_data *Dd, int argc, char *
     return 0;
 }
 
+/* UFSM_DN_ERF=DELTA (dino-train, --head-slab builds; exits): the measured whole-window reach of the net on one real window (the first source's
+   first box, centred). DELTA (z-scored CT units) is added to a B^3 block (UFSM_DN_ERF_B voxels, default 16) at the window centre, and the
+   per-voxel largest |head output change| over the channels is averaged in B^3 blocks: the perturbed block itself and the 8 window
+   corners; then the reverse, a corner block perturbed (the (0, 0, 0) one) and the centre read. corner / centre ratios are the acceptance
+   numbers (lead 11-29: >= 25 % both ways). UFSM_ERF_GNFROZEN=1: the perturbed forward normalised with the base window's GroupNorm
+   statistics (convolution + attention reach, no window-statistics coupling; a --gn-ema net past its warm-up uses its running statistics
+   anyway). Live weights unless UFSM_DN_ERF_EMA=1 */
+static double dn_erf_block(unet *u, void *hs, int P, int CO, const int64_t (*blk)[3], int nb, int B, float *base, double *out) {
+    /* the head over the planes the blocks touch: per block the mean over its B^3 voxels of max_c |y - base| (base nullptr: store y into it) */
+    const size_t hw = (size_t)P * P; _Float16 *h = malloc((size_t)CO * B * hw * 2);
+    for (int k = 0; k < nb; k++) {
+        const int z0 = (int)blk[k][0];
+        if (unet_head_fwd_z(u, z0, z0 + B, hs)) { fprintf(stderr, "UFSM_DN_ERF: the slab head is not covered\n"); exit(2); }
+        nn_sync(); nn_d2h(h, hs, (size_t)CO * B * hw * 2);
+        double acc = 0; const size_t n = (size_t)B * hw;
+        for (int z = 0; z < B; z++) for (int y = 0; y < B; y++) for (int x = 0; x < B; x++) {
+            const size_t i = (size_t)z * hw + (size_t)(blk[k][1] + y) * P + blk[k][2] + x; float mx = 0;
+            for (int c = 0; c < CO; c++) { const float v = (float)h[(size_t)c * n + i]; float *b = base + (((size_t)k * B + z) * B * B + (size_t)y * B + x) * CO + c;
+                if (!out) *b = v; else { const float a = fabsf(v - *b); if (a > mx) mx = a; } }
+            acc += mx;
+        }
+        if (out) out[k] = acc / ((double)B * B * B);
+    }
+    free(h); return 0;
+}
+static void dn_erf_probe_x(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P, int ret, int step);
+static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P) { dn_erf_probe_x(u, cfg, Dd, hs, x, ctd, P, 0, 0); }
+/* ret: return instead of exit (dino-train --erf-every N: the trained net's reach during training, GN frozen, live weights, delta 1, B = P / 16;
+   lines "dn-erf step S: ..."); the caller re-arms the head callback */
+static void dn_erf_probe_x(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P, int ret, int step) {
+    const float delta = ret ? 1.f : (float)atof(getenv("UFSM_DN_ERF")); const int gnf = ret || ufsm_env_on("UFSM_ERF_GNFROZEN"), B = ret ? P / 16 : getenv("UFSM_DN_ERF_B") ? atoi(getenv("UFSM_DN_ERF_B")) : 16, CO = cfg->cout;
+    if (!hs) { fprintf(stderr, "UFSM_DN_ERF: needs --head-slab\n"); exit(2); }
+    if (B < 1 || B > P / 4 || P % B) { fprintf(stderr, "UFSM_DN_ERF_B: 1 .. P / 4, dividing P\n"); exit(2); }
+    hs = nn_malloc((size_t)CO * B * P * P * 2);   /* (B planes: the trainer's slab buffer holds --head-slab planes only; B 48 > 16 overran it, pod 11-29) */
+    if (!hs) { fprintf(stderr, "UFSM_DN_ERF: no room for %d head planes\n", B); exit(2); }
+    if (!ret && ufsm_env_on("UFSM_DN_ERF_EMA")) unet_use_ema(u, 1);
+    unet_set_head_cb(u, nullptr, nullptr);
+    const dn_src *S = &Dd->src[0]; const int64_t *bx = S->box[0]; int64_t o[3];
+    for (int d = 0; d < 3; d++) { o[d] = bx[d] + bx[3 + d] / 2 - P / 2; if (o[d] < 0) o[d] = 0; if (o[d] + P > S->shape[d]) o[d] = S->shape[d] - P; }
+    const size_t p3 = (size_t)P * P * P; uint8_t *cth = malloc(p3); const int64_t nn3[3] = {P, P, P};
+    if (z3_read(S->ca, o, nn3, cth, 8)) { fprintf(stderr, "UFSM_DN_ERF: read: %s\n", z3_error()); exit(2); }
+    nn_h2d(ctd, cth, p3); free(cth);
+    const dn_geom g0 = {{0, 1, 2}, {0, 0, 0}}; const shape5 xs = {1, cfg->cin, P, P, P};
+    const int64_t c0 = P / 2 - B / 2, e = P - B;
+    const int64_t rd[9][3] = {{c0, c0, c0}, {0, 0, 0}, {0, 0, e}, {0, e, 0}, {0, e, e}, {e, 0, 0}, {e, 0, e}, {e, e, 0}, {e, e, e}};   /* centre, corners */
+    float *base = malloc(sizeof(float) * 9 * (size_t)B * B * B * CO); float *gns = nullptr; double r[2][9];
+    for (int dir = 0; dir < 2; dir++) {   /* 0: the centre perturbed, 1: corner (0, 0, 0) perturbed */
+        dn_input(ctd, x, P, g0, S->center, S->scale, 1.f, 0.f, 0.f, 0, 0, 0.f, 0, 0.f);
+        if (cfg->cin > 1) nn_zero(x + p3, p3 * 4 * (cfg->cin - 1));
+        unet_gn_freeze(u, nullptr);
+        unet_forward(u, x, xs, 1);   /* (a training forward: with head slabs only it leaves dec[0]'s output for unet_head_fwd_z; an inference forward of a
+                                        lean-2 build at P 768 left it clobbered: every head output equal, ERF 0 / 0, pod 11-29) */
+        if (gnf) { free(gns); gns = malloc(unet_gn_nstats(u) * sizeof(float)); if (unet_gn_stats_get(u, gns)) { fprintf(stderr, "UFSM_ERF_GNFROZEN: no GroupNorm statistics\n"); exit(2); } }
+        dn_erf_block(u, hs, P, CO, rd, 9, B, base, nullptr);
+        const int64_t *pb = rd[dir ? 1 : 0]; float *row = malloc(sizeof(float) * B);   /* x += delta on the block (channel 0) */
+        for (int z = 0; z < B; z++) for (int y = 0; y < B; y++) { const size_t q = ((size_t)(pb[0] + z) * P + pb[1] + y) * P + pb[2];
+            nn_sync(); nn_d2h(row, x + q, sizeof(float) * B); for (int k = 0; k < B; k++) row[k] += delta; nn_h2d(x + q, row, sizeof(float) * B); }
+        free(row);
+        if (gnf) unet_gn_freeze(u, gns);
+        unet_forward(u, x, xs, 1);
+        dn_erf_block(u, hs, P, CO, rd, 9, B, base, r[dir]);
+    }
+    double cmin = 1e30, cmean = 0; for (int k = 1; k < 9; k++) { cmin = fmin(cmin, r[0][k]); cmean += r[0][k] / 8; }
+    fprintf(stderr, "dn-erf: P %d (%d levels, %d attention blocks, gn_ema %d), block %d^3, delta %g%s, window at %lld,%lld,%lld of %s\n", P, cfg->nlev, cfg->attn_blocks, cfg->gn_ema, B, delta,
+            gnf ? ", GroupNorm frozen" : "", (long long)o[0], (long long)o[1], (long long)o[2], S->name);
+    fprintf(stderr, "dn-erf: centre perturbed: self %.3e, corners mean %.3e min %.3e -> corner / centre mean %.3f min %.3f\n", r[0][0], cmean, cmin, cmean / r[0][0], cmin / r[0][0]);
+    fprintf(stderr, "dn-erf: corner perturbed: self %.3e, centre %.3e, far corner %.3e -> centre / corner %.3f, far corner / corner %.3f\n", r[1][1], r[1][0], r[1][8], r[1][0] / r[1][1], r[1][8] / r[1][1]);
+    if (ret) { fprintf(stderr, "dn-erf step %d: corner / centre %.3f (min %.3f), centre / corner %.3f\n", step, cmean / r[0][0], cmin / r[0][0], r[1][0] / r[1][1]);
+        unet_gn_freeze(u, nullptr); free(base); free(gns); nn_free(hs); return; }
+    free(base); free(gns); exit(0);
+}
 int cmd_dino_train(int argc, char **argv) {
     const char *srcf = opt(argc, argv, "--sources", nullptr), *outd = opt(argc, argv, "--out", nullptr);
     if (!srcf || !outd) {
@@ -2578,7 +2689,9 @@ int cmd_dino_train(int argc, char **argv) {
        C 288 x 4097 tokens; absent: env UFSM_ATTN_KEEP, else 0) */
     if (opt(argc, argv, "--attn-core", nullptr)) at_set_core(opt_atoi("--attn-core", opt(argc, argv, "--attn-core", "1")));
     if (opt(argc, argv, "--attn-keep", nullptr)) unet_set_attn_keep(opt_atoi("--attn-keep", opt(argc, argv, "--attn-keep", "0")));
+    cfg.gn_ema = opt_atoi("--gn-ema", opt(argc, argv, "--gn-ema", "0"));   /* 1: running GroupNorm statistics (train's --gn-ema: the embedding without window dependence) */
     unet *u = unet_create(&cfg); unet_init(u, seed); unet_head_bias_zero(u);
+    if (cfg.gn_ema) unet_set_gn_ema(u, (float)opt_atof("--gn-ema-mom", opt(argc, argv, "--gn-ema-mom", "0.01")), opt_atoi("--gn-ema-warm", opt(argc, argv, "--gn-ema-warm", "500")));
     {   /* --head-init S: the 1^3 head's initial weights x S (live and EMA): a small head lets a regression target (--ssl-distill) move the
            outputs in tens of steps instead of hundreds (Kaiming: |W| ~ 11 for 64 x 16, Muon / AdamW steps ~0.025 per step) */
         const float his = (float)opt_atof("--head-init", opt(argc, argv, "--head-init", "1"));
@@ -2630,6 +2743,7 @@ int cmd_dino_train(int argc, char **argv) {
     if (!gl || !x || !scr_dn || (HZ && !hsl)) { fprintf(stderr, "dino-train: device allocation failed\n"); return 1; }
     dn_hs HS = {.u = u, .hs = hsl, .Z = HZ, .P = P, .D = ED, .CO = ED};
     if (HZ) { nn_set_logits_h16(1); unet_set_head_ext(u, 1); unet_set_head_cb(u, dn_head_cb, &HS); unet_build(u, (shape5){1, cfg.cin, P, P, P}, 1); }
+    if (getenv("UFSM_DN_ERF")) dn_erf_probe(u, &cfg, Dd, hsl, x, cta, P);   /* (exits) */
     /* data ring */
     dn_ring *R = calloc(1, sizeof *R); R->D = Dd; R->seed = seed; R->nthreads = nthreads; pthread_mutex_init(&R->mu, nullptr); pthread_cond_init(&R->cv, nullptr);
     R->nslots = 6;
@@ -2646,7 +2760,19 @@ int cmd_dino_train(int argc, char **argv) {
     if (cfg.attn_blocks) fprintf(stderr, "dino-train: attention stage: %d blocks at the bottleneck (%d tokens per window + %d registers), pe %s\n", cfg.attn_blocks,
                                  (P >> (cfg.nlev - 1)) * (P >> (cfg.nlev - 1)) * (P >> (cfg.nlev - 1)), cfg.attn_reg, cfg.attn_pe == 0 ? "peg" : cfg.attn_pe == 1 ? "rope" : "none");
     const shape5 xs = {1, cfg.cin, P, P, P};
-    double t_last = dn_now(), sums[13] = {0}; int nsum = 0; uint64_t arng = seed * 1000003 + 17;
+    double t_last = dn_now(), sums[16] = {0}; int nsum = 0; uint64_t arng = seed * 1000003 + 17;
+    /* base model v0 (2026-11-29): --dk W the relative-winding pair head (src/dn_dk.c), --hard-k K hard negatives up to |dk| K, --erf-every N */
+    const float wdk = (float)opt_atof("--dk", opt(argc, argv, "--dk", "0")), dklr = (float)opt_atof("--dk-lr", opt(argc, argv, "--dk-lr", "1e-3"));
+    const float dkdmax = (float)opt_atof("--dk-dmax", opt(argc, argv, "--dk-dmax", "0")) > 0 ? (float)opt_atof("--dk-dmax", opt(argc, argv, "--dk-dmax", "0")) : 0.7f * P;
+    const int dknp = opt_atoi("--dk-pairs", opt(argc, argv, "--dk-pairs", "4096")), erf_every = opt_atoi("--erf-every", opt(argc, argv, "--erf-every", "0"));
+    dn_supcon_set_hard_k(opt_atoi("--hard-k", opt(argc, argv, "--hard-k", "1")));
+    dn_dk DK = {0}; float *dk_e = nullptr, *dk_g = nullptr, *d_dkg = nullptr; int *dk_code = nullptr, *dk_xyz = nullptr, *dk_pi = nullptr, *dk_pj = nullptr; uint64_t dk_rs = seed * 77 + 5;
+    if (wdk > 0) {
+        if (ED > DK_MAXD || dk_init(&DK, ED, opt_atoi("--dk-hidden", opt(argc, argv, "--dk-hidden", "64")), seed) || DK.H > DK_MAXH) { fprintf(stderr, "dino-train --dk: D %d / hidden <= %d\n", ED, DK_MAXH); return 2; }
+        dk_e = malloc((size_t)NG * ED * 4); dk_g = malloc((size_t)NG * ED * 4); d_dkg = nn_malloc((size_t)NG * ED * 4); dk_code = malloc((size_t)NG * 4); dk_xyz = malloc((size_t)NG * 12);
+        dk_pi = malloc((size_t)dknp * 4); dk_pj = malloc((size_t)dknp * 4);
+        fprintf(stderr, "dino-train: --dk %g: pair head %d -> %d -> %d classes, pairs %d within %.0f voxels, lr %g\n", wdk, 2 * ED, DK.H, DK_C, dknp, dkdmax, dklr);
+    }
     const char *stopf_name = "STOP"; char stopf[1200]; snprintf(stopf, sizeof stopf, "%s/%s", outd, stopf_name);
     float *hout = malloc(64 * 4);
     double t_loop = dn_now(), t_meas0 = 0;
@@ -2667,6 +2793,7 @@ int cmd_dino_train(int argc, char **argv) {
         if (S->nssl) nn_h2d(d_sidx, S->sidx, (size_t)S->nssl * 4);
         const int ngt = S->ngt, nssl = S->nssl;
         if (axis_in) nn_h2d(d_ayx, S->ayx, (size_t)P * 8);
+        if (wdk > 0 && S->ngt) { memcpy(dk_code, S->gcode, (size_t)S->ngt * 4); memcpy(dk_xyz, S->gxyz, (size_t)S->ngt * 12); }
         ring_put(R, S);   /* (its host buffers are copied) */
         const uint8_t *cs = step & 1 ? ctb : cta, *ctt = step & 1 ? cta : ctb;   /* student / teacher views alternate */
         const float ga1 = 1.f + gj * (2.f * (float)rng_u(&arng) - 1.f), gb1 = gj * (2.f * (float)rng_u(&arng) - 1.f);
@@ -2702,6 +2829,13 @@ int cmd_dino_train(int argc, char **argv) {
             dn_supcon(es_g, d_gcode, d_gxyz, ngt, et_g, d_gcode, d_gxyz, use_teacher ? ngt : 0, ED, tau, hw, hr, ga_g, outs, scr_sc);
             if (wgt != 1.f) dn_axpby(ga_g, ga_g, (size_t)ngt * ED, wgt, 0.f);
             if (wvar > 0) dn_varreg(es_g, ngt, ED, vgam, wvar, ga_g, outs + 12);   /* anti-collapse: per-dimension spread */
+            if (wdk > 0) {   /* the pair head on the host: embeddings down, d loss / d e up into ga */
+                nn_d2h(dk_e, es_g, (size_t)ngt * ED * 4); memset(dk_g, 0, (size_t)ngt * ED * 4);
+                const int m = dk_pairs(dk_code, dk_xyz, ngt, dkdmax, dknp, &dk_rs, dk_pi, dk_pj); double acc = 0;
+                const double L = dk_loss_grad(&DK, dk_e, dk_code, dk_pi, dk_pj, m, wdk * wgt, dk_g, &acc);
+                if (m > 0) { dk_adam(&DK, dklr); nn_h2d(d_dkg, dk_g, (size_t)ngt * ED * 4); dn_axpby(ga_g, d_dkg, (size_t)ngt * ED, 1.f, 1.f);
+                    sums[13] += wdk * wgt > 0 ? L / (wdk * wgt) : 0; sums[14] += acc; sums[15] += 1; }
+            }
             if (HZ) { HS.e1 = es_g; HS.g1 = ga_g; HS.n1 = ns_g; HS.i1 = d_gidx; HS.ngt = ngt; }
             else dn_scatter_grad(es_g, ga_g, ns_g, d_gidx, ngt, ED, p3, 1.f, gl);
             dn_emb_std(es_g, ngt, ED, outs + 8);
@@ -2733,17 +2867,22 @@ int cmd_dino_train(int argc, char **argv) {
         if (!isfinite(hout[0]) || !isfinite(hout[4]) || !isfinite(gn)) { fprintf(stderr, "dino-train: non-finite loss / gradient at step %d\n", step); return 1; }
         if (step % log_every == 0) {
             const double now = dn_now(), dt = (now - t_last) / nsum;
-            char line[512];
+            char line[768];
             snprintf(line, sizeof line, "step %d gt %.4f var %.4f pos %.3f neg %.3f anchors %.0f | ssl %.4f H(mean) %.2f H %.2f | std gt %.4f ssl %.4f | gnorm %.3f | lr %.2e | %.0f ms/step %.1f Mvox/s",
                      step, sums[0] / nsum, sums[12] / nsum, sums[1] / nsum, sums[2] / nsum, sums[3] / nsum, sums[4] / nsum, sums[5] / nsum, sums[6] / nsum, sums[7] / nsum, sums[8] / nsum,
                      sums[9] / nsum, lr0 * sched, dt * 1e3, (double)p3 / dt / 1e6);
+            if (sums[15] > 0) { const size_t l = strlen(line); snprintf(line + l, sizeof line - l, " | dk %.4f acc %.3f", sums[13] / sums[15], sums[14] / sums[15]); }
             fprintf(stderr, "%s\n", line); if (lf) { fprintf(lf, "%s\n", line); fflush(lf); }
             memset(sums, 0, sizeof sums); nsum = 0; t_last = dn_now();
             if (access(stopf, F_OK) == 0) { fprintf(stderr, "dino-train: STOP file\n"); g_dn_stop = 1; }
         }
+        if (erf_every > 0 && HZ && step % erf_every == 0) {   /* the trained net's reach (live weights, GN frozen, delta 1, B = P / 16): lines "dn-erf step S" */
+            dn_erf_probe_x(u, &cfg, Dd, hsl, x, cta, P, 1, step); unet_set_head_cb(u, dn_head_cb, &HS);
+            if (lf) { fprintf(lf, "erf step %d\n", step); fflush(lf); } t_last = dn_now();
+        }
         if (step % save_every == 0 || step == steps || g_dn_stop) {
             char cp[1200], ex[256]; snprintf(cp, sizeof cp, "%s/step%06d.ckpt", outd, step);
-            snprintf(ex, sizeof ex, "\"task\":\"dino\",\"embed_dim\":%d,\"protos\":%d", ED, K);
+            snprintf(ex, sizeof ex, "{\"task\":\"dino\",\"embed_dim\":%d,\"protos\":%d}", ED, K);   /* (one whole JSON object: unet_save refuses a bare key list since 9931b7ba) */
             if (unet_save(u, cp, step, ex)) fprintf(stderr, "dino-train: cannot save %s\n", cp);
             char pp[1300]; snprintf(pp, sizeof pp, "%s.protos", cp); float *h = malloc(kd * 4); nn_d2h(h, W, kd * 4);
             FILE *pf = fopen(pp, "wb"); if (pf) { fwrite(h, 4, kd, pf); fclose(pf); } free(h);
@@ -2995,4 +3134,94 @@ int cmd_dino_seamprobe(int argc, char **argv) {
     }
     fprintf(stderr, "seamprobe: mean test R^2 %.4f (0: no phase information; 1: the token encodes the absolute 16-phase)\n", r2);
     return 0;
+}
+
+/* ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm c,s [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32] :
+   a dino-train net's embedding at arbitrary points (float32 [n][3] z y x in the coordinates of --points, times --pt-scale = CT voxels of
+   ct-key), in the dinovol-probe feature-file format (the dense block = the D embedding channels; dinovol-probe triplets / tricmp read it).
+   --pool K: the mean over the K^3 voxels nearest the scaled point (an output average-pooled K x, e.g. a 2.4 um net read on a 9.6 um
+   triplet grid: --pt-scale 4 --pool 4). Points are grouped by --tile cells; each cell is one window of tile + 2 pool + 2 halo voxels
+   (a multiple of 32). The network's EMA weights (--ema 1), the normalisation of its training source (--norm, dino-train's log line). */
+static uint16_t dnp_f2h(float f) {   /* round to nearest even fp16 (finite inputs; src/dvprobe.c f2h) */
+    uint32_t x; memcpy(&x, &f, 4); const uint32_t s = (x >> 16) & 0x8000u; int e = (int)((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffffu;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    if (e <= 0) { if (e < -10) return (uint16_t)s; m |= 0x800000u; const int sh = 14 - e; uint32_t r = m >> sh; const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) r++; return (uint16_t)(s | r); }
+    uint32_t r = ((uint32_t)e << 10) | (m >> 13); const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
+    return (uint16_t)(s | r);
+}
+static int dnp_cmp(const void *a, const void *b) {
+    const dnp_key *x = a, *y = b;
+    for (int d = 0; d < 3; d++) if (x->t[d] != y->t[d]) return x->t[d] < y->t[d] ? -1 : 1;
+    return x->i < y->i ? -1 : x->i > y->i;
+}
+int cmd_dino_pfeats(int argc, char **argv) {
+    const char *pp = opt(argc, argv, "--points", nullptr), *out = opt(argc, argv, "--out", nullptr); float c = 0, s = 0;
+    if (argc < 5 || !pp || !out || (strcmp(opt(argc, argv, "--norm", ""), "window") && sscanf(opt(argc, argv, "--norm", ""), "%f,%f", &c, &s) != 2)) {
+        fprintf(stderr, "usage: ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm center,scale [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32]\n"
+                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8] [--mem lean|default] [--head-slab 1] [--trunk 1] (--norm window)\n"
+                        "  --trunk 1 --norm window: a train.c net (dec[0]'s features, each window z-scored as train's draw, radial channels valid 0)\n"
+                        "  a dino-train net's embedding at points (float32 z y x; x --pt-scale = CT voxels), --pool K: mean over the nearest K^3 voxels; dinovol-probe feature file\n");
+        return 2;
+    }
+    const double ps = opt_atof("--pt-scale", opt(argc, argv, "--pt-scale", "1")); const int K = opt_atoi("--pool", opt(argc, argv, "--pool", "1"));
+    g_pf_trunk = opt_atoi("--trunk", opt(argc, argv, "--trunk", "0")); g_pf_zwin = !strcmp(opt(argc, argv, "--norm", ""), "window");
+    const int T = opt_atoi("--tile", opt(argc, argv, "--tile", "128")), h = opt_atoi("--halo", opt(argc, argv, "--halo", "32")), P = T + 2 * K + 2 * h;
+    const int nthreads = ufsm_threads(opt_atoi("--threads", opt(argc, argv, "--threads", "0")), 8);
+    if (K < 1 || T < 8 || P % 16) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 16 (and of the net's 2^(levels - 1))\n", P); return 2; }
+    FILE *f = fopen(pp, "rb"); if (!f) { fprintf(stderr, "dino-pfeats: cannot read %s\n", pp); return 1; }
+    fseek(f, 0, SEEK_END); const long nb = ftell(f); fseek(f, 0, SEEK_SET); const long n = nb / 12; float *pt = malloc((size_t)n * 12 + 12);
+    if (fread(pt, 12, (size_t)n, f) != (size_t)n) { fclose(f); fprintf(stderr, "dino-pfeats: short read %s\n", pp); return 1; }
+    fclose(f);
+    nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")));
+    dn_precision(0); dn_precision_after_init(0);
+    unet_cfg cfg; int step = 0;
+    if (unet_peek(argv[2], &cfg, &step)) { fprintf(stderr, "dino-pfeats: cannot read %s\n", argv[2]); return 1; }
+    if (P % (1 << (cfg.nlev - 1))) { fprintf(stderr, "dino-pfeats: the window %d is not a multiple of 2^(levels - 1) = %d\n", P, 1 << (cfg.nlev - 1)); return 2; }
+    unet *u = unet_create(&cfg); if (unet_load(u, argv[2]) < 0) return 1;
+    if (cfg.cout <= 16) unet_set_fp16_logits(u, 1);
+    if (strcmp(opt(argc, argv, "--mem", "lean"), "default")) { unet_set_chunk_up(2); unet_set_recompute(1); unet_set_grad_mx8(1); unet_set_lean(2); unet_set_share_enc_a1(1); }   /* (dino-train --mem lean's storage) */
+    if (opt_atoi("--head-slab", opt(argc, argv, "--head-slab", "1"))) unet_set_head_ext(u, 1);   /* (the head per 16-plane z slab: no P^3 logits; a P 1024 window's would be ~34 GB) */
+    const int D = g_pf_trunk ? cfg.widths[0] : dn_embed_dim(&cfg);
+    if (g_pf_trunk && !unet_head_ext_on(u)) { fprintf(stderr, "dino-pfeats --trunk 1: needs --head-slab 1 (unet_head_feat_z)\n"); return 2; }
+    store *st = store_open(argv[3]); z3 *ct = st ? z3_open(st, argv[4], opt(argc, argv, "--cache", nullptr)) : nullptr;
+    if (!ct) { fprintf(stderr, "dino-pfeats: %s\n", z3_error()); return 1; }
+    /* the pool cube of point i: voxels [lo, lo + K) per axis, lo = round(p ps - K / 2); its tile = floor(lo / T) */
+    int64_t *lo = malloc(sizeof(int64_t) * 3 * (size_t)n); dnp_key *ky = malloc(sizeof *ky * (size_t)n);
+    for (long i = 0; i < n; i++) { for (int d = 0; d < 3; d++) { lo[3 * i + d] = (int64_t)floor(pt[3 * i + d] * ps + 0.5 * (ps - 1) - 0.5 * (K - 1) + 0.5);   /* (voxel centres at
+                                                               integers: a coarse voxel j is fine voxels ps j .. ps j + ps - 1, centre ps j + (ps - 1) / 2) */
+                                                               ky[i].t[d] = lo[3 * i + d] >= 0 ? lo[3 * i + d] / T : -((-lo[3 * i + d] + T - 1) / T); }
+                                   ky[i].i = i; }
+    qsort(ky, (size_t)n, sizeof *ky, dnp_cmp);
+    float *feat = calloc((size_t)n * D, sizeof(float)); const double t0 = dn_now(); long ntile = 0; const int hostbox = ufsm_env_on("UFSM_PF_HOSTBOX");
+    for (long a = 0; a < n;) {
+        long b = a; while (b < n && !memcmp(ky[b].t, ky[a].t, sizeof ky[a].t)) b++;
+        const int64_t box[6] = {ky[a].t[0] * T - K, ky[a].t[1] * T - K, ky[a].t[2] * T - K, T + 2 * K, T + 2 * K, T + 2 * K};
+        g_pf_g.on = !hostbox; g_pf_g.K = K; g_pf_g.a = a; g_pf_g.b = b; g_pf_g.lo = lo; g_pf_g.ky = ky; g_pf_g.feat = feat;
+        int8_t *e = dn_embed_box(u, ct, box, P, h, c, s, nthreads, opt_atoi("--ema", opt(argc, argv, "--ema", "1")), nullptr, 0.001f);
+        g_pf_g.on = 0;
+        if (!e) { fprintf(stderr, "dino-pfeats: tile %lld,%lld,%lld failed\n", (long long)box[0], (long long)box[1], (long long)box[2]); return 1; }
+        const int64_t W = T + 2 * K;
+        if (hostbox) for (long q = a; q < b; q++) {   /* (UFSM_PF_HOSTBOX=1: the old host-box gather, the same sums: the check of g_pf_g) */
+            const long i = ky[q].i; float *o = feat + (size_t)i * D;
+            for (int z = 0; z < K; z++) for (int y = 0; y < K; y++) for (int x = 0; x < K; x++) {
+                const int64_t lz = lo[3 * i] + z - box[0], ly = lo[3 * i + 1] + y - box[1], lx = lo[3 * i + 2] + x - box[2];
+                const int8_t *v = e + (((size_t)lz * W + ly) * W + lx) * D;
+                for (int k = 0; k < D; k++) o[k] += v[k] / 127.f;
+            }
+        }
+        free(e); ntile++; a = b;
+        if (ntile % 500 == 0) fprintf(stderr, "dino-pfeats: %ld / %ld points, %ld tiles, %.0f s\n", b, n, ntile, dn_now() - t0);
+    }
+    z3_close(ct);
+    FILE *fo = fopen(out, "wb"); if (!fo) { fprintf(stderr, "dino-pfeats: cannot write %s\n", out); return 1; }
+    const dvf_head H = {{'D', 'V', 'P', 'F', '0', '0', '0', '1'}, D, 0, D, 0, 1, 0, 0, 0}; char nm[DVF_NAME] = {0}; snprintf(nm, sizeof nm, "%s", argv[4]);
+    fwrite(&H, sizeof H, 1, fo); fwrite(nm, DVF_NAME, 1, fo);
+    uint16_t *row = malloc(2 * (size_t)D);
+    for (long i = 0; i < n; i++) { const dvf_row R = {0, 0, 0, 0.f, 0.f}; for (int k = 0; k < D; k++) row[k] = dnp_f2h(feat[(size_t)i * D + k] / (float)(K * K * K)); fwrite(&R, sizeof R, 1, fo); fwrite(row, 2, (size_t)D, fo); }
+    const int rc = fclose(fo) ? 1 : 0;
+    fprintf(stderr, "dino-pfeats: %ld points, %ld tiles (%d^3 windows), D %d, pool %d, %.0f s -> %s\n", n, ntile, P, D, K, dn_now() - t0, out);
+    free(row); free(feat); free(lo); free(ky); free(pt); unet_free(u);
+    return rc;
 }

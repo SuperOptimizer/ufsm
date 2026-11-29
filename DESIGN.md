@@ -6,6 +6,57 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Embedding pilot E24 / E96, setup: mesh codes for dino-train, the pod kit, try9cool's ERF (2026-11-29, branch emb-20261129, dinovol)
+
+User (via lead): our own D-16 embedding net at the scan's input resolution, GT SupCon on 1667 sheet identity (same wrap +, adjacent wrap
+within the pair radius = hard -, variance floor), arms E96 (9.6 um in / out), E24 (2.4 um), E24p (E24 pooled 4x); scored on the 11-24 triplets
+against dinovol and try9; gate: E24 beats both in the 0-50 and 50-100 um bins outside the bootstrap CI. Whole-window receptive field
+(bottleneck attention over every token, --gn-ema 1), accepted by corner / centre >= 25 % both ways with GN frozen. Runs on a pod.
+
+- **Labels on the pod.** dino-train sources take `"codes": {"meshes": {"dir", "value", "map", "level", "grid"}, "scale"}`: the codes are
+  stamped on read from q-assigned meshes (meshcodes.c, the trainer's path), no raster stored. test_codes_onfly: three dino-train steps on the
+  mesh codes give the same loss lines as on the stored raster. The pod builds the q.tif sets itself (pod/gt1667.sh: the 20 published 2.4 um
+  1667 surfaces from the open-data bucket, wind-seed of the merged w011 surface, raster at 4.798, wind-assign of the other 19): validated on
+  the desk: A's q.tif byte-identical to gt/PHerc1667-wind-20261016 (46 s at 6 threads); B 19 / 19 byte-identical when assigned onto the
+  desk's 10-16 codesA, and onto a fresh raster (what a pod has; raster 5.9 min, assign 4.8 min) the same K, verdict (all "duplicate") and
+  resid per surface, matched counts within 0.1 %, q.tif not byte-identical. The 10-16 codes raster
+  itself is half a voxel off today's stamp (codes-onfly on 3 windows of 512^3 at 4.8 um: ~50 % of the coded voxels shifted by one, 0 value
+  conflicts), irrelevant at a 230 um pair radius.
+- **Bug found:** dino-train wrote no checkpoint since 9931b7ba (11-14): its header extra was a bare key list, which unet_save now refuses
+  ("not a JSON object"). Fixed (braces); test_codes_onfly checks the checkpoint.
+- dino-pfeats: `--mem lean` and the head per z slab by default (a P 1024 window's full logits would be ~34 GB); byte-identical features to
+  the old path on the fixture.
+- **try9cool's ERF** (UFSM_ERF, GN frozen, P 640 = 160^3 cells, desk card 1): centre perturbed -> corners 0.074 of the centre (min 0.057);
+  corner perturbed -> centre 0.070, far corner 0.030; r50 61 / r90 75 cells. It FAILS the 25 % bar: try9 does not see its whole window.
+- Arms (pod): E24 P 1024 (7 levels, widths 16,16,16,32,64,128,192), E96 P 256 (5 levels, 16,32,64,128,192): the same 2.46 mm window, the
+  same 16^3 bottleneck tokens (154 um) with 4 rope attention blocks, the same widths from 9.6 um up, hard-r 230 um, 2048 GT points per
+  window, the 64 densest 1024^3 4.8 um boxes outside holdouts-J1 (qA weight 1, qB 0.5). Fallback P 896 / 224 or 768 / 192 if the plan
+  does not fit 85 % of the card. E24 for a wall budget, E96 for the same steps.
+- **Round 1 (pod RTX 5090 32 GB, binary 263be13b):** E24 ran at P 832 (P 1024 / 896 do not fit 32 GB), E96 at P 208; both 5698 steps.
+  The ERF probe overran its head-slab buffer for B > 16 planes (all-zero ratios at P 768 / 832): fixed (own B-plane buffer, a training
+  forward). Init ERF (GN frozen): E24 corner / centre 0.47, centre / corner 0.195; E96 0.34 / 0.355. **Trained ERF collapsed**: E24 0.012,
+  E96 0.023 (live weights; EMA 0.001), at delta 1 and 4 alike, so it is real: GT SupCon inside a window is solved by local texture.
+  Triplets (all / 0-50 / 50-100 um): E96 0.633 / 0.560; E24p (pooled 4x, P 512 feature tiles; the net is gn-ema and local, so the
+  window barely matters) 0.620 / 0.565 / 0.647; dinovol g256 0.979 / 0.921 / 0.989; try9 0.940 / 0.849 / 0.930: FAIL.
+- dino-pfeats gathers the points' pool cubes from the device tile: the whole box went through host memory (a 448^3 x 16 B calloc + d2h +
+  memcpy per tile, 1.9 s a tile at 0.9 cores); now ~0.3 s (E24p: 3216 tiles in 16 min), byte-identical at pool 1 and 4 (UFSM_PF_HOSTBOX=1
+  keeps the old path). `--trunk 1 --norm window` reads a train.c net's dec[0] features (each window z-scored as train's draw).
+- **dk-pilot** (lead: interim, not v0; one dino-train run <= 2 h): the E24 net + `--dk 0.5` (dn_dk.c: a pair MLP on [e_i, e_j] -> the
+  relative winding class -4..4 / far, pairs ~uniform in distance out to 0.7 P) + `--hard-k 2` + input block masking 40 % of 64^3 cubes +
+  the DINO EMA term 0.5, `--erf-every 1000`. The question: do the long-range pair head and masking keep the trained ERF >= 0.25.
+  **Diverged** at step 501 (non-finite, at the lr peak 1e-3; the live weights of the step-500 checkpoint already give inf responses).
+  The step-500 EMA: ERF 0.009 / 0.015 (already local), Δk accuracy 0.21 (chance 0.10), triplets 0.583 all / 0.585 at 0-50 um. No answer.
+- **Base model v0 in train.c** (user: ink in v0; Δk waits for an integer-winding plane in train.c). `train --erf-every N`: the probe on
+  voxel nets with head slabs (cells = 4^3 voxel blocks read at their voxel (1,1,1)), every N steps, input rows and GroupNorm restored
+  (test_erf_vox: loss / gn of every step identical with and without it). One argv (v0/v0args.sh): 2.4 um at level 0, widths
+  16,16,16,32,64,128,192, 4 rope attention blocks, gn-ema, unwrap2 on the 1667 GT (phase on the fly from the pod-built qA / qB meshes at
+  level 0, holdouts-J1 masked), human ink MIL on 6 scrolls (GT fetched from upstream on the pod, dev2 holdouts rejected), `--ssl 16
+  --ssl-level 2 --ssl-mask 0.4 --ssl-block 64` on 19 ct_only 2.4 um scans (never 0841 / 1203 / 1447). The pure-SSL arm is the same argv on
+  the ct_only sources only. The planner needs 30.8 GB at P 832, 24.5 GB at 768. On the pod P 768 was sampler-bound: 0.07 samples/s,
+  94 % wait at 1.4 CPU cores busy, the card down to 1.6 GB free; the level-0 phase on the fly (rmax 160: pair-rule tiles of 516^3) queued
+  on the 2 default GPU slots. Run at P 512, 12 workers, 6 slots, `--onfly-slots 6`: 2.1 samples/s, 45 % wait. **Capacity:** these widths are a 32 GB card's;
+  real pretraining should be sized for a 96 GB card (RTX PRO 6000: P 1024+ at try9-class widths).
+
 ## Ink input standardisation (ledger #9) and one self-training round (ledger #4) (2026-11-29, inklabelfix)
 
 **CT histogram standardisation at inference: negative, not adopted.** The idea: map an unseen scan's grey levels onto the training scrolls'
@@ -531,7 +582,7 @@ the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmin
 - **Zarr mode:** writes the box's 128-aligned cover as whole 128^3 shards (q 0) into one sparse array per scroll. The CT group's zarr.json is
   copied beside it: the layout `train --aux-input` / topoloss's mini A/B reads.
 
-| check (card 1, RTX PRO 6000) | result |
+| check (card 1, RTX 5060 Ti 16 GB) | result |
 |---|---|
 | one 128^3 C10 window vs PyTorch fp32 (tests/test_atlas_mini.py) | logits max abs diff 0.0147, mean 0.00116 (range -10.7..6.3); prob max abs diff 0.0013; normal abs cos 1.000000 |
 | C10 576^3 crop, atlas-rvscore F2 (best t / t 0.5) | C 0.5885 / 0.5865, venv (bf16) 0.5885 / 0.5865: equal |
@@ -539,7 +590,7 @@ the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmin
 | zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
 | speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
 
-**Step 2 (Blackwell, desk card 1 RTX PRO 6000, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
+**Step 2 (Blackwell, desk card 1 RTX 5060 Ti 16 GB, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
 F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 port:
 
 | config | Mvox/s | F2 vs the fp16 port |
@@ -558,7 +609,7 @@ F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 p
 | + conv-stem /4 stage on MX-fp8 (UFSM_AM_STEMS=7, UFSM_AM_STEMS8=4; **default**) | 22.2 | 139-5 -0.0011, 139-2 +0.0015, HOLD +0.0020, C2 +0.0037, C10 -0.0010, C20 -0.0021, C23 0 |
 | (stems /4 on MX-fp4 instead, UFSM_AM_STEMS=7 alone: 18.1 without the later steps, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
 
-**Step 2 summary** (C10 576^3, desk card 1 RTX PRO 6000, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
+**Step 2 summary** (C10 576^3, desk card 1 RTX 5060 Ti 16 GB, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
 the venv matched the port within 0.0001):
 
 | from -> to | Mvox/s | x venv | F2 range |

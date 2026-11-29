@@ -135,6 +135,7 @@ int cmd_surf_eval(int argc, char **argv);   /* src/surfeval.c */
 int cmd_dino_seamprobe(int argc, char **argv);   /* src/dino.c */
 int cmd_dino_train(int argc, char **argv);   /* src/dino.c */
 int cmd_dino_embed(int argc, char **argv);
+int cmd_dino_pfeats(int argc, char **argv);
 int cmd_dino_halves(int argc, char **argv);
 int cmd_dino_boxes(int argc, char **argv);
 int cmd_tifxyz_map(int argc, char **argv);
@@ -278,6 +279,7 @@ static int usage(void) {
         "  ufsm ssl-probe fit|apply ...   linear ink probe on feature files (predict --surf-feats: our trunk's level-0 features; dinovol-probe feats)\n"
         "  ufsm dino-train --sources S.json --out DIR   our dense embedding net from scratch (GT sheet identity + DINO-style SSL)\n"
         "  ufsm dino-embed CKPT ROOT KEY OUT --box ... --norm c,s   a dino-train net over a box (dinovol-eval format)\n"
+        "  ufsm dino-pfeats CKPT ROOT KEY --points P.f32 --out F.dvf --norm c,s [--pt-scale S --pool K]   a dino-train net at points (dinovol-probe feature file)\n"
         "  ufsm halves ROOT KEY-L0 OUT --box ...   two 4x-pooled views of a fine scan from disjoint sub-voxel halves\n"
         "  ufsm png2jpg <in.png|in.jpg> <out.jpg|out.tif> [--half] [--max-px N] [--size W,H]   PNG / JPEG -> JPEG q90 (half: Pillow BOX halved; max-px: longest side) or uint8 TIFF\n"
         "  ufsm phase-score <pc-dir> <ps-dir> [<sheets-dir>]   on-recto score of pc / ps renders on surfaces (per seam class with sheets)\n"
@@ -5288,6 +5290,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "surf-eval")) return cmd_surf_eval(argc, argv);
     if (!strcmp(cmd, "dino-train")) return cmd_dino_train(argc, argv);
     if (!strcmp(cmd, "dino-embed")) return cmd_dino_embed(argc, argv);
+    if (!strcmp(cmd, "dino-pfeats")) return cmd_dino_pfeats(argc, argv);
     if (!strcmp(cmd, "dino-seamprobe")) return cmd_dino_seamprobe(argc, argv);
     if (!strcmp(cmd, "halves")) return cmd_dino_halves(argc, argv);
     if (!strcmp(cmd, "dino-boxes")) return cmd_dino_boxes(argc, argv);

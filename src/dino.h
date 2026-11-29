@@ -32,6 +32,7 @@ void dn_supcon(const float *a, const int *code, const int *xyz, int N, const flo
 /* dn_supcon with a pair radius pr (voxels, xyz units; 0 = all pairs): points farther apart are neither positives nor negatives; and
    with rr > 0 a radial limit: rad [N] / trad [N2] (device, may be null for the keys t) the points' distances from the scroll axis, pairs
    with |rad_i - rad_j| > rr excluded (pseudo labels: the fit's winding count errors are radial, the gauge holds along z / around) */
+void dn_supcon_set_hard_k(int k);   /* hard negatives |dk| in 1..k (default 1), weight hw within hr */
 void dn_supcon_r(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                  float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, float *ga, float *out, float *scratch);
 /* DINO prototype loss: student s [N][D] unit, teacher t [N][D] unit, prototypes W [K][D] (student, raw) and Wt [K][D] (teacher), center [K];

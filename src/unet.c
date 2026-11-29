@@ -1870,6 +1870,7 @@ void unet_set_head_infer_z(unet *u, int on) {   /* takes effect at the next buil
     u->head_iz = !!on;
 }
 int unet_head_infer_z_on(const unet *u) { return u->built && !u->train && u->head_iz_on; }
+int unet_head_ext_on(const unet *u) { return u->head_ext; }
 void unet_set_head_ext(unet *u, int on) {   /* takes effect at the next build */
     if (u->head_ext == !!on) return;
     if (u->built) free_acts(u);
