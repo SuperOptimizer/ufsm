@@ -247,10 +247,10 @@ static xt cln_fwd(const cln *c, xt x, const xt *res, int relu) {
 }
 /* dv_set_mx(4 | 8, stage mask): the stem blocks of the masked stages on the MX-fp4 / MX-fp8 conv kernels (src/nn_atlasmini.cu helpers;
    atlas-mini). Stride-1 blocks wholly; a stride-2 block's strided conv1 and pooled skip stay fp16, its conv2 goes MX */
-static int g_dv_mx, g_dv_mxm = 1;   /* mgpu: single-device (atlas-mini) */
+static int g_dv_mx, g_dv_mxm = 1;   /* mgpu: config. set once at model load (atlas-mini) */
 void dv_set_mx(int bits) { g_dv_mx = bits; }
 void dv_set_mx_stages(int mask) { g_dv_mxm = mask; }
-static int g_dv_mx8m;   /* stages on MX-fp8 instead (dv_set_mx8_stages) */
+static int g_dv_mx8m;   /* mgpu: config. the stages on MX-fp8 instead (dv_set_mx8_stages), set once at model load */
 void dv_set_mx8_stages(int mask) { g_dv_mx8m = mask; }
 void am_h16_to_mx(int bits, const void *x, size_t S, int C, void *y);
 void am_ln_mx(int bits, const void *yq, size_t S, int C, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16);

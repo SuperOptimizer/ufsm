@@ -227,8 +227,9 @@ void am_head(const float *a, size_t S, int C, const float *w, float b, float *o)
 void am_zero(void *p, size_t bytes);
 /* block0 + refine + band head at full resolution on the MX conv kernels (the trainer's level-0 fp4 / fp8 kernels, GN statistics in their
    epilogue, GN + SiLU of the input in their staging). u: up0 output, s: reduce(skip /1), ct: the standardised CT (fp16 NDHWC xnet) */
-static int g_prof = -1; static double g_pt[16];   /* mgpu: single-device. UFSM_AM_PROF=1: synchronised stage times (backbone, decoder /8../2, tail) */
-static void prof_mark(int k) { static double t; if (g_prof <= 0) return; xnet_sync(); nn_sync(); const double u = am_now(); if (k >= 0) g_pt[k] += u - t; t = u; }
+static int g_prof = -1; static double g_pt[16];   /* mgpu: debug. UFSM_AM_PROF=1: synchronised stage times (backbone, decoder /8../2, tail) */
+static void prof_mark(int k) { static double t;   /* mgpu: debug */
+    if (g_prof <= 0) return; xnet_sync(); nn_sync(); const double u = am_now(); if (k >= 0) g_pt[k] += u - t; t = u; }
 void am_inpad(int bits, const void *u, const void *s, size_t S, int cg, void *y);
 void am_gnfix(float *m, float *r, float eps, int cg);
 void am_outpad(int bits, const void *yq, size_t S, int cg, const float *g, const float *b, const float *m, const float *rs, const float *res, void *o);

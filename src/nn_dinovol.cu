@@ -318,7 +318,7 @@ __global__ void k_f2h(const float *x, __half *y, int n);
 /* dv_set_attn8(1): the attention on the MX-fp8 tensor-core core of the trainer (src/lp_attn8.cu at_fa8_fwd) instead of k_flash48:
    qkv [N][3 E] -> head-major fp16 packs [3][H][N + 64][48], fp32 output -> fp16 (atlas-mini) */
 #include "attn.h"
-static int g_attn8;   /* mgpu: single-device */
+static int g_attn8;   /* mgpu: config. set once at model load (atlas-mini) */
 extern "C" void dv_set_attn8(int on) { g_attn8 = on; }
 __global__ void k_qkv_pack(const __half *qkv, __half *p, int N, int H, long long Tp) {
     const long long total = 3LL * H * Tp * 48;
@@ -327,13 +327,15 @@ __global__ void k_qkv_pack(const __half *qkv, __half *p, int N, int H, long long
         p[i] = t < N ? qkv[(size_t)t * 3 * H * 48 + (size_t)part * H * 48 + h * 48 + d] : __float2half(0.f);
     }
 }
+typedef struct { void *pk; size_t pkn; float *o32, *lse; size_t on; cudaEvent_t ea, eb; } a8dev;
+static a8dev g_a8[8];   /* mgpu: per-device (indexed by the current device: the packs, outputs and events of that GPU) */
 static int attn8(const void *qkv, void *out, int N, int H) {
-    static void *pk; static size_t pkn; static float *o32, *lse; static size_t on;
+    a8dev *A = &g_a8[cur_dev_()]; void *&pk = A->pk; size_t &pkn = A->pkn; float *&o32 = A->o32, *&lse = A->lse; size_t &on = A->on;
     const long long Tp = N + 64; const size_t need = (size_t)3 * H * Tp * 48 * 2, onb = (size_t)N * H * 48 * 4;
     if (need > pkn) { if (pk) xfree_dev(pk); pk = xmalloc_dev(need); pkn = need; }
     if (onb > on) { if (o32) { xfree_dev(o32); xfree_dev(lse); } o32 = (float *)xmalloc_dev(onb); lse = (float *)xmalloc_dev((size_t)H * Tp * 4 * 2); on = onb; }
     k_qkv_pack<<<nb_of(3LL * H * Tp * 48, 256), 256, 0, ST>>>((const __half *)qkv, (__half *)pk, N, H, Tp);
-    static cudaEvent_t ea, eb; if (!ea) { cudaEventCreateWithFlags(&ea, cudaEventDisableTiming); cudaEventCreateWithFlags(&eb, cudaEventDisableTiming); }
+    cudaEvent_t &ea = A->ea, &eb = A->eb; if (!ea) { cudaEventCreateWithFlags(&ea, cudaEventDisableTiming); cudaEventCreateWithFlags(&eb, cudaEventDisableTiming); }
     cudaEventRecord(ea, ST); cudaStreamWaitEvent((cudaStream_t)0, ea, 0);   /* at_fa8_fwd runs on the legacy stream: event order, no host waits */
     at_geom g = {0}; g.nseq = 1; g.S = N;
     if (at_fa8_fwd(pk, o32, lse, &g, H, H * 48)) return -1;
@@ -653,7 +655,7 @@ static int g_lt_tune;   /* mgpu: config. dv_gemm_tune(1): time the top cuBLASLt 
 extern "C" void dv_gemm_tune(int on) { g_lt_tune = on; }
 static ltplan g_plans[128]; static int g_nplans = 0;
 static int g_use_lt = -1;
-static int g_gemm8;   /* mgpu: single-device. dv_set_gemm8 */
+static int g_gemm8;   /* mgpu: config. dv_set_gemm8, set once at model load */
 extern "C" int dv_gemm_on(void) { if (g_use_lt < 0) { const char *e = getenv("UFSM_DV_CUBLAS"); g_use_lt = e ? atoi(e) : 1; } return g_use_lt == 1 && g_gemm8 ? 2 : g_use_lt; }   /* (gemm8: every linear on dv_gemm) */
 extern "C" void dv_gemm_set(int on) { g_use_lt = on; }
 static ltplan *lt_plan(int M, int N, int K, int ldw, int dt, int epi, int beta) {
@@ -724,8 +726,11 @@ __global__ void k_mx8_quant_glu(const __half *a, int R, int K, uint8_t *q, uint8
 }
 static size_t mx8_sc_bytes(int R, int K) { return (size_t)((R + 127) / 128) * ((K / 32 + 3) / 4) * 512; }
 typedef struct { const void *w; uint8_t *q, *sc; } w8ent;
-static w8ent g_w8[256]; static int g_nw8;
+typedef struct { int M, N, K, dt, epi, beta; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, d; cublasLtMatmulAlgo_t algo; int ok; } lt8plan;
+typedef struct { w8ent w8[256]; int nw8; lt8plan p8[64]; int np8; void *t; size_t tn; uint8_t *aq, *as; size_t aqn, asn; int said; } g8dev;
+static g8dev g_g8[8];   /* mgpu: per-device (indexed by the current device: quantised weights, plans and scratch of that GPU) */
 static const w8ent *w8_of(const void *W, int ldw, int N, int K) {
+    w8ent *g_w8 = g_g8[cur_dev_()].w8; int &g_nw8 = g_g8[cur_dev_()].nw8;
     for (int i = 0; i < g_nw8; i++) if (g_w8[i].w == W) return &g_w8[i];
     if (g_nw8 >= 256) return nullptr;
     w8ent *e = &g_w8[g_nw8++]; e->w = W; e->q = (uint8_t *)xmalloc_dev((size_t)N * K); e->sc = (uint8_t *)xmalloc_dev(mx8_sc_bytes(N, K));
@@ -733,27 +738,26 @@ static const w8ent *w8_of(const void *W, int ldw, int N, int K) {
     k_mx8_quant<<<nb_of((long long)N * (K / 32), 256), 256, 0, ST>>>((const __half *)W, ldw, N, K, e->q, e->sc);
     return e;
 }
-typedef struct { int M, N, K, dt, epi, beta; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, d; cublasLtMatmulAlgo_t algo; int ok; } lt8plan;
-static lt8plan g_p8[64]; static int g_np8;
-static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta);
-static int g_glu_in;   /* mgpu: single-device. dv_gemm_glu: the next dv_gemm8's A is fc1's interleaved pairs (GLU in the quantiser) */
-static int dv_gemm8_f32(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, float *D, int beta) {   /* fp32 D: cuBLASLt MXFP8 has no fp32
+static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta, int glu = 0);   /* glu: A is fc1's
+                                                                   interleaved pairs (the SwiGLU in the quantiser) */
+static int dv_gemm8_f32(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, float *D, int beta, int glu) {   /* fp32 D: cuBLASLt MXFP8 has no fp32
                                                                    output on sm_120 (status 15): an fp16 product, then D (+)= it (as the xconv path) */
-    static void *t; static size_t tn; const size_t nb = (size_t)M * N * 2;
+    void *&t = g_g8[cur_dev_()].t; size_t &tn = g_g8[cur_dev_()].tn; const size_t nb = (size_t)M * N * 2;
     if (nb > tn) { if (t) xfree_dev(t); t = xmalloc_dev(nb); tn = nb; }
-    if (dv_gemm8(A, M, K, W, ldw, N, bias, t, 0, 0)) return -1;
+    if (dv_gemm8(A, M, K, W, ldw, N, bias, t, 0, 0, glu)) return -1;
     if (beta) dv_add_half(D, t, (long long)M * N); else dv_half_to_float(D, t, (long long)M * N);
     return 0;
 }
-static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
+static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta, int glu) {
     if (K % 32) return -1;
-    if (d_fp32) return dv_gemm8_f32(A, M, K, W, ldw, N, bias, (float *)D, beta);
+    if (d_fp32) return dv_gemm8_f32(A, M, K, W, ldw, N, bias, (float *)D, beta, glu);
+    g8dev *G8 = &g_g8[cur_dev_()]; lt8plan *g_p8 = G8->p8; int &g_np8 = G8->np8;
     const w8ent *we = w8_of(W, ldw, N, K); if (!we) return -1;
-    static uint8_t *aq, *as; static size_t aqn, asn;
+    uint8_t *&aq = G8->aq, *&as = G8->as; size_t &aqn = G8->aqn, &asn = G8->asn;
     const size_t qn = (size_t)M * K, sn = mx8_sc_bytes(M, K);
     if (qn > aqn) { if (aq) xfree_dev(aq); aq = (uint8_t *)xmalloc_dev(qn); aqn = qn; }
     if (sn > asn) { if (as) xfree_dev(as); as = (uint8_t *)xmalloc_dev(sn); asn = sn; cudaMemsetAsync(as, 127, sn, ST); }
-    if (g_glu_in) k_mx8_quant_glu<<<nb_of((long long)M * (K / 32), 256), 256, 0, ST>>>((const __half *)A, M, K, aq, as);   /* A: the fc1 output pairs */
+    if (glu) k_mx8_quant_glu<<<nb_of((long long)M * (K / 32), 256), 256, 0, ST>>>((const __half *)A, M, K, aq, as);   /* A: the fc1 output pairs */
     else k_mx8_quant<<<nb_of((long long)M * (K / 32), 256), 256, 0, ST>>>((const __half *)A, K, M, K, aq, as);
     lt8plan *p = nullptr;
     for (int i = 0; i < g_np8; i++) if (g_p8[i].M == M && g_p8[i].N == N && g_p8[i].K == K && g_p8[i].dt == d_fp32 && g_p8[i].epi == (bias != nullptr) && g_p8[i].beta == beta) { p = &g_p8[i]; break; }
@@ -787,14 +791,13 @@ static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, 
     cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &as, sizeof as);
     const float one = 1.f, bz = beta ? 1.f : 0.f;
     const cublasStatus_t st = cublasLtMatmul(g_lt, p->op, &one, we->q, p->a, aq, p->b, &bz, D, p->d, D, p->d, &p->algo, g_ltws, LTWS, ST);
-    if (st != CUBLAS_STATUS_SUCCESS) { static int said; if (!said++) fprintf(stderr, "DEFAULTED: dv_gemm8: cublasLtMatmul MXFP8 failed (%d, M %d N %d K %d fp32 D %d): fp16 GEMMs\n", (int)st, M, N, K, d_fp32); p->ok = 0; return -1; }
+    if (st != CUBLAS_STATUS_SUCCESS) { if (!G8->said++) fprintf(stderr, "DEFAULTED: dv_gemm8: cublasLtMatmul MXFP8 failed (%d, M %d N %d K %d fp32 D %d): fp16 GEMMs\n", (int)st, M, N, K, d_fp32); p->ok = 0; return -1; }
     return 0;
 }
 /* D (+)= W silu(a1) a2 with A = fc1's interleaved pairs [M][2K], the SwiGLU fused into the MXFP8 quantiser (gemm8 only; -1 otherwise) */
 extern "C" int dv_gemm_glu(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
     if (!g_gemm8) return -1;
-    g_glu_in = 1; const int r = dv_gemm8(A, M, K, W, ldw, N, bias, D, d_fp32, beta); g_glu_in = 0;
-    return r;
+    return dv_gemm8(A, M, K, W, ldw, N, bias, D, d_fp32, beta, 1);
 }
 extern "C" int dv_gemm(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
     if (g_gemm8 && !dv_gemm8(A, M, K, W, ldw, N, bias, D, d_fp32, beta)) return 0;
