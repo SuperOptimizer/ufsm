@@ -252,15 +252,16 @@ void am_ln_mx(int bits, const void *yq, size_t S, const float *w, const float *b
 static xt bblock_fwd_mx(const bblock *B, xt x) {
     const int bits = g_dv_mx; const size_t S = (size_t)x.d * x.h * x.w; const shape5 xs = {1, 32, x.d, x.h, x.w};
     const size_t nb = bits == 4 ? lp_mx4_bytes(1, 32, S) : lp_mx8_bytes(1, 32, S);
-    void *xq = xmalloc_dev(nb), *yq = xmalloc_dev(nb); float *z = xmalloc_dev(32 * 4); xt y = xt_new(1, x.d, x.h, x.w, 32);
+    void *xq = xmalloc_dev(nb), *yq = xmalloc_dev(nb); float *z = xmalloc_dev(32 * 4), *gs = xmalloc_dev(16 * 4); xt y = xt_new(1, x.d, x.h, x.w, 32);
+    am_h16_to_mx(bits, x.p, S, xq); xnet_sync();   /* before any nn-stream touch of xnet-cache memory: a block freed by an in-flight xnet kernel
+                                                      is handed out at once (11-28: nn_zero(z) raced one, windows nondeterministic) */
     nn_zero(z, 32 * 4);
-    am_h16_to_mx(bits, x.p, S, xq); xnet_sync();
     nn_set_storage(xq, nb, bits); nn_set_storage(yq, nb, bits);
-    nn_set_layer(5); int rc = nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w1f, z, 32, 3, 1, (float *)yq, 0, 0.f, nullptr, nullptr); nn_sync();
+    nn_set_layer(5); int rc = nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w1f, z, 32, 3, 1, (float *)yq, 8, 1e-5f, gs, gs + 8); nn_sync();
     am_ln_mx(bits, yq, S, B->c1.w, B->c1.b, 1e-5f, nullptr, 1, xq, nullptr); xnet_sync();
-    nn_set_layer(6); rc |= nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w2f, z, 32, 3, 1, (float *)yq, 0, 0.f, nullptr, nullptr); nn_sync();
+    nn_set_layer(6); rc |= nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w2f, z, 32, 3, 1, (float *)yq, 8, 1e-5f, gs, gs + 8); nn_sync();
     am_ln_mx(bits, yq, S, B->c2.w, B->c2.b, 1e-5f, x.p, 1, nullptr, y.p);
-    nn_storage_forget(xq); nn_storage_forget(yq); xfree_dev(xq); xfree_dev(yq); xfree_dev(z);
+    nn_storage_forget(xq); nn_storage_forget(yq); xfree_dev(xq); xfree_dev(yq); xfree_dev(z); xfree_dev(gs);
     if (rc) { fprintf(stderr, "dinovol: MX conv unavailable\n"); abort(); }
     return y;
 }

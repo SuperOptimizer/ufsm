@@ -247,7 +247,7 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
         xt u = xconv_fwd(up[l], x, nullptr, XA_NONE); xt_free(&x);
         xt s = cgn_fwd(sk[l], skip_xt(n->bb, 2 - l), nullptr);
         if (l == 2) prof_mark(1);
-        if (l == 2 && n->lp && !nrm_dev) {   /* the MX tail (the normal head stays on the xnet path) */
+        if (l == 2 && n->lp && !nrm_dev && !getenv("UFSM_AM_NOTAIL")) {   /* the MX tail (the normal head stays on the xnet path) */
             const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
             xt ct = xinput_u8(u8_dev, 1, T, T, T, &lo, &hi, &sa, &sb);
             const int r = am_tail_lp(n, u, s, ct, band_dev); xt_free(&ct); xt_free(&u); xt_free(&s);
