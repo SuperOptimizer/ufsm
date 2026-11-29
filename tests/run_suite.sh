@@ -82,8 +82,13 @@ NC=$(ncpu)
 
 # GPUs, most free memory first
 GFREE=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2> /dev/null | tr -d ' ' | sort -t, -k2,2nr)
+# no nvidia-smi (the glibc-free hostfs pod image): the GPUs from `ufsm sysinfo` ("gpu N: ..., 33.7 GB (33.1 GB free), ..."), MiB free
+if [ -z "$GFREE" ] && ! command -v nvidia-smi > /dev/null 2>&1 && [ -x "$BDIR/ufsm" ]; then
+  GFREE=$("$BDIR/ufsm" sysinfo 2> /dev/null | awk '/^gpu [0-9]+:/ { i = $2; sub(/:/, "", i); if (match($0, /\(([0-9.]+) GB free/)) {
+           f = substr($0, RSTART + 1, RLENGTH - 1); sub(/ GB free/, "", f); printf "%s,%d\n", i, f * 1e9 / 1048576 } }' | sort -t, -k2,2nr)
+fi
 if [ -z "$GPUS" ]; then
-  GPUS=$(echo "$GFREE" | cut -d, -f1 | paste -sd, -)
+  GPUS=$(echo "$GFREE" | cut -d, -f1 | tr '\n' , | sed 's/,*$//')
   [ -z "$GPUS" ] && GPUS=none
 fi
 [ "$GPUS" = none ] && GL=() || IFS=, read -ra GL <<< "$GPUS"
