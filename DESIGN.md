@@ -56,6 +56,42 @@ head's voxels (src/nn_inkpu.cu); the default stays BCE.
   - The flag stays opt-in. The centreline-only label arm (3-px spines as P) was not run, because the full-mask arm was not positive.
   - Logs: /vesuvius/ufsm/inklabelfix/abpu/ (tags ilf-pu-s{3,4}-{A,P}).
 
+## try9-conditioned 2.4 um net (train --cond-fields): null, stays opt-in / not adopted (2026-11-29, runs 11-27, condnet)
+
+The test: does w24 (native 2.4 um, 1.5 mm field of view) improve when try9's 9.6 um fit fields (the wide-view sheet count) are fed in as a
+second input block (DESIGN 2026-11-27 "try9 + w24 at fit time ... train --cond-fields")?
+
+- **Setup.** Two arms from w24 snap/4000, PHerc1667 only, w24's flags, the same seed, 800 steps each (~55 min on card 0, 5060 Ti):
+  - base: no conditioning;
+  - cond: `--cond-fields 1 --cond-drop 0.5`, try9 fields of the labelled cells + 128 margin (4023 tiles, 320 s, 1.4 GB).
+  Kit: /vesuvius/ufsm/condnet/ft/ (ft.sh, ftrun2.sh). The first base launch was OOM-killed at step ~400 under a 32 GB cap; the w24 recipe
+  needs memcap -t 120G.
+- **Coverage.** CPU sampler-only on the cond arm: conditioning planes on 83 % of the cells and 83 % of the windows (6 batches, dropout 0.5),
+  0 DEFAULTED.
+- **In-sample caveat.** try9 trained on parts of 1667 (J*, C25-C70), so its fields there are more confident than on a new scroll. The
+  scored boxes C2-C24 are clean for both nets.
+- **wbench**, 16 clean 1667 C boxes, DLV -2, cond - base (paired box bootstrap, 95 % CI):
+
+  | metric | cond - base |
+  |---|---|
+  | ids | +0.004 [-0.043, +0.044] |
+  | ids0 | -0.005 [-0.073, +0.042] |
+  | p05x | +0.013 [-0.001, +0.029] |
+  | ids, ref-snap fit (the box's count-field ref, --ref-snap 1) | +0.028 [-0.042, +0.102], 11 of 16 boxes up |
+
+- **phase-near**, pn1's centre 512^3 crops at --fit-h 1. The cond arm places the GT sheets worse on all four crops:
+
+  | crop | pred sheet voxels base / cond | GT -> pred p50 um base / cond | GT -> pred within 4 voxels base / cond |
+  |---|---|---|---|
+  | C19 | 680k / 525k | 5.4 / 6.8 | 0.68 / 0.65 |
+  | C10 | 1042k / 1013k | 12.2 / 15.4 | 0.40 / 0.32 |
+  | C12 | 818k / 932k | 16.8 / 24.1 | 0.29 / 0.18 |
+  | C2 | 2566k / 1685k | 13.8 / 18.7 | 0.35 / 0.25 |
+
+- **Verdict: null.** No wbench gain that clears zero, and worse sheet placement in phase-near. `--cond-fields` stays opt-in (the off
+  path is byte-identical, test_cond_net); not adopted. 0814 / 0139 / Paris4 cond fields were not computed. An 800-step fine-tune may be
+  too short for the zero-initialised block to learn; a longer run would need the lead's go (no long trainers for now).
+
 ## Snapping wraps to the sheet fronts with atlas-mini-h: `wrap-snap --target prob`, unroll SNAPT=mini (opt-in) (2026-11-29, branch minisnap-20261128, unroll)
 
 The user asked (11-28) how to "snap the windings to the fronts of sheets" with atlas-mini-h's recto map, which looks good but
@@ -682,10 +718,26 @@ Runs: A, the coarse dev crops (inksdk/dev/crops, 7.9-9.4 um, 7 scans, 91 tiles);
   mccdecl, who is adding the double functions to microc.
 - **Audit:** cut .03 costs the coarse HP contrast 3 % and nothing in aLDA; cuts .06 / .12 cost more (aLDA −.014 at .06). The A/B uses .03.
 
-**A/B (queued, card-0 slot n3):** /vesuvius/ufsm/inkaug/ab2.sh. E2D2-avg is fine-tuned 2000 steps on inklabelfix's recipe; arm A is
-the control, F adds `--aug-fourier-p .3 --aug-fourier-cut .03`, G sets `--aug-gin-p 0`, B sets `--aug-blur-s 0.8` (G / B change the
-argv's own value: opt() takes the first occurrence). inkeval's ab.sh scores 1447 / 0841 per scroll, F − A paired by crop
-(LEVEL_0841 2, PWIN 288). Results will be added here.
+**A/B (card 1, 11-27; /vesuvius/ufsm/inkaug/ab2.sh, results in ab/rescore-*.out).** E2D2-avg was fine-tuned 2000 steps on inklabelfix's
+recipe. Arm A is the control; F adds `--aug-fourier-p .3 --aug-fourier-cut .03`; G sets `--aug-gin-p 0`; B sets `--aug-blur-s 0.8`.
+G and B change the argv's own value, because opt() takes the first occurrence. inkeval's ab.sh scored each arm − A per scroll, paired
+by crop (LEVEL_0841 2, PWIN 288; plain maps):
+
+| arm − A | 0841 (8 crops) | 1447 (28 crops) | mean of the 2 scrolls |
+|---|---|---|---|
+| F fourier .3 / .03 | +0.0007 ± 0.0064 | −0.0036 ± 0.0057 | −0.0015 ± 0.0043 |
+| G gin off | +0.0060 ± 0.0071 | −0.0189 ± 0.0064 | −0.0065 ± 0.0048 |
+| B blur s .8 | −0.0123 ± 0.0040 | −0.0036 ± 0.0059 | −0.0079 ± 0.0036 |
+
+A: 1447 .6451, 0841 .8315. **None is adopted.** Fourier ties (it stays opt-in). Removing gin costs 1447 0.019, so gin stays at p .15,
+even though the audit flagged it as the only op that lowers linear separability. Halving blur costs 0841 0.012. The current recipe
+stays. The audit's proxy did not predict any of these.
+
+**Scoring bug on the way.** The first score-F / -G / -B.out were byte-identical. ab2.sh passed the tags "off" / "on" for every arm,
+cleanscore3.sh keys its rows by tag and skipped a tag it had already scored, so G and B printed F's rows. The scorer now binds each tag
+to its checkpoint (inksdk/clean/tagckpt.tsv) and refuses a tag bound to another checkpoint. ab2.sh now uses per-arm tags (ia2-A,
+ia2-F, ...). The rescore with those tags is the table above.
+
 ## Ink ensembles and the predict CT shell: reader3 + E2D2 mean loses on 1447, ties on 0841; shell quality auto (≤ 100 GB lossless), predict --ct-shell (2026-11-27, branch shellq-20261127, inkeval)
 
 **Ensemble (lead).** reader3 and E2D2-avg probability maps, weighted mean on the pixels both maps cover (`ink-score --fuse mean
