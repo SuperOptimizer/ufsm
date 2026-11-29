@@ -134,7 +134,9 @@ drain)
       sel=(-c "$BASE"); fi
     echo "gpuslot: $T $REF ($S): ${left} s left in the slot"
     # (GPU tests only: the CPU half is the agent's own gate; never sanitizers on a shared card)
-    ( cd "$W" && timeout -k 30 "$left" tests/run_suite.sh -B build-verify -t fast -g "$G" -x "$X" -W 60 -o "$O" -X '~(racecheck|memcheck)' \
+    # (-J: the selected tests' kernels JIT-compiled first, outside every test's timeout: a pin bump changes the PTX, and a cold mcudahw cache
+    # pushed test_pipeline_cli's 2-step train past its 60 s in the 11-28 19:10 slot; on an idle card 0 the cold test passes in 71 s, warm 15 s)
+    ( cd "$W" && timeout -k 30 "$left" tests/run_suite.sh -B build-verify -t fast -g "$G" -x "$X" -W 60 -J 6 -o "$O" -X '~(racecheck|memcheck)' \
         -K 'gpu|gpu2' "${sel[@]}" ) > "$O.log" 2>&1
     rc=$?
     sum=$(awk -F'\t' 'NR > 1 {c[$2]++} END {for (s in c) printf "%s %d ", s, c[s]}' "$O/results.tsv" 2> /dev/null)
