@@ -168,7 +168,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
                 n->fuw = xdev_floats(t, (size_t)8 * 56 * 32); n->fub = xdev_floats(ub->data, 32); n->fkw = xdev_floats(kw->data, 1024); free(t);
                 fprintf(stderr, "atlas-mini: up0 + skip0 fused into the MX tail input (UFSM_AM_FUSEIN)\n");
             } else n->fusein = 0;
-            { const char *e = getenv("UFSM_AM_MID"); n->mid = e ? atoi(e) : 1; }   /* bit 0 block1 (gated 11-28), bit 1 block2 */
+            { const char *e = getenv("UFSM_AM_MID"); n->mid = e ? atoi(e) : 3; }   /* bit 0 block1, bit 1 block2 (both gated 11-28) */
             for (int k = 0; k < 2; k++) {
                 if (!(n->mid >> k & 1)) continue;
                 char q[5][96]; const char *bn = k ? "block2" : "block1";
