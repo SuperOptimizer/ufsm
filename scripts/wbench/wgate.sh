@@ -127,7 +127,7 @@ claim() { ( flock 7; [ -e $O/claim/$1 ] && exit 1; : > $O/claim/$1 ) 7> $O/claim
 boxlane() {   # boxes in list order as their fields land
   local B
   for B in $BL; do
-    grep -qP "^$TAG\t$B\t" $RES && continue
+    grep -q "^$TAG"$'\t'"$B"$'\t'"" $RES && continue
     while [ ! -e $O/ready/$B ] && [ ! -e $O/ready/.end ]; do sleep 1; done
     [ -e $O/ready/$B ] || continue
     claim $B || continue
@@ -170,7 +170,7 @@ slabsite() {   # slabsite s: wbench.sh's slab site (2 slabs, fit-join, joined sc
   log "$S slabs $a / $b join share $js joined $(g_ids $d/joined.log) ($((t1 - t0)) s)"
   rm -rf $d/fA $d/fB $d/fC $d/fitA $d/fitB $d/joined
 }
-slablane() { local s; for s in $SITES; do grep -P "^$TAG\tsite$s\t" $RS | grep -qv TIMEOUT && continue   # (TIMEOUT rows are redone)
+slablane() { local s; for s in $SITES; do grep "^$TAG"$'\t'"site$s"$'\t'"" $RS | grep -qv TIMEOUT && continue   # (TIMEOUT rows are redone)
     while [ ! -e $O/ready/site$s ] && [ ! -e $O/ready/.end ]; do sleep 2; done
     [ -e $O/ready/site$s ] && slabsite $s; done; }
 
@@ -185,12 +185,12 @@ trap 'touch $O/ready/.end' EXIT; trap 'touch $O/ready/.end; kill $LANES 2> /dev/
 # ---- the GPU lane: predicts only (sites first: the slab lane is the longest) ----
 scroll paris4
 for s in $SITES; do
-  grep -qP "^$TAG\tsite$s\t" $RS && continue; f=$FD/site$s; mkdir -p $O/site$s
+  grep -q "^$TAG"$'\t'"site$s"$'\t'"" $RS && continue; f=$FD/site$s; mkdir -p $O/site$s
   if [ ! -e $f/fields.json ]; then t0=$(date +%s); gpredict $f $((2 * s)) 1024 512 320 7168 7680 $O/site$s/pred.log big || { log "site$s predict failed"; continue; }; log "site$s predicted in $(( $(date +%s) - t0 )) s"; fi
   echo 0 > $O/ready/site$s
 done
 for B in $BL; do
-  grep -qP "^$TAG\t$B\t" $RES && continue
+  grep -q "^$TAG"$'\t'"$B"$'\t'"" $RES && continue
   IFS=$'\t' read -r nm sc z y x nz ny nx lv note <<< "$(awk -F'\t' -v b=$B '$1 == b' $BT)"; [ -n "${nx:-}" ] || { log "no box $B"; continue; }
   scroll $sc || { log "$B: unknown scroll $sc"; continue; }
   f=$FD/$B; mkdir -p $O/$B; t0=$(date +%s)

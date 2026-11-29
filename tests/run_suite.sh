@@ -338,7 +338,7 @@ run_one() {
     # checkpoints on it) outlived a test killed for its time and spun on (2026-11-15 pod: an mcc-miscompiled train, 4 h at 200 % CPU,
     # orphaned, holding /root/mega.lock). Every process carrying this attempt's marker goes.
     if [ $rc != 0 ]; then
-      local lp; lp=$(grep -lzx "UFSM_SUITE_RUN=$mark" /proc/[0-9]*/environ 2> /dev/null | sed -E 's|/proc/([0-9]+)/environ|\1|')
+      local lp= ef; for ef in /proc/[0-9]*/environ; do tr '\0' '\n' < "$ef" 2> /dev/null | grep -qx "UFSM_SUITE_RUN=$mark" && { ef=${ef#/proc/}; lp="$lp ${ef%/environ}"; }; done   # (no grep -z: mbox)
       [ -n "$lp" ] && { kill -KILL $lp 2> /dev/null; echo "run_suite: killed what the test left running: $(echo $lp)" >> "$log.$a"; }
     fi
     read -r wall us sy rss < <(tail -n1 "$OUT/tmp/$n.time" 2> /dev/null); [[ ${wall:-x} =~ ^[0-9.]+$ ]] || { wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}'); us=0; sy=0; rss=0; }
