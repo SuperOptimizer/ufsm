@@ -6,6 +6,48 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Snapping wraps to the sheet fronts with atlas-mini-h: `wrap-snap --target prob`, unroll SNAPT=mini (opt-in) (2026-11-29, branch minisnap-20261128, unroll)
+
+The user asked (11-28) how to "snap the windings to the fronts of sheets" with atlas-mini-h's recto map, which looks good but
+overcounts a little in places. Two hooks were tried.
+
+- **(A) The snap target.** `ufsm wrap-snap --target prob --prob ROOT KEY UM [--prob-org z,y,x] [--prob-min 50] [--phase-tol 0.25]`.
+  Each wrap moves along its rays onto the maxima of an external uint8 recto probability. All of wrap-snap's guarantees are kept:
+  order, never past half the gap, smooth per-wrap offsets, never into masked CT.
+  - The overcount guard: a ridge whose fields phase (atan2(ps, pc)) is more than 0.25 turn from the sheet centre is dropped,
+    so an extra recto hit in a gap never becomes a candidate.
+  - Among the remaining ridges, the existing coarse-to-fine solve takes the one nearest the wrap's current offset, weighted by strength.
+  - unroll: `SNAPT=mini SNAPPROB="ROOT KEY UM"`.
+  - test_wrapsnap has a case with a stronger spurious ridge in every gap. With the gate the snap lands on the true ridge
+    (|dr| 0.010 voxel); without it (`--phase-tol 0.5`) the snap takes the spurious one.
+- **(B) rectosp with atlas-mini as RECTOSRC.** Box fields went through recto-sp (unroll's 400 / 800 um, blend 0.3) into REFSNAP fits.
+  It is not adopted:
+  - ids all -0.0010 [-0.0037, +0.0023]; packed (C19 C21 C22 C24) -0.0051 [-0.0092, +0.0003].
+  - The front metric did not improve either (table: rspm rows equal the base rows within 0.003).
+
+**The metric.** New command `ufsm wrap-front`: each wrap vertex's distance (level-2 voxels) to the GT recto face. The face is
+defined as in atlas-rvscore --gt-face recto: papyrus on the GT phase's recto half-turn whose voxel 2 towards the axis is void.
+- Paris 4 uses the phaseA raster; 1667 uses phase rasters built from the codes with `ufsm phase-raster`, the atlas/mini/prep.sh recipe.
+- A direct derivation from the mod-14 codes agreed with the raster only at chance (0.10), so it was dropped.
+
+**Eval.** 20 wbench boxes (bt20: Paris 4 PH1-3 + HOLD, 1667 C2-C24), try9 fields (bl-t9), REFSNAP fits, wraps at step 2, the
+box's atlas-mini array from the pod (stride 112). Means over boxes:
+
+| wraps | median vx | p90 vx | le2 all | le2 packed | le2 control |
+|---|---|---|---|---|---|
+| raw (no snap) | 2.232 | 5.968 | .4898 | .5393 | .4774 |
+| snap mix (current default) | 1.857 | 5.613 | .5571 | .5859 | .5499 |
+| snap prob (atlas-mini) | 1.803 | 5.498 | .5709 | .6034 | .5628 |
+
+- prob vs mix, paired on le2: +0.0138, better on 18 of 20 boxes. ids are unchanged, since the snap does not touch W.
+- 7.6 % of the mini ridges in the intervals were removed by the phase gate (C10).
+
+**Cost.** The atlas-mini prob volume costs `ufsm atlas-mini` at 22.2 Mvox/s (dinovol's fp4 port), counted at level 2.
+For PHerc1667 at level 2 (9269 x 3808 x 3808 = 134 Gvox) that is ~1.7 GPU-hours for the whole array, and less over the
+papyrus-only box.
+
+**Decision.** Merged as opt-in, default SNAPT=mix unchanged, because a run needs an atlas-mini volume first. rspm is not applied.
+
 ## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
 
 User: a RunPod template with our rootfs from microc, working end to end (podink owns the image and the RunPod side). microc
