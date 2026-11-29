@@ -128,6 +128,7 @@ typedef struct {
        the 128^3 chunks its shell.boxes touches (what latvol --boxes --exact 1 wrote; before 11-27 one bounding box per 1024^3 shard, read the same
        way), the rest still come from z. cmask: one byte per chunk of the level's sg[] grid. */
     z3 *zs; int64_t sg[3]; uint8_t *cmask; _Atomic long long nshell, nmain;
+    const uint8_t *lut;   /* --ct-lut FILE: every decoded CT byte v -> lut[v] (0 stays 0): inference-only histogram standardisation */
 } ctlev;
 static inline int64_t ckey(int64_t a, int64_t b, int64_t c) { return (a << 42) | (b << 21) | c; }
 static int shell_has(const ctlev *L, int64_t k) {   /* chunk key k (128^3 grid) in the shell */
@@ -157,6 +158,7 @@ static void *dec_worker(void *a) {
         uint8_t *b = malloc(cv); const int sh = shell_has(J->L, k);
         if (J->L->zs) atomic_fetch_add(sh ? &J->L->nshell : &J->L->nmain, 1);
         if (!b || z3_read(sh ? J->L->zs : J->L->z, o, n, b, 1)) { free(b); atomic_store(&J->failed, 1); J->out[t] = J->L->zero; continue; }
+        if (J->L->lut) for (size_t v = 0; v < cv; v++) b[v] = J->L->lut[b[v]];
         size_t q = 0; const uint64_t *w = (const uint64_t *)b; while (q < cv / 8 && !w[q]) q++;
         if (q == cv / 8) { free(b); J->out[t] = J->L->zero; } else J->out[t] = b;
     }
@@ -836,7 +838,7 @@ int cmd_ink_ext(int argc, char **argv) {
     if (!mname || !weights) {
         fprintf(stderr, "usage: ufsm ink-ext --model v8in|hecate24|hecate96|reader3|ink9um|reader2|dense9|rectina|trace3b|canon2|studio|tsf|reader4 --weights W[,W2..] --surface TIFXYZ [--surface ..] --ct ROOT KEY --out DIR\n"
                         "         [--reverse] [--stride S] [--px-um U] [--batch B] [--gpu 0] [--threads 16] [--ct-mem 3] [--cache DIR] [--fetch-threads 16] [--native] [--suffix S] [--prefix P]\n"
-                        "         [--ct-local ROOT --local-levels 1,2] [--ct-shell ROOT] [--shell-list FILE [--shell-prev OLD] [--shell-q auto|Q] [--shell-max-gb 100]] [--ct-um 2.399] [--surf-um U] [--no-overlap] [--norm tile|sheet] [--blend official|norm] [--grid-crop c,r,w,h]\n"
+                        "         [--ct-local ROOT --local-levels 1,2] [--ct-shell ROOT] [--ct-lut FILE] [--shell-list FILE [--shell-prev OLD] [--shell-q auto|Q] [--shell-max-gb 100]] [--ct-um 2.399] [--surf-um U] [--no-overlap] [--norm tile|sheet] [--blend official|norm] [--grid-crop c,r,w,h]\n"
                         "         [--ct-tif] [--jpeg PATH] [--jpeg-stretch] [--layers DIR [--px-crop x,y,w,h]] [--dump-layers DIR] [--render-only]\n"
                         "         [--shift S] [--zwin a,b,..] [--calib] [--native-only]\n"
                         "       ufsm ink-ext --model M --weights W --raw-in TILES.u8 --raw-out LOGITS.f32 [--batch 2]   (parity: native tiles -> logits)\n"
@@ -980,6 +982,13 @@ int cmd_ink_ext(int argc, char **argv) {
         L->budget = X.ct_mem; L->zero = calloc((size_t)CE * CE * CE, 1); X.nlev = l + 1;
     }
     if (!X.nlev) { fprintf(stderr, "ink-ext: no CT levels under %s %s: %s\n", argv[ci + 1], argv[ci + 2], z3_error()); return 1; }
+    if (iopt(argc, argv, "--ct-lut", nullptr)) {   /* --ct-lut FILE (ufsm ct-lut): 256 values, the CT bytes remapped as decoded */
+        static uint8_t lut[256]; FILE *f = fopen(iopt(argc, argv, "--ct-lut", ""), "r"); int n = 0, v;
+        if (f) { while (n < 256 && fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 255) lut[n++] = (uint8_t)v; fclose(f); }
+        if (n != 256) { fprintf(stderr, "ink-ext: --ct-lut %s: needs 256 values 0..255\n", iopt(argc, argv, "--ct-lut", "")); return 2; }
+        lut[0] = 0; for (int l = 0; l < X.nlev; l++) X.lev[l].lut = lut;
+        fprintf(stderr, "ink-ext: --ct-lut %s: the CT bytes remapped (lut[128] = %d)\n", iopt(argc, argv, "--ct-lut", ""), lut[128]);
+    }
     const char *shroot = iopt(argc, argv, "--ct-shell", nullptr);
     if (shroot) {   /* --ct-shell ROOT: ROOT/KEY/<L> (a latvol --boxes copy of level L) and ROOT/KEY/shell.boxes (its boxes, ink-ext --shell-list) */
         char bp[1400], er[1600] = ""; snprintf(bp, sizeof bp, "%s/%s/shell.boxes", shroot, argv[ci + 2]);

@@ -155,6 +155,14 @@ head's voxels (src/nn_inkpu.cu); the default stays BCE.
   - The flag stays opt-in. The centreline-only label arm (3-px spines as P) was not run, because the full-mask arm was not positive.
   - Logs: /vesuvius/ufsm/inklabelfix/abpu/ (tags ilf-pu-s{3,4}-{A,P}).
 
+**Scroll-balanced sampling (ink-dg #3, 2026-11-29): not adopted.**
+- Setup: sources-DEV2h-bal.json is DEV2h with each of the 32 scrolls' source weights rescaled to one total, 0.103, keeping the
+  proportions inside a scroll. The 15 small atlas scrolls go from 0.007 to 0.103 each.
+- Same binary, recipe and seeds as the brier-nnpu A/B; paired against its controls.
+- Seed 3: 1447 -0.008 +- 0.010, 0841 +0.010 +- 0.013.
+- Seed 4: 1447 -0.017 +- 0.012, 0841 -0.001 +- 0.013.
+- The worst scroll, 1447, loses on both seeds. Script /vesuvius/ufsm/inklabelfix/abbal.sh, tags ilf-bal-s{3,4}-B.
+
 ## try9-conditioned 2.4 um net (train --cond-fields): null, stays opt-in / not adopted (2026-11-29, runs 11-27, condnet)
 
 The test: does w24 (native 2.4 um, 1.5 mm field of view) improve when try9's 9.6 um fit fields (the wide-view sheet count) are fed in as a
