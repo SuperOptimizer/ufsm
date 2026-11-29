@@ -141,6 +141,7 @@ int cmd_tifxyz_map(int argc, char **argv);
 int cmd_tifxyz_orient(int argc, char **argv);
 int cmd_tifxyz_bbox(int argc, char **argv);
 int cmd_tifxyz_crop(int argc, char **argv);
+int cmd_ink_agree(int argc, char **argv);
 int cmd_tifxyz_shards(int argc, char **argv);
 int cmd_png2jpg(int argc, char **argv);
 int cmd_tifxyz_sfc(int argc, char **argv);
@@ -219,6 +220,7 @@ static int usage(void) {
         "  ufsm restore-stats <root> <key> --um U --box ... [--degrade scanner ...]   task restore: calibration statistics of a CT box\n"
         "  ufsm ct-hist <out.txt> <root> <key> z,y,x,n [...]  CT histograms of boxes (targets of train --aug-hist, the hist op)\n"
         "  ufsm ct-lut <out.txt> <ref.txt> <src.txt>  the quantile map of src's CT histogram onto ref's (ink-ext --ct-lut)\n"
+        "  ufsm ink-agree --a MAP --b MAP --like REF --labels OUT --mask OUT   gated two-model pseudo ink labels (self-training)\n"
         "  ufsm fit <fields-dir> [--slab Z] [--out MODEL] [--winding ZARR] [--codes ROOT KEY]   winding fitter (src/fit.h)\n"
         "  ufsm convert-unwrap2 <unwrap.ckpt> <out.ckpt>   a task unwrap checkpoint as task unwrap2 (heads 2-10 -> 0-8, winding mod 4 fresh; no training step)\n"
         "  ufsm repack <in-array-dir> <out-array-dir> <shard> [--threads N]   lossless re-sharding of a z3w uint8 zarr (copies the compressed chunks)\n"
@@ -5307,6 +5309,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "phase-fuse") || !strcmp(cmd, "recto-fuse")) return cmd_fuse(argc, argv);
     if (!strcmp(cmd, "ct-hist")) return cmd_ct_hist(argc, argv);
     if (!strcmp(cmd, "ct-lut")) return cmd_ct_lut(argc, argv);
+    if (!strcmp(cmd, "ink-agree")) return cmd_ink_agree(argc, argv);
     if (!strcmp(cmd, "restore-eval")) return cmd_restore_eval(argc, argv);
     if (!strcmp(cmd, "restore-stats")) return cmd_restore_stats(argc, argv);
     if (!strcmp(cmd, "wrapdist")) return cmd_wrapdist(argc, argv);

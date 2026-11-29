@@ -983,7 +983,8 @@ int cmd_ink_ext(int argc, char **argv) {
     }
     if (!X.nlev) { fprintf(stderr, "ink-ext: no CT levels under %s %s: %s\n", argv[ci + 1], argv[ci + 2], z3_error()); return 1; }
     if (iopt(argc, argv, "--ct-lut", nullptr)) {   /* --ct-lut FILE (ufsm ct-lut): 256 values, the CT bytes remapped as decoded */
-        static uint8_t lut[256]; FILE *f = fopen(iopt(argc, argv, "--ct-lut", ""), "r"); int n = 0, v;
+        static uint8_t lut[256];   /* mgpu: config (set once before the work starts, read-only after) */
+        FILE *f = fopen(iopt(argc, argv, "--ct-lut", ""), "r"); int n = 0, v;
         if (f) { while (n < 256 && fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 255) lut[n++] = (uint8_t)v; fclose(f); }
         if (n != 256) { fprintf(stderr, "ink-ext: --ct-lut %s: needs 256 values 0..255\n", iopt(argc, argv, "--ct-lut", "")); return 2; }
         lut[0] = 0; for (int l = 0; l < X.nlev; l++) X.lev[l].lut = lut;
