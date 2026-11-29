@@ -45,6 +45,10 @@ void dv_glu_il(const void *a, void *g, long long n);   /* g[i] = silu(a[2i]) a[2
 void dv_gelu(void *x, long long n);
 void dv_gelu_add_ln(const void *x, const void *res, const float *w, const float *b, float eps, void *y, long long M, int C);   /* y = LN(gelu(x) + res) */
 void dv_gemm_set(int on);
+void dv_set_attn8(int on);                 /* 1: the attention on the MX-fp8 core (src/lp_attn8.cu; atlas-mini), 0 k_flash48 */
+int dv_gemm_glu(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta);   /* gemm8: SwiGLU of fc1's pairs fused into the quantiser; -1 off */
+void dv_set_gemm8(int on);                 /* 1: the linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; atlas-mini), 0 fp16 */
+void dv_gemm_tune(int on);                  /* time the top cuBLASLt heuristics on each GEMM shape's first call, keep the fastest (default off) */
 void dv_finish(const float *acc, int any, int anx, int CA, int y0, int x0, int nz, int ny, int nx, int c0, int C, int wch, int unit,
                const uint8_t *mask, int dtype, void *out, void *scale, int unit8);
 
@@ -77,6 +81,9 @@ void dv_free(dv_net *n);
 int dv_embed_dim(const dv_net *n);          /* 480 */
 int dv_dense_dims(const dv_net *n, int *nd, int *ni);   /* 64, 32 */
 int dv_patch(const dv_net *n);              /* 8 */
+void dv_set_mx(int bits);
+void dv_set_mx8_stages(int mask);          /* of those, the stages on MX-fp8 (bit s; default 0) */
+void dv_set_mx_stages(int mask);           /* the stem stages dv_set_mx covers (bit s: stage s; default 1, the full-resolution stage) */                  /* 4 / 8: the 32 -> 32 full-resolution conv-stem blocks on MX-fp4 / MX-fp8 (needs nn_init; atlas-mini), 0 xnet fp16 */
 int dv_train_tile(const dv_net *n);         /* the training global crop (192) */
 /* one tile: u8 [T][T][T] on the device, normalised y = (min(x, hi) - center) / scale. Keeps the patch tokens ((T/8)^3 x 480, fp16,
    z y x order), the CNN skips and the FPN grid for dv_net_points. 0 on success. */

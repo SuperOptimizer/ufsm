@@ -208,6 +208,16 @@ extern "C" void nn_cond_mx(void *y, shape5 xs, const void *cd, int K, int gd, in
     lp_cond_mx(cd, xs.n, K, xs.d, xs.h, xs.w, gd, gh, gw, y, xs.c, ISMX4(y) ? 4 : 8);
     KCHECK();
 }
+extern "C" void nn_auxlat_mx(const void *ct16, shape5 xs, const void *rec, const void *aux, const float *bas, const float *gain, int C, void *y) {
+    if (!ISMX(y) || xs.c != 64 || C < 1 || C > 29 || xs.h != xs.w) { fprintf(stderr, "nn_auxlat_mx: a 64-channel MX latent input, C 1..29, square planes\n"); abort(); }
+    lp_auxlat_mx(ct16, g_h16 ? 2 : 1, rec, NN_RAD_REC(4 * xs.d), xs.n, xs.d, xs.h, aux, bas, gain, C, y, ISMX4(y) ? 4 : 8, xs.c);
+    KCHECK();
+}
+extern "C" void nn_auxlat_h16(void *y, shape5 xs, const void *a8, const float *bas, const float *gain, int C) {
+    if (!g_h16 || xs.c != 64 || C < 1 || C > 29) { fprintf(stderr, "nn_auxlat_h16: a 64-channel fp16 latent input, C 1..29\n"); abort(); }
+    lp_auxlat_h16(a8, xs.n, xs.d, xs.h, xs.w, bas, gain, C, y, xs.c);
+    KCHECK();
+}
 extern "C" void nn_cond_h16(void *y, shape5 xs, const void *cd, int K, int gd, int gh, int gw) {
     if (!g_h16 || xs.c != 64 || K < 1 || K > 32) { fprintf(stderr, "nn_cond_h16: a 64-channel fp16 input, 1..32 conditioning planes\n"); abort(); }
     lp_cond_h16(cd, xs.n, K, xs.d, xs.h, xs.w, gd, gh, gw, y, xs.c);

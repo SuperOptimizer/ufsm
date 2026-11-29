@@ -694,7 +694,7 @@ static const char *fopt(int argc, char **argv, const char *name, const char *def
 static double meta_num(const char *m, const char *key, double def) { const char *q = m ? strstr(m, key) : nullptr; if (!q) return def; q += strlen(key); while (*q == ' ' || *q == ':' || *q == '[') q++; return atof(q); }
 
 /* ufsm flatten <wraps-dir> <out-dir> [--wraps a,b,..] [--decim 1] [--iters 30] [--cg 200] [--min-verts 20000] [--out-step S]
-   [--crop rect|none] [--max-aspect A] [--rects N] [--min-cm2 5] [--fill-holes 5000] [--max-edge 3] [--threads 16] [--sfc ERR] [--quiet 1]
+   [--crop rect|none] [--max-aspect A] [--rects N] [--min-cm2 5] [--fill-holes 5000] [--max-edge 3] [--threads 16] [--sfc ERR] [--quiet 1] [--all-components 0]
    Every tifxyz wrap of <wraps-dir> (directories or .sfc) SLIM-flattened (src/flatten.h), resampled on a regular isometric uv grid of
    pitch --out-step native voxels (default: the input's step) and written as <out-dir>/<wrap> (tifxyz: x / y / z, meta.json, plus gu.tif /
    gv.tif = the source grid column / row of each vertex, for ufsm flatten-warp), cropped (--crop rect, default) to the largest fully valid
@@ -706,13 +706,18 @@ static double meta_num(const char *m, const char *key, double def) { const char 
    written as <out-dir>/<wrap>_r0, _r1, .. (N = 1: <out-dir>/<wrap>). --crop none: the whole flat grid is written (<out-dir>/<wrap>,
    invalid vertices z = -1, "= A cm2" = its valid area) and the rectangles go to <out-dir>/<wrap>/rects.tsv (rect x y w h cm2 aniso_p50,
    index boxes on that grid) and as lines "<wrap>_r<i>: rect x,y wxh = A cm2" + "<wrap>_r<i> output grid ..": re-cropping never
-   needs a re-flatten. */
+   needs a re-flatten.
+   --all-components 1 (2026-11-28, PHerc1299 u2): every connected piece of the grid mesh is flattened (each from its own grid-map
+   start, so the pieces keep their grid places and do not overlap), not only the largest. Wrap grids split at the theta cut and at
+   over-long column edges (flattened / folded scrolls: r(theta) jumps); on 1299 the largest piece held 9-48 % of a wrap's vertices
+   (34 % overall), which left the left lobe and the far side of the seam without renders. Default 0 (unchanged). */
 int cmd_flatten(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: ufsm flatten <wraps-dir> <out-dir> [--wraps a,b,..] [--decim 1] [--iters 30] [--cg 200] [--min-verts 20000] [--out-step S] [--crop rect|none] [--max-aspect A] [--rects N] [--min-cm2 5] [--fill-holes 5000] [--max-edge 3] [--threads 16] [--gpu 1] [--sfc ERR] [--quiet 1]\n"); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: ufsm flatten <wraps-dir> <out-dir> [--wraps a,b,..] [--decim 1] [--iters 30] [--cg 200] [--min-verts 20000] [--out-step S] [--crop rect|none] [--max-aspect A] [--rects N] [--min-cm2 5] [--fill-holes 5000] [--max-edge 3] [--threads 16] [--gpu 1] [--sfc ERR] [--quiet 1] [--all-components 0]\n"); return 2; }
     flat_opts o = flat_opts_default();
     o.decim = opt_atoi("--decim", fopt(argc, argv, "--decim", "1")); o.iters = opt_atoi("--iters", fopt(argc, argv, "--iters", "30")); o.cg_iters = opt_atoi("--cg", fopt(argc, argv, "--cg", "200"));
     if (fopt(argc, argv, "--cg-fp32", nullptr)) o.cg_fp32 = opt_atoi("--cg-fp32", fopt(argc, argv, "--cg-fp32", "0"));
     o.min_verts = opt_atoi("--min-verts", fopt(argc, argv, "--min-verts", "20000")); o.max_edge = opt_atof("--max-edge", fopt(argc, argv, "--max-edge", "3")); o.nthreads = ufsm_threads(opt_atoi("--threads", fopt(argc, argv, "--threads", "0")), 16);
+    o.all_components = opt_atoi("--all-components", fopt(argc, argv, "--all-components", "0")) != 0;   /* 1: every connected piece, not the largest (1299 11-28: 34 % kept) */
     o.verbose = !opt_atoi("--quiet", fopt(argc, argv, "--quiet", "0")); o.gpu = opt_atoi("--gpu", fopt(argc, argv, "--gpu", "1"));
     const double ostep_opt = opt_atof("--out-step", fopt(argc, argv, "--out-step", "0")); const int crop = strcmp(fopt(argc, argv, "--crop", "rect"), "none") != 0;
     const char *wl = fopt(argc, argv, "--wraps", nullptr); char *want = nullptr; if (wl) { want = malloc(strlen(wl) + 3); sprintf(want, ",%s,", wl); }

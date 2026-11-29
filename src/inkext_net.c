@@ -26,6 +26,7 @@ const ie_spec ie_specs[IE_NMODELS] = {
     {"canon2", 62, 256, 2.399, 128, 31},  /* canonical_2um r152_3ddec_v2_l5_epoch13 (Lightning .ckpt state_dict; divide 255, no clip) */
     {"studio", 16, 128, 9.362, 64, 7},    /* studio-softloss-20261023-ema (CC BY-NC 4.0 weights): 128 px windows, the central 96 written, Hann stride 64 */
     {"tsf", 26, 64, 7.91, 16, 13},        /* scrollprize TimeSformers (GP / large scroll1, scroll5): 4 x 4 logits per 64 px tile, stride 16, hann */
+    {"reader4", 17, 384, 9.596, 192, 8},  /* Reader V4 (2026-11-28): reader3's spec (its config: patch 17 x 384, robust_mad p1 / p99, overlap 0.5 hann); 508 tensors as V3 */
 };
 int ie_model_kind(const char *name) {
     for (int k = 0; k < IE_NMODELS; k++) if (!strcmp(name, ie_specs[k].name)) return k;

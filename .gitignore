@@ -10,3 +10,4 @@ build-cm*/
 pgo/
 build-pgo*/
 build-portable/
+build-hostfs*/

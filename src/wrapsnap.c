@@ -1,4 +1,4 @@
-/* ufsm wrap-snap <wraps-in> <wraps-out> --axis FILE --axis-um U0 --ct ROOT KEY --ct-um U [--fields DIR] [--target ct|phase|recto|mix]
+/* ufsm wrap-snap <wraps-in> <wraps-out> --axis FILE --axis-um U0 --ct ROOT KEY --ct-um U [--fields DIR] [--target ct|phase|recto|mix|prob]
                   [--range 60] [--margin 0.1] [--sigma 480,240,120] [--tau 40,25,15] [--iters 2] [--min-prom 6] [--first K] [--last K]
                   [--band 64] [--sfc 0.25] [--threads N] [--dry] [--cache DIR] [--dmap DIR [--dmap-gs G]] [--masked-warn 0.02] [--masked-max 0]
    Wraps (ufsm wraps .sfc: rows = z, columns = rays at one angle around the axis, wrap k = the level set W = k) moved ONTO the sheets.
@@ -14,6 +14,12 @@
      >= --min-prom grey levels), phase = the fields' pc = 128 + 127 conf cos(phase) maxima (sheet centres of the network),
      recto = the fields' r (recto probability) maxima, mix = CT ridges weighted by the network's conf cos(phase) there (CT trusted
      where the net agrees it is a sheet centre); up to 3 candidates per vertex, weighted by strength x |normal . ray|;
+   - --target prob --prob ROOT KEY UM [--prob-org z,y,x] [--prob-min 50] [--phase-tol 0.25] [--phase-ref 0] (2026-11-28, user: snap the
+     windings to the sheets' fronts with atlas-mini-h's recto predictions, which overcount a little): the maxima of an external uint8
+     recto probability array (UM its voxel size, --prob-org its origin in its own voxels), strength = the probability. Overcount
+     guard: with --fields, a ridge whose fields phase (atan2(ps, pc), turns) is more than --phase-tol from --phase-ref (the sheet
+     centre) is dropped: extra recto hits in the gaps between sheets never become candidates (phase confidence < 0.2: no gate);
+     among the rest the solve below already takes the ridge nearest the wrap's current offset, weighted by strength;
    - a smooth per-wrap offset field d(row, col) is fitted to the candidates, coarse to fine (--sigma um, one per scale, --iters
      IRLS rounds each): every vertex takes the candidate nearest the current field (gaussian gate --tau um per scale, x
      strength), then d = normalised 3-pass box (~gaussian) filter of the chosen offsets, falling back to the coarser field where
@@ -238,14 +244,15 @@ typedef struct {
     int8_t *ct, *lo, *hi; uint8_t *cs, *obl;   /* per vertex: WSN_K candidate offsets (1/8 voxel) + strengths; interval; |n . ray| x 255 */
     float *band; uint8_t *bv; int b0, bn;      /* the band's rows b0 .. b0 + bn - 1 (xyz, valid) */
     float *rt;                                 /* the band's radius table: rows x WSN_NB (NAN: none) */
-    struct wsn_rs { double ps; long pn, nv, nc, nm; } *rs;   /* per row (one thread per row: deterministic sums): column pitch, counts */
+    struct wsn_rs { double ps; long pn, nv, nc, nm, nph, npk; } *rs;   /* nph / npk: prob ridges rejected by the phase gate / all prob ridges */   /* per row (one thread per row: deterministic sums): column pitch, counts */
 } wsn_wrap;
 typedef struct {
     wsn_wrap *W; int nw; axis *ax; double s0;  /* wrap voxels -> axis (level-0) voxels */
     wsn_vol *ct, *pc, *rv; int target; double R, margin, minprom; int B0, BN; long njobs; _Atomic long next; int mark;
     int dbg;   /* UFSM_WSN_DEBUG (read once: a getenv per vertex was 1.3% of wrap-snap) */
+    wsn_vol *pv, *ps; double pmin, phtol, phref;   /* --target prob: the external recto probability; the fields' ps (phase gate with pc) */
 } wsn_job;
-enum { T_CT, T_PHASE, T_RECTO, T_MIX };
+enum { T_CT, T_PHASE, T_RECTO, T_MIX, T_PROB };
 
 static inline void wsn_axis(const wsn_job *J, double z, double *cy, double *cx) { axis_at(J->ax, z * J->s0, cy, cx); *cy /= J->s0; *cx /= J->s0; }
 static inline const float *wsn_bp(const wsn_wrap *w, int r, int c) { return &w->band[((size_t)(r - w->b0) * w->w + c) * 3]; }   /* x y z */
@@ -297,6 +304,8 @@ static void wsn_row(const wsn_job *J, int wi, int r) {
             if (J->ct) wsn_mark(J->ct, a, b, ae, be);
             if (J->pc) wsn_mark(J->pc, a, b, ae, be);
             if (J->rv) wsn_mark(J->rv, a, b, ae, be);
+            if (J->pv) wsn_mark(J->pv, a, b, ae, be);
+            if (J->ps) wsn_mark(J->ps, a, b, ae, be);
             continue;
         }
         /* the normal (grid differences) and the obliquity |n . u| */
@@ -340,7 +349,7 @@ static void wsn_row(const wsn_job *J, int wi, int r) {
         if (!(thi - tlo >= 0.5) || ob < 0.2) continue;
         /* the evidence profile over [tlo - 1, thi + 1] every 0.5 voxel */
         const double t0 = tlo - 1; int n = (int)floor((thi + 1 - t0) / 0.5) + 1; if (n > ns) n = ns;
-        const wsn_vol *ev = J->target == T_PHASE ? J->pc : J->target == T_RECTO ? J->rv : J->ct;
+        const wsn_vol *ev = J->target == T_PHASE ? J->pc : J->target == T_RECTO ? J->rv : J->target == T_PROB ? J->pv : J->ct;
         for (int s = 0; s < n; s++) {
             const double t = t0 + 0.5 * s, q[3] = {P[0], P[1] + t * u[1], P[2] + t * u[2]};
             prof[s] = wsn_tri(ev, q);   /* (--target mix: the phase at a candidate only, below; it was every sample, half the lookups) */
@@ -357,6 +366,19 @@ static void wsn_row(const wsn_job *J, int wi, int r) {
             double str;
             if (J->target == T_PHASE) { str = (prof[s] - 128) / 127.0; if (str < 0.15) continue; str *= 255; }
             else if (J->target == T_RECTO) { if (prof[s] < 50) continue; str = prof[s]; }
+            else if (J->target == T_PROB) {
+                if (prof[s] < J->pmin) continue;
+                str = prof[s]; w->rs[r].npk++;
+                /* overcount guard: a recto ridge must lie on the papyrus the fields see (phase within --phase-tol turn of --phase-ref,
+                   the sheet centre); ridges in the gaps / between sheets (an extra recto hit) are dropped. Low phase confidence: no gate */
+                if (J->pc && J->ps) {
+                    const double qm[3] = {P[0], P[1] + t * u[1], P[2] + t * u[2]}, pc = wsn_tri(J->pc, qm) - 128, ps = wsn_tri(J->ps, qm) - 128;
+                    if (hypot(pc, ps) >= 0.2 * 127) {
+                        const double d = remainder(atan2(ps, pc) / (2 * M_PI) - J->phref, 1.0);
+                        if (fabs(d) > J->phtol) { w->rs[r].nph++; continue; }
+                    }
+                }
+            }
             else {   /* CT: prominence over the lower of the two flanking minima (each up to the next higher sample) */
                 double lm = prof[s], rm = prof[s];
                 for (int k = s - 1; k >= 0 && prof[k] <= prof[s]; k--) if (prof[k] < lm) lm = prof[k];
@@ -501,15 +523,18 @@ static int wsn_cmp_id(const void *a, const void *b) { const wsn_wrap *x = a, *y 
 static int wsn_list(const char *s, double *v, int max) { int n = 0; char *t = strdup(s), *sv = nullptr; for (char *q = strtok_r(t, ",", &sv); q && n < max; q = strtok_r(nullptr, ",", &sv)) v[n++] = atof(q); free(t); return n; }
 
 int cmd_wrap_snap(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: ufsm wrap-snap <wraps-in> <wraps-out> --axis FILE --axis-um U0 --ct ROOT KEY --ct-um U [--fields DIR] [--target ct|phase|recto|mix]\n"
+    if (argc < 4) { fprintf(stderr, "usage: ufsm wrap-snap <wraps-in> <wraps-out> --axis FILE --axis-um U0 --ct ROOT KEY --ct-um U [--fields DIR] [--target ct|phase|recto|mix|prob]\n"
+                                    "       [--prob ROOT KEY UM [--prob-org z,y,x] [--prob-min 50] [--phase-tol 0.25] [--phase-ref 0]]\n"
                                     "       [--range 60] [--margin 0.1] [--sigma 480,240,120] [--tau 40,25,15] [--iters 2] [--min-prom 6] [--first K] [--last K] [--band 64] [--sfc 0.25] [--threads N] [--dry] [--cache DIR] [--masked-warn 0.02] [--masked-max 0]\n"); return 2; }
     const char *in = argv[2], *out = argv[3], *tg = wsn_opt(argc, argv, "--target", "ct");
-    const int target = !strcmp(tg, "ct") ? T_CT : !strcmp(tg, "phase") ? T_PHASE : !strcmp(tg, "recto") ? T_RECTO : !strcmp(tg, "mix") ? T_MIX : -1;
+    const int target = !strcmp(tg, "ct") ? T_CT : !strcmp(tg, "phase") ? T_PHASE : !strcmp(tg, "recto") ? T_RECTO : !strcmp(tg, "mix") ? T_MIX : !strcmp(tg, "prob") ? T_PROB : -1;
+    const int pi = wsn_idx(argc, argv, "--prob");
+    if (target == T_PROB && (pi < 0 || pi + 3 >= argc || !(atof(argv[pi + 3]) > 0))) { fprintf(stderr, "wrap-snap: --target prob needs --prob ROOT KEY UM (a uint8 recto probability array)\n"); return 2; }
     const int nt = ufsm_threads(opt_atoi("--threads", wsn_opt(argc, argv, "--threads", "0")), 16), dry = wsn_flag(argc, argv, "--dry");
     const double ctum = opt_atof("--ct-um", wsn_opt(argc, argv, "--ct-um", "0")), axum = opt_atof("--axis-um", wsn_opt(argc, argv, "--axis-um", "0")), range_um = opt_atof("--range", wsn_opt(argc, argv, "--range", "60"));
     const char *axp = wsn_opt(argc, argv, "--axis", nullptr), *fd = wsn_opt(argc, argv, "--fields", nullptr), *cache = wsn_opt(argc, argv, "--cache", nullptr);
     const int ci = wsn_idx(argc, argv, "--ct"), BR = opt_atoi("--band", wsn_opt(argc, argv, "--band", "64"));
-    if (target < 0 || !axp || !(axum > 0) || ci < 0 || ci + 2 >= argc || !(ctum > 0) || BR < 1 || !(range_um > 0)) { fprintf(stderr, "wrap-snap: --target ct|phase|recto|mix, --axis FILE --axis-um U0 (its level-0 um), --ct ROOT KEY --ct-um U, --band >= 1, --range > 0\n"); return 2; }
+    if (target < 0 || !axp || !(axum > 0) || ci < 0 || ci + 2 >= argc || !(ctum > 0) || BR < 1 || !(range_um > 0)) { fprintf(stderr, "wrap-snap: --target ct|phase|recto|mix|prob, --axis FILE --axis-um U0 (its level-0 um), --ct ROOT KEY --ct-um U, --band >= 1, --range > 0\n"); return 2; }
     if ((target == T_PHASE || target == T_RECTO || target == T_MIX) && !fd) { fprintf(stderr, "wrap-snap: --target %s needs --fields DIR\n", tg); return 2; }
     wsn_solve S; memset(&S, 0, sizeof S);
     S.nsig = wsn_list(wsn_opt(argc, argv, "--sigma", "480,240,120"), S.sig, 8); const int ntau = wsn_list(wsn_opt(argc, argv, "--tau", "40,25,15"), S.tau, 8);
@@ -552,7 +577,8 @@ int cmd_wrap_snap(int argc, char **argv) {
     }
     const double R = fmin(range_um / wum, 15.0);
     /* the volumes */
-    wsn_vol vct, vpc, vr; memset(&vpc, 0, sizeof vpc); memset(&vr, 0, sizeof vr);
+    wsn_vol vct, vpc, vr, vpv, vps; memset(&vpc, 0, sizeof vpc); memset(&vr, 0, sizeof vr); memset(&vpv, 0, sizeof vpv); memset(&vps, 0, sizeof vps);
+    const double phtol = opt_atof("--phase-tol", wsn_opt(argc, argv, "--phase-tol", "0.25"));   /* >= 0.5: no phase gate */
     { const double o0[3] = {0, 0, 0}; if (wsn_vol_open(&vct, argv[ci + 1], argv[ci + 2], cache, wum / ctum, o0, 0)) { fprintf(stderr, "wrap-snap: CT: %s\n", z3_error()); return 1; } }
     if (fd && target != T_CT) {
         char jp[1400]; snprintf(jp, sizeof jp, "%s/fields.json", fd); FILE *jf = fopen(jp, "rb"); char jb[4096] = {0};
@@ -564,12 +590,23 @@ int cmd_wrap_snap(int argc, char **argv) {
         if (!(fum > 0)) { fprintf(stderr, "wrap-snap: no um in %s\n", jp); return 1; }
         if ((target == T_PHASE || target == T_MIX) && wsn_vol_open(&vpc, fd, "pc", cache, wum / fum, org, 128)) { fprintf(stderr, "wrap-snap: fields pc: %s\n", z3_error()); return 1; }
         if (target == T_RECTO && wsn_vol_open(&vr, fd, "r", cache, wum / fum, org, 0)) { fprintf(stderr, "wrap-snap: fields r: %s (no recto plane?)\n", z3_error()); return 1; }
+        if (target == T_PROB && phtol < 0.5) {
+            if (wsn_vol_open(&vpc, fd, "pc", cache, wum / fum, org, 128) || wsn_vol_open(&vps, fd, "ps", cache, wum / fum, org, 128)) { fprintf(stderr, "wrap-snap: fields pc / ps: %s\n", z3_error()); return 1; }
+        }
+    }
+    if (target == T_PROB) {
+        if (!fd && phtol < 0.5) UFSM_DEFAULTED("wrap-snap: --target prob without --fields: no phase gate (every recto ridge is a candidate)");
+        double po[3] = {0, 0, 0}; const char *pos = wsn_opt(argc, argv, "--prob-org", nullptr);
+        if (pos && sscanf(pos, "%lf,%lf,%lf", po, po + 1, po + 2) != 3) { fprintf(stderr, "wrap-snap: --prob-org z,y,x\n"); return 2; }
+        if (wsn_vol_open(&vpv, argv[pi + 1], argv[pi + 2], cache, wum / atof(argv[pi + 3]), po, 0)) { fprintf(stderr, "wrap-snap: --prob %s %s: %s\n", argv[pi + 1], argv[pi + 2], z3_error()); return 1; }
     }
     if (!dry) { char cmd[1500]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", out); if (system(cmd)) return 1; if (opt_atof("--sfc", wsn_opt(argc, argv, "--sfc", "0.25")) > 0) tifxyz_set_sfc(opt_atof("--sfc", wsn_opt(argc, argv, "--sfc", "0.25"))); }
     tfx_set_threads(nt);
     double t0 = wsn_now(), tdec = 0; int nsel = 0; for (int k = 0; k < nw; k++) nsel += W[k].sel;
     fprintf(stderr, "wrap-snap: %d wraps (%d snapped), %d rows, %.4g um, target %s, range %.1f voxels, bands of %d rows, %d threads\n", nw, nsel, H, wum, tg, R, BR, nt);
     wsn_job J = {W, nw, &ax, wum / axum, &vct, vpc.z ? &vpc : nullptr, vr.z ? &vr : nullptr, target, R, opt_atof("--margin", wsn_opt(argc, argv, "--margin", "0.1")), opt_atof("--min-prom", wsn_opt(argc, argv, "--min-prom", "6")), 0, 0, 0, 0, 0, getenv("UFSM_WSN_DEBUG") != nullptr};
+    J.pv = vpv.z ? &vpv : nullptr; J.ps = vps.z ? &vps : nullptr; J.pmin = opt_atof("--prob-min", wsn_opt(argc, argv, "--prob-min", "50"));
+    J.phtol = phtol; J.phref = opt_atof("--phase-ref", wsn_opt(argc, argv, "--phase-ref", "0"));
     pthread_t th[64]; const int m = nt < 64 ? nt : 64;
     for (int b0 = 0; b0 < H; b0 += BR) {
         J.B0 = b0; J.BN = b0 + BR <= H ? BR : H - b0; J.njobs = (long)nw * J.BN;
@@ -583,17 +620,19 @@ int cmd_wrap_snap(int argc, char **argv) {
         for (int q = 0; q < m; q++) pthread_create(&th[q], nullptr, wsn_rows, &J);
         for (int q = 0; q < m; q++) pthread_join(th[q], nullptr);
         const double td = wsn_now();
-        if (wsn_vol_fill(&vct, nt) || wsn_vol_fill(&vpc, nt) || wsn_vol_fill(&vr, nt)) { fprintf(stderr, "wrap-snap: volume read: %s\n", z3_error()); return 1; }
+        if (wsn_vol_fill(&vct, nt) || wsn_vol_fill(&vpc, nt) || wsn_vol_fill(&vr, nt) || wsn_vol_fill(&vpv, nt) || wsn_vol_fill(&vps, nt)) { fprintf(stderr, "wrap-snap: volume read: %s\n", z3_error()); return 1; }
         tdec += wsn_now() - td;
         J.mark = 0; atomic_store(&J.next, 0);
         for (int q = 0; q < m; q++) pthread_create(&th[q], nullptr, wsn_rows, &J);
         for (int q = 0; q < m; q++) pthread_join(th[q], nullptr);
     }
-    wsn_vol_close(&vct); wsn_vol_close(&vpc); wsn_vol_close(&vr);
-    long nval = 0, ncand = 0, nmask = 0; for (int k = 0; k < nw; k++) { for (int r = 0; W[k].rs && r < W[k].h; r++) { nval += W[k].rs[r].nv; ncand += W[k].rs[r].nc; nmask += W[k].rs[r].nm; } free(W[k].band); free(W[k].bv); free(W[k].rt); W[k].band = nullptr; W[k].bv = nullptr; W[k].rt = nullptr; }
+    wsn_vol_close(&vct); wsn_vol_close(&vpc); wsn_vol_close(&vr); wsn_vol_close(&vpv); wsn_vol_close(&vps);
+    long nval = 0, ncand = 0, nmask = 0, nph = 0, npk = 0;
+    for (int k = 0; k < nw; k++) { for (int r = 0; W[k].rs && r < W[k].h; r++) { nval += W[k].rs[r].nv; ncand += W[k].rs[r].nc; nmask += W[k].rs[r].nm; nph += W[k].rs[r].nph; npk += W[k].rs[r].npk; } free(W[k].band); free(W[k].bv); free(W[k].rt); W[k].band = nullptr; W[k].bv = nullptr; W[k].rt = nullptr; }
     const double t1 = wsn_now();
     fprintf(stderr, "wrap-snap: evidence %.1f s (volume decode %.1f s, %.3f of the %ld chunks' substreams): %ld vertices, %.3f with a candidate, %.4f on masked CT (not moved)\n", t1 - t0, tdec,
             g_wsn_chunks ? g_wsn_sub / (32.0 * g_wsn_chunks) : 0, g_wsn_chunks, nval, nval ? (double)ncand / nval : 0, nval ? (double)nmask / nval : 0);
+    if (target == T_PROB) fprintf(stderr, "wrap-snap: prob ridges %ld in the intervals, %.3f rejected by the phase gate (|phase - %.2f| > %.2f turn)\n", npk, npk ? (double)nph / npk : 0, J.phref, phtol);
     {   /* the CT mask clipping the surface (audit ugeom #1: 1667's -masked store zeroes the outer sheets, 16 % of the published surface;
            0.182 of our wrap vertices sat on masked CT and nothing said so). --masked-warn F (default 0.02): a WARNING line above F;
            --masked-max F (default 0 = off): fail (exit 3) above F, after the warning and before anything is written */

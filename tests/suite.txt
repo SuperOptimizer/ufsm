@@ -15,6 +15,7 @@ test_wind_sampler                              |              |    19 | ./$B/tes
 test_sampbias                                  |              |     5 | ./$B/test_sampbias
 test_crush                                     |              |    17 | ./$B/test_crush
 test_xnet_oom                                  |              |     1 | ./$B/test_xnet_oom
+test_xnet_concat                               | gpu          |     2 | ./$B/test_xnet_concat
 test_vwt_aug                                   |              |     2 | ./$B/test_vwt_aug
 test_zcache                                    |              |    10 | ./$B/test_zcache
 test_scrollaug                                 |              |    10 | ./$B/test_scrollaug
@@ -46,6 +47,7 @@ test_fibhead_train                             | gpu          |    25 | tests/te
 test_slot_planes                               | gpu          |    30 | tests/test_slot_planes.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/slotplanes
 test_idle_release                              |              |     8 | tests/test_idle_release.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/idlerel
 test_scan_norm                                 | gpu          |    14 | tests/test_scan_norm.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/scannorm
+test_train_every0                              | gpu          |    10 | tests/test_train_every0.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/every0
 test_predict_guard                             | gpu          |    20 | tests/test_predict_guard.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/predguard
 test_predict_shell                             | gpu          |    30 | tests/test_predict_shell.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/predshell
 test_parity                                    | gpu          |    30 | tests/test_parity.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/parity
@@ -201,6 +203,7 @@ test_render_stream                             |              |     7 | ./$B/tes
 test_imgops                                    | smoke        |     1 | ./$B/test_imgops
 test_tfx                                       |              |     1 | ./$B/test_tfx
 test_annot                                     |              |     2 | ./$B/test_annot
+test_annotimport                               |              |     1 | ./$B/test_annotimport
 test_atlas                                     |              |     2 | ./$B/test_atlas
 test_sheetcut                                  |              |     1 | ./$B/test_sheetcut
 test_dino_loss                                 | gpu,smoke    |     1 | ./$B/test_dino_loss
@@ -257,6 +260,7 @@ test_lat_sub                                   | gpu          |    40 | tests/te
 test_ink_mil_check                             | gpu          |    90 | ./$B/test_ink_mil_check ./$B/ufsm ./$B/make_wind_fixture
 test_pyports                                   |              |     1 | ./$B/test_pyports
 test_edt                                       | smoke        |     2 | ./$B/test_edt
+test_wrap_spacing                              | smoke        |     1 | ./$B/test_wrap_spacing
 test_volcomp                                   | smoke        |     1 | ./$B/test_volcomp
 test_volcomp_vll                               | smoke        |     1 | ./$B/test_volcomp_vll
 test_z3w_pool                                  | smoke        |     2 | ./$B/test_z3w_pool
@@ -337,6 +341,7 @@ test_ink_ext_inksdk_v8hec                      | gpu,slow     |   140 | python3 
 test_dinovol                                   | gpu,slow     |    86 | python3 tests/test_dinovol.py
 test_dinovol_g256                              | gpu,slow     |    90 | env UFSM_DINOVOL_CKPT_NAME=g256_compass_qknorm_checkpoint_step_781000.pt python3 tests/test_dinovol.py
 test_dinovol_embed                             | gpu,slow     |   591 | python3 tests/test_dinovol_embed.py
+test_atlas_mini                                | gpu          |    60 | python3 tests/test_atlas_mini.py
 test_hercuvit                                  | gpu,slow     |    77 | python3 tests/test_hercuvit.py
 # (test_surfrecto reads its CT window from the dl.ash2txt volcomp mirror unless UFSM_SURFRECTO_CT names a local root: it needs the network)
 test_surfrecto                                 | gpu,slow     |    40 | python3 tests/test_surfrecto.py
@@ -423,6 +428,8 @@ test_faces_gpu                                 | gpu          |    10 | ./$B/tes
 test_render_fill                               | smoke        |    10 | ./$B/test_render_fill
 test_render_absent                             | smoke        |     1 | ./$B/test_render_absent
 test_z3_fetch                                  | smoke        |     2 | tests/test_z3_fetch.sh ./$B/ufsm
+test_get                                       |              |     3 | tests/test_get.sh ./$B/ufsm
+test_z3put_box                                 | smoke        |     2 | tests/test_z3put_box.sh ./$B/ufsm
 test_prefetch_shards                           | smoke        |     3 | tests/test_prefetch_shards.sh ./$B/ufsm
 test_surf_resample                             | smoke        |     7 | ./$B/test_surf_resample ./$B/ufsm
 test_render_known                              | smoke        |     5 | ./$B/test_render_known ./$B/ufsm
@@ -455,11 +462,13 @@ test_fibre_onfly                               | gpu          |    25 | UFSM_OCC
 test_codes_onfly                               | gpu,smoke    |    10 | tests/test_codes_onfly.sh ./$B/ufsm $TMPDIR/codesonfly
 test_codes_grid                                |              |     2 | ./$B/test_codes_grid $TMPDIR/codesgrid
 test_mesh_phase                                | gpu          |     8 | tests/test_mesh_phase.sh ./$B/ufsm ./$B/test_mesh_phase $TMPDIR/meshphase
+test_mesh_recto                                |              |     8 | tests/test_mesh_recto.sh ./$B/ufsm ./$B/test_mesh_recto $TMPDIR/meshrecto
 test_lldec                                     | gpu,smoke    |     3 | ./$B/test_lldec $TMPDIR/lldec
 test_echo                                      | gpu          |    40 | tests/test_echo.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/echo
 test_train_devcheck                            |              |     2 | tests/test_train_devcheck.sh ./$B/ufsm $TMPDIR/devcheck
 test_health                                    | gpu,slow     |    60 | tests/test_health.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/health
 test_lab_early_split                           | gpu          |    40 | tests/test_lab_early_split.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/labearlysplit
+test_lat_xslab                                 | gpu          |    40 | tests/test_lat_xslab.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/latxslab
 test_mcc_compile                               |              |    30 | bash tests/mcc_compile.sh
 # the sanitize group (ops audit #9): compute-sanitizer racecheck (shared-memory hazards) / synccheck (barrier misuse) on small GPU tests
 test_ink_mil~racecheck                         | gpu,slow     |   120 | bash tests/sanitize.sh racecheck ./$B/test_ink_mil
