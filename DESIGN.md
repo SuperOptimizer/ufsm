@@ -85,6 +85,19 @@ The (a) labels sit on the GT verso face more precisely than the ATLAS patches si
 - The twins also help the recto map: +0.051 over the init, +0.020 over P1 (only C23 is -0.003 vs P1).
 - Gate (lead): -1 verso beats the init, P1 and the shift baseline, flip >= 0.05, +1 recto >= init - 0.01, on all 5 boxes. **PASS.**
 
+**Ablation: drop the (b) labels (P1d, 2026-11-29, card 1).** Same recipe, turns and init as rv3, but the twins carry only the (a) same-sheet verso
+faces (verso/labels-a). Best F2, ablation.txt:
+
+| net | boxes | +1 recto | -1 verso | -1 recto | flip | shift |
+|---|---|---|---|---|---|---|
+| rv3 (a + b) | mean of 5 | 0.695 | 0.692 | 0.553 | +0.139 | 0.639 |
+| P1d (a only) | mean of 5 | **0.700** | **0.698** | 0.540 | **+0.158** | 0.642 |
+| rv3 / P1d | 0139 pair | 0.724 / 0.726 | 0.730 / 0.745 | 0.517 / 0.491 | +0.212 / +0.254 | 0.656 / 0.659 |
+
+- P1d's flip per box (HOLD / C2 / C10 / C20 / C23) is +.156 / +.145 / +.138 / +.157 / +.194. It beats rv3 on 4 of 5; HOLD is -0.006.
+- The difference is small (one seed per arm): (b) does not hurt measurably, but it adds nothing, and it is the less precise set (P2 0.59 vs 0.79).
+- Dropped as the default: atlas-verso writes the (b) meshes only with `--b 1` (its rows still measure them), and rv3_mksrc.sh reads verso/labels-a.
+
 **Implementation.** `"radial_sign": -1` acts in the sampler:
 - --gpu-input: bit 2 of the radial record's word 6, and the device builders (lp_mx_cvt.cu rad_full4, rad_voxel) negate the three radial
   channels after their 16-bit rounding.

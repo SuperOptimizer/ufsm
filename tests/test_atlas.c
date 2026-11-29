@@ -302,7 +302,12 @@ static void test_rvscore(const char *tmp) {
     char twp[600], qp[800], vo[700], vs[700]; snprintf(twp, sizeof twp, "%s/two", tmp); write_vol(twp, v_two); snprintf(vo, sizeof vo, "%s/verso", tmp); snprintf(vs, sizeof vs, "%s/verso.txt", tmp);
     { static float Q[W * H]; for (int k = 0; k < W * H; k++) Q[k] = 3; snprintf(qp, sizeof qp, "%s/q.tif", ad); tiffw_write(qp, W, H, 3, Q, 1); }
     char md[700]; snprintf(md, sizeof md, "%s/rv/PHercR", tmp);
-    char *a10[] = {"ufsm", "atlas-verso", ix, "--meshes", md, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "two", "--out", vo, "--tag", "v", "--stats", vs};
+    char vo0[720]; snprintf(vo0, sizeof vo0, "%s0", vo);   /* the default: (a) only */
+    char *a11[] = {"ufsm", "atlas-verso", ix, "--meshes", md, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "two", "--out", vo0, "--tag", "v0"};
+    const int r11 = cmd_atlas_verso((int)(sizeof a11 / sizeof *a11), a11);
+    { char pa[800], pb[800]; snprintf(pa, sizeof pa, "%s/p1-a.tifxyz/x.tif", vo0); snprintf(pb, sizeof pb, "%s/p1-b.tifxyz", vo0);
+      CHECK(r11 == 0 && !access(pa, F_OK) && access(pb, F_OK), "atlas-verso default: rc %d, want p1-a and no p1-b in %s", r11, vo0); }
+    char *a10[] = {"ufsm", "atlas-verso", ix, "--meshes", md, "--ids", ids, "--axis", axf, "--ct", (char *)tmp, "two", "--out", vo, "--b", "1", "--tag", "v", "--stats", vs};
     const int r10 = cmd_atlas_verso((int)(sizeof a10 / sizeof *a10), a10);
     int okv1 = 0, okv2 = 0, okv3 = 0; int w_, h_;
     f = fopen(vs, "r"); while (f && fgets(ln, sizeof ln, f)) { const char *p = strstr(ln, "\tsummary\t"); double a, b, bo; if (p && (p = strstr(ln, "\ta\t")) && sscanf(p, "\ta\t%lf\tb\t%lf\tboth\t%lf", &a, &b, &bo) == 3) okv1 = a > 0.9 && b > 0.9 && bo > 0.9; }

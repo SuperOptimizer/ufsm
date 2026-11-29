@@ -1064,7 +1064,8 @@ int cmd_atlas_face(int argc, char **argv) {
        void for 1 voxel: this sheet's verso face, thickness t in [tmin, tmax];
    (b) across the gap: away from the sheet, at most 1 voxel of papyrus (the face itself), then void to the first void -> material step that
        stays material for 1 voxel: the inner neighbour wrap's verso face, gap g in [gmin, gmax].
-   Clean nodes go into OUT/<id>-a.tifxyz (q.tif = q) and OUT/<id>-b.tifxyz (q.tif = q - 1), -1 elsewhere. Rows: per patch nodes, the (a) /
+   Clean nodes go into OUT/<id>-a.tifxyz (q.tif = q) and, with --b 1 only, OUT/<id>-b.tifxyz (q.tif = q - 1), -1 elsewhere (2026-11-29: the
+   radial-flip twins trained on (a) alone matched or beat (a) + (b) on every gate metric, DESIGN; (b) is still measured in the rows). Rows: per patch nodes, the (a) /
    (b) / both shares, thickness and gap quartiles; a summary with the pooled quartiles (and the both-nodes thickness vs gap correlation). */
 static double au_q(float *v, size_t n, double q) { if (!n) return NAN; qsort(v, n, sizeof *v, au_fcmp); return v[(size_t)(q * (n - 1) + 0.5)]; }
 int cmd_atlas_verso(int argc, char **argv) {
@@ -1072,8 +1073,9 @@ int cmd_atlas_verso(int argc, char **argv) {
     const char *axf = at_opt(argc, argv, "--axis", nullptr), *od = at_opt(argc, argv, "--out", nullptr), *tag = at_opt(argc, argv, "--tag", "-"), *stp = at_opt(argc, argv, "--stats", nullptr);
     const char *cr = nullptr, *ck = nullptr;
     for (int i = 2; i + 2 < argc; i++) if (!strcmp(argv[i], opt_n("--ct"))) { cr = argv[i + 1]; ck = argv[i + 2]; }
-    if (!idx || !md || !idsf || !axf || !cr || !od) { fprintf(stderr, "usage: ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--contrast 12] [--tmin 2 --tmax 16] [--gmin 1 --gmax 24] [--no-q Q] [--tag T] [--stats F]\n"); return 2; }
+    if (!idx || !md || !idsf || !axf || !cr || !od) { fprintf(stderr, "usage: ufsm atlas-verso INDEX.tsv --meshes DIR --ids FILE --axis AXIS.json --ct ROOT KEY --out DIR [--contrast 12] [--tmin 2 --tmax 16] [--gmin 1 --gmax 24] [--no-q Q] [--b 0|1] [--tag T] [--stats F]\n"); return 2; }
     const char *nqs = at_opt(argc, argv, "--no-q", nullptr); const int noq = nqs != nullptr; const double qc = noq ? atof(nqs) : 0;   /* no q.tif: q = Q (scoring only) */
+    const int wb = atoi(at_opt(argc, argv, "--b", "0"));   /* --b 1: also write the (b) meshes (11-29: dropped by default, the a-only twins scored >= a + b) */
     const int iso = atoi(at_opt(argc, argv, "--iso", "64")), cmin = atoi(at_opt(argc, argv, "--contrast", "12"));   /* iso: the profile row only */
     const double tmin = atof(at_opt(argc, argv, "--tmin", "2")), tmax = atof(at_opt(argc, argv, "--tmax", "16")), gmin = atof(at_opt(argc, argv, "--gmin", "1")), gmax = atof(at_opt(argc, argv, "--gmax", "24"));
     if (!(tmax > tmin && gmax > gmin && tmin >= 0 && gmin >= 0)) { fprintf(stderr, "atlas-verso: tmin < tmax, gmin < gmax\n"); return 2; }
@@ -1162,7 +1164,7 @@ int cmd_atlas_verso(int argc, char **argv) {
         }
         char od2[2600], qp[2700], extra[600]; snprintf(extra, sizeof extra, "\"atlas_id\": \"%s\", \"dataset\": \"ATLAS-15k\", \"license\": \"CC BY-NC 4.0\", \"side\": %d", tok[0], (int)side);
         for (int k = 0; k < 2; k++) {
-            if (!(k ? pb : pa)) continue;
+            if (!(k ? pb : pa) || (k && !wb)) continue;   /* (b): only with --b 1 (the 11-29 ablation: a-only twins >= a + b) */
             float **V = k ? B : A; snprintf(od2, sizeof od2, "%s/%s-%c.tifxyz", od, tok[0], k ? 'b' : 'a'); snprintf(qp, sizeof qp, "%s/q.tif", od2);
             if (tifxyz_write_ex(od2, w, h, V[0], V[1], V[2], 2.0, atof(tok[3]), -1, k ? "ufsm atlas-verso (b): the inner neighbour's verso face across the gap" : "ufsm atlas-verso (a): this sheet's verso face", extra)
                 || tiffw_write(qp, w, h, 3, V[3], 1)) { fprintf(stderr, "atlas-verso: cannot write %s\n", od2); rc = 1; }
