@@ -6,6 +6,37 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## try9 loss arms: topo, hard-spot, min-gap on the production latent net, none beats the control (2026-11-28, topoloss)
+
+The w24 arms of 11-27 (section "Wrap-count (topology) loss") were rerun on try9 itself (lead 11-28 14:40, card-0 slot 4d).
+- Setup, the same for every arm: `--init-from` try9cool cooled-33333 with try9's own flags (t9/args.sh), P 640, lr 3e-5 / muon 3e-4, 300-step warm-up, 800 steps (80 updates at accum 10), `UFSM_LAT_FUSE=0`, binary afb19d18.
+- (A) control. (B) `--topo-lambda 1`. (E) hard-spot sampling: the 1667 mf179 map, merged a664f2fa. (D) `--density-min-gap-um 38.4 --density-packed 0`.
+- Scoring: wbench on the 20 clean boxes (4 packed C19 / C21 / C22 / C24 and 16 control), paired per box, 10000 bootstrap draws. "base" = cooled-33333 unchanged, i.e. the fine-tune's own drift.
+
+| arm − A (ids; ids0 / p05x all) | all | packed | control | ids0 all | p05x all |
+|---|---|---|---|---|---|
+| B topo | −0.014 [−0.043, +0.011] | −0.016 | −0.014 | −0.016 | −0.011 |
+| E hard-spot | −0.009 [−0.030, +0.010] | −0.001 | −0.011 | −0.012 | −0.010 |
+| D min-gap | **−0.018 [−0.041, +0.002]** P(arm > A) 0.04 | −0.007 | −0.021 | −0.021 | −0.004 |
+| A − base | −0.002 [−0.015, +0.007] | +0.014 [−0.001, +0.030] | −0.007 | −0.001 | −0.009 |
+
+Phase-near (C10 / C12 / C19 / C2, conf 0, mean of the 4 boxes):
+
+| arm | pred → GT p50 um | GT → pred p50 um | pred sheet voxels (sum) |
+|---|---|---|---|
+| base | 10.75 | 17.09 | 2.07M |
+| A | 12.27 | 18.03 | 2.11M |
+| B | 13.86 | 17.26 | 2.46M |
+| E | 13.58 | 18.54 | 2.26M |
+| D | 13.07 | 19.54 | 2.01M |
+
+Verdicts:
+- B, topo: no gain on try9. Unlike on w24, it adds sheets here, +17 % voxels, and pred → GT gets worse. Packed p05x −0.024 [−0.058, −0.003]. Stays opt-in, off.
+- E, hard-spot: neutral to slightly negative at 80 updates (packed −0.001 with a wide CI). A longer run is the only open question; not worth a slot now.
+- D, min-gap: worst on the control boxes (ids −0.021). Drop it.
+- The 80-update fine-tune itself (A − base) is neutral overall: +0.014 packed, −0.007 control. Nothing here earns a try9 retrain.
+- Files: /vesuvius/ufsm/topoloss/t9 (runs keep last.ckpt only, sc/ holds the stats and pn.tsv).
+
 ## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
 
 User: a RunPod template with our rootfs from microc, working end to end (podink owns the image and the RunPod side). microc
