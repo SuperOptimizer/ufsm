@@ -33,6 +33,8 @@ uint8_t *store_get_url(store *s, const char *url, size_t *len, char **link_next)
 
 long store_last_status(void);
 
+/* GET key whole into f (HTTP only; retries restart the file): bytes written, -2 missing, -1 failed. For responses without a size */
+int64_t store_stream(store *s, const char *key, FILE *f);
 /* ufsm get URL OUT (src/get.c): one object over this HTTP path (or a local path) into a file */
 int cmd_get(int argc, char **argv);
 /* Pace requests on this store to at most rps per second (token bucket shared by all threads); 0 = unlimited.

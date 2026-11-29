@@ -1,7 +1,9 @@
 #!/bin/bash
 # ufsm get URL OUT (2026-11-28, src/get.c: downloads without curl, the hostfs image): over a local range-serving HTTP root, a 70 MB object
 # (two 64 MB ranges) arrives byte for byte, as 2 ranged GETs; a small one in one; a missing one is status 1 with no OUT / OUT.part left;
-# a local path is a copy; no name after the last '/' is a usage error (2).
+# a local path is a copy; no name after the last '/' is a usage error (2). Since 11-29 also responses without a size (GitHub archives):
+# /chunked/ (Transfer-Encoding: chunked, no Content-Length, ranges ignored), /close/ (close-delimited), /flaky/ (chunked, the first GET
+# cut halfway: the retry must restart the file, not append) arrive byte for byte.
 set -u
 U=${1:?ufsm binary}; U=$(readlink -f "$U")
 D=$(mktemp -d /tmp/test_get_XXXXXX); SRV=
@@ -15,9 +17,13 @@ class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def do_HEAD(self): self.serve(False)
-    def do_GET(self): self.serve(True)
+    def do_GET(self):
+        try: self.serve(True)
+        except (ConnectionResetError, BrokenPipeError): pass   # (the client's 1-byte size probe aborts a no-size body)
     def serve(self, body):
         with open(reqf, "a") as f: f.write(self.path + " " + str(self.headers.get("Range")) + "\n")
+        mode = self.path.split("/")[1]
+        if mode in ("chunked", "close", "flaky"): return self.nosize(body, mode)
         p = os.path.normpath(os.path.join(root, self.path.lstrip("/")))
         if not p.startswith(root) or not os.path.isfile(p):
             self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
@@ -33,6 +39,27 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             with open(p, "rb") as f: f.seek(lo); self.wfile.write(f.read(hi - lo + 1))
+    def nosize(self, body, mode):
+        p = os.path.normpath(os.path.join(root, self.path.split("/", 2)[2]))
+        if not p.startswith(root) or not os.path.isfile(p):
+            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+        data = open(p, "rb").read()
+        self.send_response(200); self.send_header("Content-Type", "application/x-gzip")
+        if mode == "close": self.send_header("Connection", "close"); self.close_connection = True
+        else: self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        if not body:
+            if mode != "close": self.wfile.write(b"0\r\n\r\n")
+            return
+        cut = mode == "flaky" and not os.path.exists(reqf + ".cut") and self.headers.get("Range") is None
+        if cut: open(reqf + ".cut", "w").close()
+        step = 1 << 20
+        for i in range(0, len(data), step):
+            if cut and i >= len(data) // 2: self.close_connection = True; return
+            c = data[i:i + step]
+            if mode == "close": self.wfile.write(c)
+            else: self.wfile.write(b"%x\r\n" % len(c) + c + b"\r\n")
+        if mode != "close": self.wfile.write(b"0\r\n\r\n")
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(portf + ".tmp", "w").write(str(s.server_address[1])); os.rename(portf + ".tmp", portf)
 s.serve_forever()
@@ -51,5 +78,14 @@ cmp -s "$D/small" "$D/s/small.txt" || fail "the small object differs"
 [ ! -e "$D/nope" ] && [ ! -e "$D/nope.part" ] || fail "a missing object left a file"
 "$U" get "$D/s/small.txt" "$D/local" --quiet 1 > /dev/null 2>&1 && cmp -s "$D/local" "$D/s/small.txt" || fail "a local path"
 "$U" get "$H/" "$D/x" > /dev/null 2>&1; rc=$?; [ $rc = 2 ] || fail "no object name: status $rc, want 2"
+head -c 5242880 /dev/urandom > "$D/s/d/arch.tgz"
+for m in chunked close flaky; do
+  "$U" get "$H/$m/d/arch.tgz" "$D/$m.tgz" > "$D/g_$m.log" 2>&1 || fail "get $m ($D/g_$m.log)"
+  cmp -s "$D/$m.tgz" "$D/s/d/arch.tgz" || fail "the $m object differs ($(stat -c %s "$D/$m.tgz") bytes)"
+  [ ! -e "$D/$m.tgz.part" ] || fail "$m left OUT.part"
+done
+[ -e "$D/req.log.cut" ] || fail "the flaky server never cut a response"
+"$U" get "$H/chunked/d/nope.tgz" "$D/nope2" > /dev/null 2>&1; rc=$?
+[ $rc = 1 ] && [ ! -e "$D/nope2" ] && [ ! -e "$D/nope2.part" ] || fail "a missing chunked object: status $rc or a file left"
 kill $SRV 2> /dev/null
-rm -rf "$D"; echo "test_get: ok (70 MB in 2 ranges, small, missing = 1, local copy, usage = 2)"
+rm -rf "$D"; echo "test_get: ok (70 MB in 2 ranges, small, missing = 1, local copy, usage = 2; chunked, close-delimited, cut-and-retried streams)"

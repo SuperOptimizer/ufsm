@@ -1,6 +1,7 @@
 // ufsm get URL OUT: one object over store.c's HTTP path into a file, for kits that run where there is no curl (the microc hostfs image:
 // fetchsegs.sh-type downloads). The URL's directory is the store root and its last component the key; the object is read in 64 MB
-// ranges (store_read: retries, rate limits and bearer as every store read) into OUT.part, renamed to OUT when whole. No chunk cache
+// ranges (store_read: retries, rate limits and bearer as every store read) into OUT.part, renamed to OUT when whole; a response with no
+// size (chunked / close-delimited: GitHub archives) is streamed whole instead (store_stream, a retry restarts it). No chunk cache
 // (UFSM_HTTP_CACHE is zarr3's, not touched here). A local path works too (a copy). --bearer TOKEN / UFSM_BEARER: Authorization.
 // Exit 0 done, 1 failed, 2 usage.
 #include "store.h"
@@ -33,6 +34,21 @@ int cmd_get(int argc, char **argv) {
     if (!s) { fprintf(stderr, "get: cannot open %s\n", root); return 1; }
     if (bearer && *bearer) store_set_bearer(s, bearer);
     const int64_t size = store_size(s, key);
+    if (size == -1 && strstr(url, "://")) {   /* (no size: a chunked / close-delimited response, e.g. a GitHub archive: stream it whole) */
+        char part[4200]; snprintf(part, sizeof part, "%s.part", out);
+        FILE *f = fopen(part, "wb");
+        if (!f) { perror(part); store_close(s); return 1; }
+        if (!quiet) fprintf(stderr, "get: %s: no size, streaming the whole response\n", url);
+        const double t0 = now_get();
+        const int64_t n = store_stream(s, key, f);
+        const int bad = fclose(f) != 0;
+        store_close(s);
+        if (n < 0 || bad) { fprintf(stderr, "get: %s: %s (HTTP %ld)\n", url, n == -2 ? "not found" : "streamed read failed", store_last_status()); unlink(part); return 1; }
+        if (rename(part, out) != 0) { perror(out); unlink(part); return 1; }
+        const double dt = now_get() - t0;
+        if (!quiet) fprintf(stderr, "get: %s -> %s: %lld bytes in %.1f s (%.1f MB/s, streamed)\n", url, out, (long long)n, dt, dt > 0 ? (double)n / 1e6 / dt : 0.0);
+        return 0;
+    }
     if (size < 0) { fprintf(stderr, "get: %s: %s (HTTP %ld)\n", url, size == -2 ? "not found" : "cannot read", store_last_status()); store_close(s); return 1; }
     char part[4200]; snprintf(part, sizeof part, "%s.part", out);
     FILE *f = fopen(part, "wb");
