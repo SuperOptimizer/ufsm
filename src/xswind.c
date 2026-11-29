@@ -13,7 +13,9 @@
    - along: the cell d cells along the in-plane sheet tangent: |dW| < 0.5 turn (one sheet keeps its integer; the share that does);
    - across: one local sheet spacing along the normal: |dW| in [0.5, 1.5] (one sheet further; orientation-free);
    - phase: |wrap(W - phi - g)| < 0.25 with g the confidence-weighted circular mean offset (W's sub-turn agrees with the net's phase);
-   - cons: all three at once: the share of the cross-section with a consistent winding number.
+   - cons: all three at once: the share of the cross-section with a consistent winding number;
+   - faceA / faceB: turns counted from the axis out across each face of the flattened cross-section (rays along the papyrus' minor
+     axis, median of 9 offsets along the long axis); every turn crosses both faces, so they should agree.
    Differences of W are taken as differences of U = W + dir theta / 2 pi minus the wrapped theta difference, so the atan2 seam's
    integer jump is not counted as an inconsistency. --out PREFIX writes PREFIX_<method>.tif (float32 W, NaN off papyrus) and
    PREFIX_<method>_ok.tif (uint8: 0 off papyrus, 1 inconsistent, 2 consistent). */
@@ -176,6 +178,37 @@ static xw_met xw_score(const xw_slice *S, const float *U, int d, int step, uint8
     return M;
 }
 
+/* the two faces of a flattened cross-section: rays from points of the long axis through the axis cell (offsets -L/4 .. L/4) along +-
+   the minor axis of the papyrus (PCA), W's change summed cell to cell (seam-free) until the ray leaves the papyrus for good. Each turn
+   crosses both faces, so the two counts should agree; their median difference is the face mismatch */
+static void xw_faces(const xw_slice *S, const float *U, double *ca, double *cb) {
+    double my = 0, mx = 0, syy = 0, sxx = 0, sxy = 0; size_t n = 0;
+    for (int y = 0; y < S->H; y += 2) for (int x = 0; x < S->W; x += 2) if (S->m[(size_t)y * S->W + x]) { my += y; mx += x; n++; }
+    if (!n) { *ca = *cb = NAN; return; } my /= n; mx /= n;
+    for (int y = 0; y < S->H; y += 2) for (int x = 0; x < S->W; x += 2) if (S->m[(size_t)y * S->W + x]) { syy += (y - my) * (y - my); sxx += (x - mx) * (x - mx); sxy += (y - my) * (x - mx); }
+    const double th = 0.5 * atan2(2 * sxy, sxx - syy), ly = sin(th), lx = cos(th), Lh = 2 * sqrt((sxx * cos(th) * cos(th) + 2 * sxy * sin(th) * cos(th) + syy * sin(th) * sin(th)) / n);   /* long axis, ~ its half length */
+    const double ay = S->cy / S->h - 0.5, ax = S->cx / S->h - 0.5; double va[9], vb[9]; int nv = 0;
+    for (int k = -4; k <= 4; k++) {
+        const double oy = ay + ly * Lh * 0.5 * k / 4, ox = ax + lx * Lh * 0.5 * k / 4; double c[2] = {0, 0}; int okr = 1;
+        for (int sgn = 0; sgn < 2; sgn++) {
+            const double dy = (sgn ? -1 : 1) * lx, dx = (sgn ? 1 : -1) * ly;   /* the minor axis, both ways */
+            int pi = -1, py = 0, px = 0, out = 0; double sum = 0;
+            for (double t = 0; t < S->H + S->W; t += 0.5) {
+                const int y = (int)lround(oy + t * dy), x = (int)lround(ox + t * dx); if (y < 0 || x < 0 || y >= S->H || x >= S->W) break;
+                const size_t i = (size_t)y * S->W + x;
+                if (!S->m[i] || !(U[i] == U[i])) { if (++out > 40) break; continue; }
+                out = 0; if (pi >= 0 && (size_t)pi != i) sum += xw_dW(S, U, (size_t)pi, i, py, px, y, x);
+                pi = (int)i; py = y; px = x;
+            }
+            c[sgn] = fabs(sum); if (pi < 0) okr = 0;
+        }
+        if (okr) { va[nv] = c[0]; vb[nv] = c[1]; nv++; }
+    }
+    if (!nv) { *ca = *cb = NAN; return; }
+    for (int a = 1; a < nv; a++) for (int b = a; b > 0 && va[b] < va[b - 1]; b--) { const double t = va[b]; va[b] = va[b - 1]; va[b - 1] = t; }
+    for (int a = 1; a < nv; a++) for (int b = a; b > 0 && vb[b] < vb[b - 1]; b--) { const double t = vb[b]; vb[b] = vb[b - 1]; vb[b - 1] = t; }
+    *ca = va[nv / 2]; *cb = vb[nv / 2];
+}
 int cmd_xs_wind(int argc, char **argv) {
     if (argc < 3 || !*xw_opt(argc, argv, "--z", "")) { fprintf(stderr, "usage: ufsm xs-wind <fields> [model] --z Z (native, box-local) [--out PREFIX] [--wthr 64] [--d 4] [--step 2] [--dir D]\n"); return 2; }
     const char *fd = argv[2], *md = argc > 3 && argv[3][0] != '-' ? argv[3] : nullptr, *outp = xw_opt(argc, argv, "--out", "");
@@ -212,11 +245,12 @@ int cmd_xs_wind(int argc, char **argv) {
     }
     for (int k = 0; k < 2; k++) if (Um[k]) { Um[k + 2] = malloc(n * 4); xw_snap(&S, Um[k], Um[k + 2]); }
     Um[5] = malloc(n * 4); xw_snap(&S, Um[4], Um[5]);
-    printf("method\tcells\talong\tacross\tphase\tcons\n");
+    printf("method\tcells\talong\tacross\tphase\tcons\tfaceA\tfaceB\n");
     for (int k = 0; k < 6; k++) {
         if (!Um[k]) continue;
         uint8_t *ok = *outp ? calloc(n, 1) : nullptr; const xw_met M = xw_score(&S, Um[k], d, step, ok);
-        printf("%s\t%.0f\t%.4f\t%.4f\t%.4f\t%.4f\n", nm[k], M.n, M.na ? M.along / M.na : 0, M.nc ? M.across / M.nc : 0, M.np ? M.phase / M.np : 0, M.n ? M.cons / M.n : 0);
+        double fa = NAN, fb = NAN; if (!(k == 2 || k == 3 || k == 5)) xw_faces(&S, Um[k], &fa, &fb);   /* (snapped W: NaN where the phase is weak, no face sums) */
+        printf("%s\t%.0f\t%.4f\t%.4f\t%.4f\t%.4f\t%.1f\t%.1f\n", nm[k], M.n, M.na ? M.along / M.na : 0, M.nc ? M.across / M.nc : 0, M.np ? M.phase / M.np : 0, M.n ? M.cons / M.n : 0, fa, fb);
         if (*outp) {
             char p[1024]; float *Wv = malloc(n * 4);
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const size_t i = (size_t)y * W + x; Wv[i] = S.m[i] ? (float)(Um[k][i] - dir * xw_th(&S, y, x) / (2 * M_PI)) : NAN; }

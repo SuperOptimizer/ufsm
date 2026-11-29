@@ -6,6 +6,52 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Flattened cross-sections: ufsm xs-wind (slice winding consistency, face counts) and count-field --orient psi (opt-in; worse on the 1299 3-D ref) (2026-11-28, branch xswind-20261128, globwind)
+
+Lead (user's 1299 job, stopped 18:35 when the user dropped the 1299 unwrap): sheet-following coordinates and a seam that crosses the sheets
+for warped / flattened scrolls. PHerc1299 u2m fields (9.6 um, h 2), z(l2) 3072 / 8448.
+
+- **`ufsm xs-wind FIELDS [MODEL] --z Z [--out P]`** (src/xswind.c) scores one axial slice's W for a model and for the slice's own 2-D
+  least-squares count (s2d), over the papyrus cells. All metrics are gauge-free and seam-free:
+  - along: |dW| < 0.5 turn 4 cells along the in-plane tangent;
+  - across: |dW| in [0.5, 1.5] one local spacing along the normal;
+  - phase: W's sub-turn against the net's phase;
+  - snapped: the same tests on W snapped to the phase (the unroll's integers);
+  - faces: turns counted from the axis out across each face of the flattened section (rays along the papyrus' minor axis, the
+    median of 9). Each turn crosses both faces, so the two counts should agree.
+- **The seam doesn't matter to a least-squares count.** Different multivalued angles (atan2, a minimum-crossing seam, a harmonic
+  angle) differ by a single-valued function, which the solve absorbs. Only the straight-ray consumers (wraps, the flood) care.
+  No seam code was built.
+- **Orientation does matter.** count-field points each normal away from the axis and ramps its weight by |n . r|. Where the radial
+  direction runs along the sheets (the axis sits at the start of 1299's straight edge), whole regions lose their count weight.
+  `xs_psi` (src/xspsi.c) is Laplace on the slice's cross-section, 0 on a core disk, 1 outside. Orienting the normals along grad
+  psi flips 8 % of them against the radial ones.
+
+| z(l2) | W from | across | snapped consistency | faces A / B (turns) |
+|---|---|---|---|---|
+| 3072 | ref-cf (3-D, radial, dir -1) | 0.912 | 0.692 | 43.7 / 22.1 |
+| 3072 | slice count, radial | 0.945 | 0.657 | 43.3 / 41.4 |
+| 3072 | slice count, psi | 0.980 | 0.705 | 41.8 / 40.6 |
+| 3072 | ref, `--orient psi` (3-D, same flags) | 0.766 | 0.590 | 32.8 / 24.4 |
+| 8448 | ref-cf | 0.913 | 0.673 | 58.7 / 43.4 |
+| 8448 | slice count, radial | 0.950 | 0.647 | 61.6 / 43.6 |
+| 8448 | slice count, psi | 0.980 | 0.721 | 59.0 / 49.8 |
+| 8448 | ref, `--orient psi` | 0.275 | 0.312 | 21.9 / 17.7 |
+
+- **The 3-D ref's 30-turn face mismatch is not in the slice's own count:** 43.7 / 22.1 against 43.3 / 41.4 on the same fields at
+  z 3072 (unroll had seen 26 -> 65 vs 36 -> 95 along its rays). It comes from the 3-D solve: its weights, the z coupling, or the
+  mf / wide-phase terms. It was not isolated before the stop.
+- **`count-field --orient psi`** (opt-in; pass 1 pools on the CPU, DEFAULTED when the GPU was asked; refuses --pool-cache) applies
+  the psi orientation per slice in the 3-D ref. It made the 1299 ref **worse**:
+  - across 0.91 -> 0.77 / 0.27, faces unbalanced lower;
+  - closing error mean 1.38 turns, 69 % of loops > 0.25;
+  - 54 min on 6 CPU threads, 12.7 GB.
+  The per-slice psi from a small core disk around a 5.6 mm-off axis likely flips orientation between z rows. Untested: axisfind's
+  core polyline (umb_core_poly_at) as psi's core. Not for use as it stands.
+- test_countfield flat_orient is a guard: a flattened spiral (squash 0.2, axis off-centre). Radial and psi both count it right
+  (0.000 / 0.000 > 0.5 turn off), because an affine squash never flips n . r. The real gain or loss shows only on folded sections.
+- Data: /vesuvius/ufsm/globwind/{xs,psi} (tsv per slice and ref, ref.log, W / ok tifs, w8_8448_radial_vs_psi.png).
+
 ## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
 
 Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
