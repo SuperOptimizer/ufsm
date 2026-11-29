@@ -6,6 +6,48 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Phase hole fill along the normal before the fitter: null, NOT adopted; `ufsm field-fill` kept opt-in (2026-11-29, branch holefill-20261129, research ledger #10)
+
+The idea, from Kaggle-style post-processing: fill the fit fields' low-confidence phase cells from confident cells along the sheet normal.
+The fitter's unwrapping then sees fewer holes.
+
+**`ufsm field-fill IN OUT`** (src/fieldsfill.c) works on zarr fields. It writes pc / ps, links the other planes and copies fields.json.
+- **Which cells.** Every material cell whose phase confidence |z| is below `--conf`.
+- **The walk.** Along ±n (the principal eigenvector of t0..t5), up to min(`--reach` × spacing, `--reach-max` 16) cells. It stops at the
+  first confident cell on each side.
+- **The sign.** The phase advances 1 / s turns per cell along n, but the normal does not give the direction. The sign comes from the
+  phase derivative at the two hits.
+- **Rejection.** If the residual of the two sides' unwrapped difference is more than `--tol` 0.25 turn, the cell is left as it is: the
+  two sides disagree on the turn count (a merge or a slip).
+- **Filled confidence.** `--fill-scale` × the smaller of the two sides' confidences. `--one-sided 1` also extrapolates from one side.
+- **Test.** test_fieldsfill: a planar field with a hole slab gets the true phase back (max error 0.018 turn). The hole beyond a
+  0.4-turn slip stays empty.
+
+**Eval.**
+- **Setup.**
+  - Fields: try9 kept fields (wbench bl-t9), the 20 clean boxes (bt20).
+  - Fits: REFSNAP-style CPU fits, i.e. count-field `--cf-robust 8 --cf-robust-delta 0.02` (L2 model-only), then fit `--ref-snap 1`.
+  - Binary: one for every arm, paired per box. The base reproduces the earlier rob02 rows (C19 0.7125).
+- **What the fill reached.** On average 25 % of the low-confidence cells got filled at conf 0.3, 20 % at 0.5. Most low-confidence
+  cells have no confident cell within one spacing along the normal. A share of the rest was rejected because the two sides disagreed
+  on the turn count.
+
+A − base [95 % CI]:
+
+| arm | all ids | all p05x | packed ids (4) | packed p05x | 1667 ids (16) | P4 ids (4) |
+|---|---|---|---|---|---|---|
+| fill, conf 0.3 | -0.0001 [-0.0025, +0.0024] | +0.0007 [-0.0014, +0.0026] | -0.0064 [-0.0127, -0.0001] | -0.0037 [-0.0102, +0.0004] | -0.0006 [-0.0036, +0.0023] | +0.0022 [-0.0007, +0.0051] |
+| fill, conf 0.5 | +0.0010 [-0.0013, +0.0037] | -0.0005 [-0.0022, +0.0010] | -0.0031 [-0.0079, +0.0016] | -0.0046 [-0.0094, -0.0001] | -0.0001 [-0.0023, +0.0024] | +0.0054 [-0.0010, +0.0153] |
+
+**Verdict.**
+- Null on all 20 boxes at both thresholds, and slightly worse on the packed boxes (the conf-0.3 ids CI and the conf-0.5 p05x CI lie
+  entirely below 0).
+- P4 leans positive, but inside its CI (4 boxes).
+- Why: the fitter already spans low-confidence cells with its smoothness lattice and its gradient stages. A fill along the normal adds
+  no evidence. Where sheets touch, it copies a neighbour's turn across the contact, which is the failure the packed boxes measure.
+- **Not adopted.** field-fill stays an opt-in field-prep command.
+- Scripts and rows: /vesuvius/ufsm/mergeflag/holefill (hf.sh, run.sh, stats.sh, res/*.tsv).
+
 ## spiral-diffeo: the winding as an ideal spiral pulled back through a radial diffeomorphism; REJECTED as a refinement, kept opt-in (2026-11-27, branch diffeo-20261127, diffeo)
 
 Idea (lead / user): a smooth invertible map of each box onto an ideal spiral cannot create, merge or split sheets, so it should reject
