@@ -70,7 +70,9 @@ CK=${CK:-/vesuvius/ufsm/podready/pod/ckpt/wind96-wk1-best.ckpt}; INKCK=${INKCK:-
 #  host there: 256 CPUs / 755 GB on a ~62 CPU / 200 GB pod; mini audit podscripts #7)
 cgmax() { local f=/sys/fs/cgroup/$1; [ -r $f ] && [ "$(cut -d' ' -f1 $f)" != max ] && cat $f; }
 ncpu() { local n; n=$($U sysinfo --ncpu 2> /dev/null) && [ "$n" -gt 0 ] 2> /dev/null && { echo $n; return; }
-         n=$(cgmax cpu.max) && { echo $n | awk '{print int($1 / $2) > 0 ? int($1 / $2) : 1}'; return; }; nproc; }
+         n=$(cgmax cpu.max) && { echo $n | awk '{print int($1 / $2) > 0 ? int($1 / $2) : 1}'; return; }
+         n=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2> /dev/null) && [ "$n" -gt 0 ] 2> /dev/null &&   # (v1)
+           { echo "$n $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)" | awk '{print int($1 / $2) > 0 ? int($1 / $2) : 1}'; return; }; nproc; }
 availgb() { local g; g=$($U sysinfo --avail-gb 2> /dev/null) && [ "$g" -ge 0 ] 2> /dev/null && { echo $g; return; }
             g=$(cgmax memory.max) && { awk -v m=$g '/^anon |^shmem / {u += $2} END {print int((m - u) / 1073741824)}' /sys/fs/cgroup/memory.stat; return; }
             awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo; }

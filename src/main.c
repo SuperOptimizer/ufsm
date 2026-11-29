@@ -142,6 +142,7 @@ int cmd_tifxyz_map(int argc, char **argv);
 int cmd_tifxyz_orient(int argc, char **argv);
 int cmd_tifxyz_bbox(int argc, char **argv);
 int cmd_tifxyz_crop(int argc, char **argv);
+int cmd_ink_agree(int argc, char **argv);
 int cmd_tifxyz_shards(int argc, char **argv);
 int cmd_png2jpg(int argc, char **argv);
 int cmd_tifxyz_sfc(int argc, char **argv);
@@ -219,6 +220,8 @@ static int usage(void) {
         "  ufsm restore-eval <ckpt> <clean.npy>... [--family pyramid]   task restore: PSNR on clean crops degraded by one recipe\n"
         "  ufsm restore-stats <root> <key> --um U --box ... [--degrade scanner ...]   task restore: calibration statistics of a CT box\n"
         "  ufsm ct-hist <out.txt> <root> <key> z,y,x,n [...]  CT histograms of boxes (targets of train --aug-hist, the hist op)\n"
+        "  ufsm ct-lut <out.txt> <ref.txt> <src.txt>  the quantile map of src's CT histogram onto ref's (ink-ext --ct-lut)\n"
+        "  ufsm ink-agree --a MAP --b MAP --like REF --labels OUT --mask OUT   gated two-model pseudo ink labels (self-training)\n"
         "  ufsm fit <fields-dir> [--slab Z] [--out MODEL] [--winding ZARR] [--codes ROOT KEY]   winding fitter (src/fit.h)\n"
         "  ufsm convert-unwrap2 <unwrap.ckpt> <out.ckpt>   a task unwrap checkpoint as task unwrap2 (heads 2-10 -> 0-8, winding mod 4 fresh; no training step)\n"
         "  ufsm repack <in-array-dir> <out-array-dir> <shard> [--threads N]   lossless re-sharding of a z3w uint8 zarr (copies the compressed chunks)\n"
@@ -2784,6 +2787,33 @@ static int cmd_ct_hist(int argc, char **argv) {
     fprintf(stderr, "ct-hist: %d histograms written to %s\n", nw, argv[2]);
     return nw ? 0 : 1;
 }
+/* ufsm ct-lut <out.txt> <ref.txt> <src.txt>: the quantile map of the material values (1 .. 255; 0 = masked air stays 0) of the summed
+   src histogram lines onto the summed ref lines (ct-hist files): lut[v] = the ref value whose CDF midpoint is nearest src's at v. One line
+   of 256 values, read by ink-ext --ct-lut (inference-only histogram standardisation; DESIGN 2026-11-29). */
+static int read_hist_sum(const char *fn, double h[256]) {
+    FILE *f = fopen(fn, "r"); if (!f) return -1;
+    for (int k = 0; k < 256; k++) h[k] = 0;
+    int n = 0; double v; while (fscanf(f, "%lf", &v) == 1) { h[n % 256] += v; n++; }
+    fclose(f); return n && n % 256 == 0 ? n / 256 : -1;
+}
+static int cmd_ct_lut(int argc, char **argv) {
+    if (argc < 5) { fprintf(stderr, "usage: ufsm ct-lut <out.txt> <ref.txt> <src.txt>   (ct-hist files: lines of 256 counts, summed)\n"); return 2; }
+    double r[256], q[256], cr[256], cq[256];
+    const int nr = read_hist_sum(argv[3], r), nq = read_hist_sum(argv[4], q);
+    if (nr < 1 || nq < 1) { fprintf(stderr, "ct-lut: %s / %s: not ct-hist files (lines of 256 counts)\n", argv[3], argv[4]); return 1; }
+    double tr = 0, tq = 0; for (int k = 1; k < 256; k++) { tr += r[k]; tq += q[k]; }
+    if (!(tr > 0) || !(tq > 0)) { fprintf(stderr, "ct-lut: no material counts\n"); return 1; }
+    double ar = 0, aq = 0; for (int k = 1; k < 256; k++) { cr[k] = (ar + r[k] / 2) / tr; ar += r[k]; cq[k] = (aq + q[k] / 2) / tq; aq += q[k]; }
+    FILE *f = fopen(argv[2], "w"); if (!f) { fprintf(stderr, "ct-lut: cannot write %s\n", argv[2]); return 1; }
+    fprintf(f, "0");
+    for (int v = 1; v < 256; v++) {
+        int best = 1; double bd = 2; for (int u = 1; u < 256; u++) if (r[u] > 0 && fabs(cr[u] - cq[v]) < bd) { bd = fabs(cr[u] - cq[v]); best = u; }
+        fprintf(f, " %d", best);
+    }
+    fprintf(f, "\n"); fclose(f);
+    fprintf(stderr, "ct-lut: %d ref / %d src histogram lines -> %s\n", nr, nq, argv[2]);
+    return 0;
+}
 /* cmd_downsample's pooling of one source slab (n[0] rows, even, from output row 0 of dst): output rows split over threads; phase
    mode with cos / sin tables (the same doubles as cos / sin of each code) */
 static double g_ds_cs[PHASE_PERIOD], g_ds_sn[PHASE_PERIOD];
@@ -5284,6 +5314,8 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "codes-pool2")) return cmd_codes_pool2(argc, argv);
     if (!strcmp(cmd, "phase-fuse") || !strcmp(cmd, "recto-fuse")) return cmd_fuse(argc, argv);
     if (!strcmp(cmd, "ct-hist")) return cmd_ct_hist(argc, argv);
+    if (!strcmp(cmd, "ct-lut")) return cmd_ct_lut(argc, argv);
+    if (!strcmp(cmd, "ink-agree")) return cmd_ink_agree(argc, argv);
     if (!strcmp(cmd, "restore-eval")) return cmd_restore_eval(argc, argv);
     if (!strcmp(cmd, "restore-stats")) return cmd_restore_stats(argc, argv);
     if (!strcmp(cmd, "wrapdist")) return cmd_wrapdist(argc, argv);

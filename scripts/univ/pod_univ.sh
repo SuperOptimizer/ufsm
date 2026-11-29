@@ -17,7 +17,7 @@
 # Env: K, T (threads; default cgroup CPUs - 4), GPUS (0,1), SRCJ (sources, default K/sources-u1-pod.json), DRYP (bench dry-run P list), BENCHP, P (u1: 896), WORKERS / SLOTS (11 / 13 per the desk; raise with RAM).
 set -uo pipefail; K=${K:-/workspace/univ}; D=$(dirname "$(readlink -f "$0")"); ST=${*:-setup kit 1667 sources verify}
 GPUS=${GPUS:-0,1}; mkdir -p $K/runs $K/cache; cd $K
-NC=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))"); [ -r /sys/fs/cgroup/cpu.max ] && read -r q per < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && NC=$((q / per)); T=${T:-$((NC > 8 ? NC - 4 : 4))}
+NC=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))"); [ -r /sys/fs/cgroup/cpu.max ] && read -r q per < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && NC=$((q / per)); [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us) && [ "$q" -gt 0 ] && NC=$((q / $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us))); T=${T:-$((NC > 8 ? NC - 4 : 4))}
 U=$K/ufsm/build/ufsm; UR=$K/ufsm-u1/build/ufsm; [ -f $K/ckpt/u1-commit.txt ] || UR=$U
 say() { echo "== $(date '+%F %T') pod_univ: $*"; }
 # u1run NAME STEPS P BINARY: the u1 recipe (scripts/univ/u1.train.sh + the desk relaunch line's flags; auto-resume from K/runs/NAME/last.ckpt,
