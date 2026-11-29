@@ -338,7 +338,7 @@ test_ink_ext_inksdk_v8hec                      | gpu,slow     |   140 | python3 
 test_dinovol                                   | gpu,slow     |    86 | python3 tests/test_dinovol.py
 test_dinovol_g256                              | gpu,slow     |    90 | env UFSM_DINOVOL_CKPT_NAME=g256_compass_qknorm_checkpoint_step_781000.pt python3 tests/test_dinovol.py
 test_dinovol_embed                             | gpu,slow     |   591 | python3 tests/test_dinovol_embed.py
-test_atlas_mini                                | gpu          |    45 | python3 tests/test_atlas_mini.py
+test_atlas_mini                                | gpu          |    60 | python3 tests/test_atlas_mini.py
 test_hercuvit                                  | gpu,slow     |    77 | python3 tests/test_hercuvit.py
 # (test_surfrecto reads its CT window from the dl.ash2txt volcomp mirror unless UFSM_SURFRECTO_CT names a local root: it needs the network)
 test_surfrecto                                 | gpu,slow     |    40 | python3 tests/test_surfrecto.py

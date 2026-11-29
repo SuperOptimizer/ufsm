@@ -10,7 +10,7 @@ The default MX-fp4 tail + stem (2026-11-28: mean |d| 0.24, gated by F2 on the 7 
 import os, pathlib, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-UFSM = ROOT / "build/ufsm"
+UFSM = pathlib.Path(os.environ.get("UFSM_ATLAS_BIN", str(ROOT / "build/ufsm")))   # UFSM_ATLAS_BIN: another binary (e.g. to show a regression)
 A = pathlib.Path(os.environ.get("UFSM_ATLAS_MINI", "/vesuvius/ufsm/atlas/mini"))
 W = 128
 
@@ -70,7 +70,21 @@ def main():
           f"band voxels {on.mean():.4f}; normal |cos| mean {cos.mean():.6f} min {cos.min():.4f}")
     d4 = np.abs(band_4.astype(np.float64) - band_r); p4 = 1 / (1 + np.exp(-band_4.astype(np.float64)))
     print(f"MX-fp4 default: band logits max |d| {d4.max():.4f}, mean |d| {d4.mean():.5f}; prob mean |d| {np.abs(p4 - pr).mean():.5f}")
-    ok = d.mean() <= 0.02 and d.max() <= 0.5 and np.abs(pc - pr).max() <= 0.03 and cos.mean() >= 0.999 and d4.mean() <= 0.35 and np.abs(p4 - pr).mean() <= 0.02
+    # multi-window determinism (11-28: a stream race in the MX stem made multi-window outputs differ between runs; one window was exact)
+    crop = np.ascontiguousarray(np.fromfile(A / "in/C10.ct.raw", np.uint8).reshape(576, 576, 576)[160:416, 160:416, 160:416])
+    outs = []
+    with tempfile.TemporaryDirectory() as td:
+        cp = pathlib.Path(td) / "crop.u8"; crop.tofile(cp)
+        for k in range(2):
+            op = pathlib.Path(td) / f"o{k}.u8"
+            r = subprocess.run([str(UFSM), "atlas-mini", "--hf", str(A / "hf"), "--raw-in", str(cp), "--shape", "256,256,256", "--raw-out", str(op)],
+                               capture_output=True, text=True, env=dict(os.environ, UFSM_AM_LP="4"))
+            if r.returncode != 0:
+                print(r.stderr.strip()); print("FAIL: ufsm atlas-mini (crop) rc", r.returncode); sys.exit(1)
+            outs.append(op.read_bytes())
+    same = outs[0] == outs[1]
+    print(f"256^3 crop (27 windows, MX-fp4) twice: {'byte-identical' if same else 'DIFFERENT'}")
+    ok = same and d.mean() <= 0.02 and d.max() <= 0.5 and np.abs(pc - pr).max() <= 0.03 and cos.mean() >= 0.999 and d4.mean() <= 0.35 and np.abs(p4 - pr).mean() <= 0.02
     print("PASS" if ok else "FAIL"); sys.exit(0 if ok else 1)
 
 
