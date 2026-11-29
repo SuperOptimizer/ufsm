@@ -709,9 +709,13 @@ static int dn_embed_dim(const unet_cfg *c) { return c->cout == 48 ? 32 : c->cout
    channels, unet_head_feat_z) instead of the head's, and each window z-scored over all its voxels as train's draw() (nn_aug.cu aug_norm_k)
    with the radial channels zero (valid 0: train's ct_only windows) */
 static int g_pf_trunk, g_pf_zwin;   /* mgpu: config (dino-pfeats, one thread) */
+/* dino-pfeats' gather (11-29): the pool cubes of the tile's points read straight from the device tile (K rows of K voxels each), no host copy of
+   the whole box: a 448^3 x 16 B box was a 1.4 GB calloc + d2h + memcpy per tile (pod: 1.9 s per tile at 0.9 cores, ~1.8 h for 3300 tiles) */
+typedef struct { int64_t t[3]; long i; } dnp_key;
+static struct { int on, K; long a, b; const int64_t *lo; const dnp_key *ky; float *feat; } g_pf_g;   /* mgpu: config (dino-pfeats, one thread) */
 static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h, float center, float scale, int nthreads, int ema, const float *axz, float ars) {
     const int D = g_pf_trunk ? unet_cfg_of(u)->widths[0] : dn_embed_dim(unet_cfg_of(u)), CO = g_pf_trunk ? D : unet_cfg_of(u)->cout, in = P - 2 * h; const size_t p3 = (size_t)P * P * P;
-    int8_t *out = calloc((size_t)box[3] * box[4] * box[5] * D, 1);
+    int8_t *out = g_pf_g.on ? malloc(1) : calloc((size_t)box[3] * box[4] * box[5] * D, 1);
     const int cin = unet_cfg_of(u)->cin; float *ayh = malloc((size_t)P * 8), *ayd = nn_malloc((size_t)P * 8);
     uint8_t *cth = malloc(p3), *ctd = nn_malloc(p3); float *x = nn_malloc(p3 * 4 * cin);
     int8_t *td = nn_malloc((size_t)in * in * in * D), *th = malloc((size_t)in * in * in * D);
@@ -754,6 +758,19 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
                 if (g_pf_trunk ? unet_head_feat_z(u, z0, z1, hsl) : unet_head_fwd_z(u, z0, z1, hsl)) { fprintf(stderr, "dino: the slab head is not covered\n"); return nullptr; }
                 dn_tile_out_z(hsl, (size_t)(z1 - z0) * hw, (size_t)z0 * hw, P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
             }
+        }
+        if (g_pf_g.on) {   /* (pfeats: the box is one tile, in = its edge: each point's K x K rows of K voxels) */
+            const int K = g_pf_g.K; int8_t row[64 * 64];
+            if ((size_t)K * D > sizeof row || nz != box[3] || ny != box[4] || nx != box[5]) { fprintf(stderr, "dino-pfeats: gather: pool %d x D %d too large or a split box\n", K, D); return nullptr; }
+            for (long q = g_pf_g.a; q < g_pf_g.b; q++) {
+                const long i = g_pf_g.ky[q].i; float *o = g_pf_g.feat + (size_t)i * D;
+                for (int z = 0; z < K; z++) for (int y = 0; y < K; y++) {
+                    const int64_t lz = g_pf_g.lo[3 * i] + z - box[0], ly = g_pf_g.lo[3 * i + 1] + y - box[1], lx = g_pf_g.lo[3 * i + 2] - box[2];
+                    nn_d2h(row, td + (((size_t)lz * ny + ly) * nx + lx) * D, (size_t)K * D);
+                    for (int x = 0; x < K; x++) for (int k = 0; k < D; k++) o[k] += row[x * D + k] / 127.f;
+                }
+            }
+            continue;
         }
         nn_d2h(th, td, (size_t)nz * ny * nx * D);
         for (int z = 0; z < nz; z++) for (int y = 0; y < ny; y++)
@@ -3134,7 +3151,6 @@ static uint16_t dnp_f2h(float f) {   /* round to nearest even fp16 (finite input
     if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
     return (uint16_t)(s | r);
 }
-typedef struct { int64_t t[3]; long i; } dnp_key;
 static int dnp_cmp(const void *a, const void *b) {
     const dnp_key *x = a, *y = b;
     for (int d = 0; d < 3; d++) if (x->t[d] != y->t[d]) return x->t[d] < y->t[d] ? -1 : 1;
@@ -3178,14 +3194,16 @@ int cmd_dino_pfeats(int argc, char **argv) {
                                                                ky[i].t[d] = lo[3 * i + d] >= 0 ? lo[3 * i + d] / T : -((-lo[3 * i + d] + T - 1) / T); }
                                    ky[i].i = i; }
     qsort(ky, (size_t)n, sizeof *ky, dnp_cmp);
-    float *feat = calloc((size_t)n * D, sizeof(float)); const double t0 = dn_now(); long ntile = 0;
+    float *feat = calloc((size_t)n * D, sizeof(float)); const double t0 = dn_now(); long ntile = 0; const int hostbox = ufsm_env_on("UFSM_PF_HOSTBOX");
     for (long a = 0; a < n;) {
         long b = a; while (b < n && !memcmp(ky[b].t, ky[a].t, sizeof ky[a].t)) b++;
         const int64_t box[6] = {ky[a].t[0] * T - K, ky[a].t[1] * T - K, ky[a].t[2] * T - K, T + 2 * K, T + 2 * K, T + 2 * K};
+        g_pf_g.on = !hostbox; g_pf_g.K = K; g_pf_g.a = a; g_pf_g.b = b; g_pf_g.lo = lo; g_pf_g.ky = ky; g_pf_g.feat = feat;
         int8_t *e = dn_embed_box(u, ct, box, P, h, c, s, nthreads, opt_atoi("--ema", opt(argc, argv, "--ema", "1")), nullptr, 0.001f);
+        g_pf_g.on = 0;
         if (!e) { fprintf(stderr, "dino-pfeats: tile %lld,%lld,%lld failed\n", (long long)box[0], (long long)box[1], (long long)box[2]); return 1; }
         const int64_t W = T + 2 * K;
-        for (long q = a; q < b; q++) {
+        if (hostbox) for (long q = a; q < b; q++) {   /* (UFSM_PF_HOSTBOX=1: the old host-box gather, the same sums: the check of g_pf_g) */
             const long i = ky[q].i; float *o = feat + (size_t)i * D;
             for (int z = 0; z < K; z++) for (int y = 0; y < K; y++) for (int x = 0; x < K; x++) {
                 const int64_t lz = lo[3 * i] + z - box[0], ly = lo[3 * i + 1] + y - box[1], lx = lo[3 * i + 2] + x - box[2];
