@@ -351,6 +351,9 @@ Why fit's output moved:
 - This is an intended optimisation round, and the losses agree within 4e-5, so the pin stays. Under the contraction-pin rule, an
   unexplained output move would have been pinned back.
 - dinovol's C10 difference compared two source trees, not two pins.
+- 2026-11-29: the pin moved to cc4c1f3 (microc main with unrollamp: no auto-unroll when the loop body takes the counter's
+  address). Against cde3b96, 0 of 137 release and 0 of 180 verify PTX texts differ, and so does host code in 0 of 726 objects. The
+  CPU fast tier: 192 PASS, 0 FAIL. The GPU half was not rerun, because the code it runs is unchanged.
 
 ## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
 
