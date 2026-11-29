@@ -12,7 +12,7 @@ Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell")
 @ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
 It is the g256 DINOvol backbone, with its last 4 blocks and final norm fine-tuned, plus a ~2M-parameter 3-D U-Net decoder over three inputs:
 the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmini.c`:
-- **Backbone:** `wl_overlay` (new in wload) puts the released backbone tensors (68, every one replacing a base tensor) over the base
+- **Backbone:** `wl_overlay` (new in wload) puts the released backbone tensors (70: blocks 6-9 and the norm, every one replacing a base tensor) over the base
   safetensors, and dv_load_dict builds it. Compass RoPE per block is converted as before.
 - **Decoder:** xnet fp16 ops (conv, GN8 + SiLU epilogues, ConvTranspose3d, concat). block0's 65-channel input becomes 72 channels: the CT
   rides in an 8-channel unfold whose weights are zero. The band head uses xhead (fp32 logits).
