@@ -253,10 +253,34 @@ static int mhalf_read(const mrecto_ctx *c, z3 *base, const int64_t o[3], const i
         memcpy(M, src, np);
     }
     if (bad) { free(S); free(G); free(C); free(A); free(B); return -1; }
+    /* the candidates: within a cube of radius reach of a recto stamp AND of a verso stamp (running counts along each axis, O(1) a voxel;
+       the march then runs on the few percent of the papyrus near both: the half dry run was sampler-bound at 27 s a window) */
+    for (int w = 0; w < 2; w++) {
+        const uint8_t *src0 = w ? G : S; uint8_t *res = w ? B : A; uint8_t *tmp = malloc(np), *t2 = malloc(np);
+        if (!tmp || !t2) { free(tmp); free(t2); free(S); free(G); free(C); free(A); free(B); return -1; }
+        const uint8_t *src = src0; uint8_t *bufs[3] = {tmp, t2, res};
+        for (int ax = 2, pass = 0; ax >= 0; ax--, pass++) {
+            uint8_t *dst = bufs[pass]; const int64_t L = pn[ax], sa = st[ax];
+            const int64_t na = ax == 0 ? pn[1] : pn[0], nb = ax == 2 ? pn[1] : pn[2];
+            for (int64_t a = 0; a < na; a++) for (int64_t b = 0; b < nb; b++) {
+                const size_t base = ax == 0 ? (size_t)a * pn[2] + b : ax == 1 ? (size_t)a * pn[1] * pn[2] + b : ((size_t)a * pn[1] + b) * pn[2];
+                int cnt = 0;
+                for (int64_t q = 0; q < L && q < c->reach; q++) cnt += src[base + q * sa] != 0;
+                for (int64_t q = 0; q < L; q++) {
+                    if (q + c->reach < L) cnt += src[base + (q + c->reach) * sa] != 0;
+                    if (q - c->reach - 1 >= 0) cnt -= src[base + (q - c->reach - 1) * sa] != 0;
+                    dst[base + q * sa] = cnt > 0;
+                }
+            }
+            src = dst;
+        }
+        free(tmp); free(t2);
+    }
     const double sc = (double)(1 << c->L);   /* (the axis is in level-0 voxels) */
     for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++) {
         const int64_t Z = z + R, Y = y + R, X = x + R; uint8_t v = 255;
-        if (C[((size_t)Z * pn[1] + Y) * pn[2] + X] >= c->iso) {
+        const size_t ic = ((size_t)Z * pn[1] + Y) * pn[2] + X;
+        if (A[ic] && B[ic] && C[ic] >= c->iso) {
             double cy, cx; axis_at(c->ax, (o[0] + z + 0.5) * sc, &cy, &cx); cy = cy / sc - 0.5; cx = cx / sc - 0.5;
             const double dy = o[1] + y - cy, dx = o[2] + x - cx, l = sqrt(dy * dy + dx * dx);
             if (l > 0) {
