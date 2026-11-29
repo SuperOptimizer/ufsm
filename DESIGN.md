@@ -6,7 +6,7 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
-## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 default at 14.6 Mvox/s (step 2a) (2026-11-28, branch atlasmini-20261128, dinovol)
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 ViT default at 16.5 Mvox/s (step 2a-b) (2026-11-28, branch atlasmini-20261128, dinovol)
 
 Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
 @ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
@@ -41,13 +41,20 @@ F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 p
 | fp16 port, blend on the host | 7.8 | 0 |
 | + the blend on the device (CT sliding window, ring accumulator) | 10.4 | 0 (uint8 max abs diff 1 on 251 voxels) |
 | + full-res decoder tail (block0 + refine + band) on MX-fp4 | 13.5 | -0.0013..+0.0017 |
-| + conv-stem full-res blocks on MX-fp4 (**default**, UFSM_AM_LP=4) | 14.6 | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
+| + conv-stem full-res blocks on MX-fp4 (UFSM_AM_LP=4) | 14.6 (14.75 after the 11-28 race fix) | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
+| + ViT linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; SwiGLU fused into fc2's quantiser; **default** with the MX path, UFSM_AM_GEMM8) | 16.5 | 139-5 -0.0012, 139-2 +0.0006, HOLD +0.0008, C2 +0.0022, C10 -0.0019, C20 +0.0007, C23 0 |
 
 How the MX steps work:
 - **The MX path:** the trainer's level-0 kernels via nn_conv3d_fwd_x on MX storage, with the GN statistics in the epilogue and GN + SiLU
   in staging. Fused kernels (src/nn_atlasmini.cu) build the 96-channel MX input from the xnet tensors (u, s, CT; channels 65..95
   zero), apply silu(GN(y) + res) and the band head, and do the stem blocks' channel LayerNorm + residual + ReLU.
 - **MX-fp8** (UFSM_AM_LP=8) is within 0.0003 everywhere but 7 % slower.
+- **MXFP8 GEMMs** (dv_gemm8, src/nn_dinovol.cu): activations quantised per call into cuBLASLt's VEC32_UE8M0 block-scale layout (128-row x
+  4-block tiles), weights once per pointer. bench_fp8lt on the g256 shapes (M 4101): fp16 45-49, MXFP8 74-146 TFLOP/s. sm_120 has no
+  MXFP8 kernel with fp32 output (heuristic status 15), so proj / fc2 write an fp16 product that is added into the fp32 residual stream.
+  The trainer's lp_mx_gemm_ex (64 x 64 tiles, fp32 operands) reaches only 22-38 TFLOP/s on these shapes (bench_mxgemm).
+- **Race (fixed 11-28, ff4601bb):** the stem's nn_zero ran on the nn stream on a fresh xnet-cache block before xnet_sync, so multi-window
+  outputs differed between runs. test_atlas_mini now runs a 27-window crop twice and requires byte-identical output.
 - **One 128^3 window vs fp32 PyTorch:** the MX-fp4 logits are off by mean 0.24 (fp16: 0.0012). The F2 gate is what decides.
 
 Tried, no gain:
