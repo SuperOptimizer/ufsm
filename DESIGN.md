@@ -6,6 +6,42 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
+
+User: a RunPod template with our rootfs from microc, working end to end (podink owns the image and the RunPod side). microc
+39d1452's `make hostfs` now builds natively on the desk (x86-64 Linux). Its rootfs is about 12 MB, and everything in it is
+static and built by mcc: the shell and tools, mcc, our C library, libcurl / zstd / blosc / zlib / libcrypto / jpeg, and the CUDA
+run time. That run time is mcuda's mux: it dlopens the driver's libcuda by its full name, as NVIDIA's container run time mounts
+it, and runs on the CPU when there is no driver.
+
+The new preset:
+- `UFSM_HOSTFS=ROOTFS cmake --preset hostfs` (cmake/hostfs.cmake) builds ufsm with the rootfs's mcc against the rootfs's
+  /usr/linux-x64 and its pkg-config, with -static and -march=x86-64-v3.
+- The result is one 75 MB static binary that runs in the image and on any x86-64 Linux.
+- `hostfs-verify` builds the suite binaries the same way.
+
+What it took (microc side; docs/x64-host-round-20261128.md there):
+- `mcc --hosted` on Linux, mkulibs built with -mno-glibc, a pkg-config that answers CMake.
+- The call-save list of x64.c sorted stably, so the image's mcc rebuilds itself to its own bytes.
+- libc: ftw, posix_spawn, FICLONE, sinpi / cospi declared, and scanf of nan / inf / hex floats. ufsm's own TSV rows carry "nan";
+  test_wraprays and test_atlas read them.
+- mbox: truncate, find -regex, diff -r / -x, du -B.
+
+ufsm side:
+- phase_onfly_open left its context's c1 uninitialised. Under our malloc, test_label_versions crashed with SIGSEGV; glibc's fresh
+  zeroed pages had hidden it. It is now calloc.
+
+| tier (microc 39d1452 rootfs, ufsm master 3c281e7d + this branch) | result |
+|---|---|
+| CPU fast tier, suite-binary tests inside the rootfs (bwrap, the image's sh, no host library) | 140 / 140 PASS |
+| CPU fast tier, python / bash tests (no python in the image) on the host with the same static binaries | 49 PASS, 1 SKIP (test_zarr, as on glibc), test_mgpu_lint FAIL (master's nn_dinovol statics, 8dc45720) |
+| GPU fast tier inside the rootfs on desk card 1 (RTX 5060 Ti), the driver bound in by its full name | 192 / 192 PASS in 9.5 min (MCUDA_VERBOSE: "the GPU run time") |
+| GPU fast tier, python / bash tests on the host, card 1 | 40 / 40 PASS |
+
+Two things in the image's environment matter for runs:
+- The suite exports UFSM_PRED_NO_AXIS=1 and UFSM_STARTUP_TIMES=0. A runner inside the image has to set them too.
+- The JIT cache is $HOME/.cache/mcudahw, so pods should give it a persistent HOME.
+
 ## mcc pin 14f8d76 -> cde3b96: microc main fixes, A/B even, mcc built by mcc writes cc-built mcc's output (2026-11-28, branch mccpin-20261128, mccdecl)
 
 microc main moved 83 commits (cba6278) and five fix rounds went in on top (microc docs/x64-host-round-20261128.md):
