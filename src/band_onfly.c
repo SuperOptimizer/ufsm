@@ -365,7 +365,7 @@ z3 *phase_onfly_open2(z3 *codes, z3 *codes1, float rmax, int h0, int ls) {
 }
 z3 *phase_onfly_open(z3 *codes, float rmax) {
     if (!codes || !(rmax > 0)) return nullptr;
-    onfly_ctx *C = malloc(sizeof *C); if (!C) return nullptr;
+    onfly_ctx *C = calloc(1, sizeof *C); if (!C) return nullptr;   // (calloc: C->c1 nullptr = the one-level path; malloc left it garbage, which glibc's fresh pages hid)
     C->rmax = rmax; C->halo = (int)ceilf(rmax) + 2;
     z3 *z = z3_open_derived(codes, PHASE_UNKNOWN, onfly_read, C, free);
     if (!z) free(C);

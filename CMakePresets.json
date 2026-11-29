@@ -39,6 +39,21 @@
       "cacheVariables": {"UFSM_VERIFY": "ON"}
     },
     {
+      "name": "hostfs",
+      "displayName": "hostfs: build-hostfs/ (a STATIC ufsm for the microc hostfs image: its mcc, libc, ext libs, mux CUDA run time; x86-64-v3)",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-hostfs",
+      "toolchainFile": "${sourceDir}/cmake/hostfs.cmake",
+      "cacheVariables": {"UFSM_MARCH": "x86-64-v3"}
+    },
+    {
+      "name": "hostfs-verify",
+      "displayName": "hostfs-verify: build-hostfs-verify/ (the suite binaries, static, for the suite inside the rootfs)",
+      "inherits": "hostfs",
+      "binaryDir": "${sourceDir}/build-hostfs-verify",
+      "cacheVariables": {"UFSM_VERIFY": "ON"}
+    },
+    {
       "name": "llvm-release",
       "displayName": "llvm-release: build-llvm/ (clang + nvcc, cmake/llvm.cmake: kept for comparison; mcc is the supported toolchain)",
       "inherits": "release",
@@ -67,6 +82,8 @@
     {"name": "pod-test", "displayName": "pod: build + fast suite tier", "configurePreset": "verify", "jobs": 6, "targets": ["test"]},
     {"name": "arch86", "configurePreset": "arch86"},
     {"name": "arch86-verify", "configurePreset": "arch86-verify", "targets": ["suite-bins"]},
+    {"name": "hostfs", "configurePreset": "hostfs", "jobs": 6},
+    {"name": "hostfs-verify", "configurePreset": "hostfs-verify", "jobs": 6, "targets": ["suite-bins"]},
     {"name": "llvm-release", "configurePreset": "llvm-release", "jobs": 8},
     {"name": "llvm-verify", "configurePreset": "llvm-verify", "jobs": 8, "targets": ["suite-bins"]}
   ]
