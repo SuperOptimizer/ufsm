@@ -31,7 +31,24 @@ against dinovol and try9; gate: E24 beats both in the 0-50 and 50-100 um bins ou
 - Arms (pod): E24 P 1024 (7 levels, widths 16,16,16,32,64,128,192), E96 P 256 (5 levels, 16,32,64,128,192): the same 2.46 mm window, the
   same 16^3 bottleneck tokens (154 um) with 4 rope attention blocks, the same widths from 9.6 um up, hard-r 230 um, 2048 GT points per
   window, the 64 densest 1024^3 4.8 um boxes outside holdouts-J1 (qA weight 1, qB 0.5). Fallback P 896 / 224 or 768 / 192 if the plan
-  does not fit 85 % of the card. E24 for a wall budget, E96 for the same steps. Results below when the pod has run.
+  does not fit 85 % of the card. E24 for a wall budget, E96 for the same steps.
+- **Round 1 (pod RTX 5090 32 GB, binary 263be13b):** E24 ran at P 832 (P 1024 / 896 do not fit 32 GB), E96 at P 208; both 5698 steps.
+  The ERF probe overran its head-slab buffer for B > 16 planes (all-zero ratios at P 768 / 832): fixed (own B-plane buffer, a training
+  forward). Init ERF (GN frozen): E24 corner / centre 0.47, centre / corner 0.195; E96 0.34 / 0.355. **Trained ERF collapsed**: E24 0.012,
+  E96 0.023 (live weights; EMA 0.001), at delta 1 and 4 alike, so it is real: GT SupCon inside a window is solved by local texture.
+  Triplets (all / 0-50 um): E96 0.633 / 0.560 vs dinovol g256 0.979 / 0.921 and try9 0.940 / 0.849: FAIL. E24p (P 512 tiles: the P 832
+  ones took > 3.6 s each; the net is gn-ema and local, so the window barely matters): row below when scored.
+- **dk-pilot** (lead: interim, not v0; one dino-train run <= 2 h): the E24 net + `--dk 0.5` (dn_dk.c: a pair MLP on [e_i, e_j] -> the
+  relative winding class -4..4 / far, pairs ~uniform in distance out to 0.7 P) + `--hard-k 2` + input block masking 40 % of 64^3 cubes +
+  the DINO EMA term 0.5, `--erf-every 1000`. The question: do the long-range pair head and masking keep the trained ERF >= 0.25.
+- **Base model v0 in train.c** (user: ink in v0; Δk waits for an integer-winding plane in train.c). `train --erf-every N`: the probe on
+  voxel nets with head slabs (cells = 4^3 voxel blocks read at their voxel (1,1,1)), every N steps, input rows and GroupNorm restored
+  (test_erf_vox: loss / gn of every step identical with and without it). One argv (v0/v0args.sh): 2.4 um at level 0, widths
+  16,16,16,32,64,128,192, 4 rope attention blocks, gn-ema, unwrap2 on the 1667 GT (phase on the fly from the pod-built qA / qB meshes at
+  level 0, holdouts-J1 masked), human ink MIL on 6 scrolls (GT fetched from upstream on the pod, dev2 holdouts rejected), `--ssl 16
+  --ssl-level 2 --ssl-mask 0.4 --ssl-block 64` on 19 ct_only 2.4 um scans (never 0841 / 1203 / 1447). The pure-SSL arm is the same argv on
+  the ct_only sources only. P 768: the planner needs 30.8 GB at P 832 (24.5 GB at 768). **Capacity:** these widths are a 32 GB card's;
+  real pretraining should be sized for a 96 GB card (RTX PRO 6000: P 1024+ at try9-class widths).
 
 ## Ink input standardisation (ledger #9) and one self-training round (ledger #4) (2026-11-29, inklabelfix)
 
