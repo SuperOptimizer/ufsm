@@ -47,6 +47,7 @@ test_fibhead_train                             | gpu          |    25 | tests/te
 test_slot_planes                               | gpu          |    30 | tests/test_slot_planes.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/slotplanes
 test_idle_release                              |              |     8 | tests/test_idle_release.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/idlerel
 test_scan_norm                                 | gpu          |    14 | tests/test_scan_norm.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/scannorm
+test_train_every0                              | gpu          |    10 | tests/test_train_every0.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/every0
 test_predict_guard                             | gpu          |    20 | tests/test_predict_guard.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/predguard
 test_predict_shell                             | gpu          |    30 | tests/test_predict_shell.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/predshell
 test_parity                                    | gpu          |    30 | tests/test_parity.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/parity

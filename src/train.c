@@ -3216,6 +3216,7 @@ int cmd_train(int argc, char **argv) {
     const int opt_stats = opt_atoi("--opt-stats", opt(argc, argv, "--opt-stats", "-1")) < 0 ? log_every : opt_atoi("--opt-stats", opt(argc, argv, "--opt-stats", "-1")); int ost_pending = 0, ost_armed = 0;
     int val_every = opt_atoi("--val-every", opt(argc, argv, "--val-every", "500")), ckpt_every = opt_atoi("--ckpt-every", opt(argc, argv, "--ckpt-every", "1000"));
     if (log_every < 1) { fprintf(stderr, "train: --log-every %d: must be >= 1\n", log_every); return 2; }   /* (step % log_every) */
+    if (P < 1 || B < 1) { fprintf(stderr, "train: --P %d --B %d: both must be >= 1\n", P, B); return 2; }   /* (row / P, workers / B) */
     /* the checkpoint ring and snapshots (src/ckring.c, ops audit #10): reflinks of each last.ckpt, the newest --ckpt-ring kept */
     ck_cfg ckc = {opt_atoi("--ckpt-ring", opt(argc, argv, "--ckpt-ring", "4")), opt_atoi("--ckpt-ring-copy", opt(argc, argv, "--ckpt-ring-copy", "0")), opt_atoi("--snap-every", opt(argc, argv, "--snap-every", "0")),
                         opt_atoi("--snap-keep-every", opt(argc, argv, "--snap-keep-every", "5000")), opt_atoi("--snap-keep-last", opt(argc, argv, "--snap-keep-last", "5"))};
@@ -3948,7 +3949,7 @@ int cmd_train(int argc, char **argv) {
             if (g_ssl_proto && g_ssl != 16 && g_ssl != 32) { fprintf(stderr, "--ssl-proto: --ssl 16 or 32 (dn_dino's widths)\n"); return 2; }
             if (g_ssl_proto && (g_ssl_proto < 2 || g_ssl_proto > 65536 || !(g_ssl_pts > 0) || !(g_ssl_ptt > 0) || !(g_ssl_pcm >= 0 && g_ssl_pcm < 1) || !(g_ssl_plr > 0) || !(g_ssl_pema >= 0 && g_ssl_pema < 1))) {
                 fprintf(stderr, "--ssl-proto K (2..65536), --ssl-proto-ts / -tt > 0, --ssl-proto-center / -ema in [0, 1), --ssl-proto-lr > 0\n"); return 2; }
-            if (g_ssl_bv % cv || P % g_ssl_bv || g_Pz % g_ssl_bv) { fprintf(stderr, "--ssl-block %d: a multiple of the level-%d cell (%d voxels) dividing P and Pz\n", g_ssl_bv, g_ssl_lev, cv); return 2; }
+            if (g_ssl_bv < 1 || g_ssl_bv % cv || P % g_ssl_bv || g_Pz % g_ssl_bv) { fprintf(stderr, "--ssl-block %d: a multiple of the level-%d cell (%d voxels) dividing P and Pz\n", g_ssl_bv, g_ssl_lev, cv); return 2; }
             if (cfg.l0_norm == 2) { fprintf(stderr, "--ssl: not with --l0-norm ema (the teacher forward would update the running statistics)\n"); return 2; }
             g_ssl_gamma = (float)opt_atof("--ssl-gamma", opt(argc, argv, "--ssl-gamma", "0")); if (!(g_ssl_gamma > 0)) g_ssl_gamma = 1.f / sqrtf((float)g_ssl);
             cfg.emb_lev = g_ssl_lev; cfg.emb_ch = g_ssl;
