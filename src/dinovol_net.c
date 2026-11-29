@@ -2,6 +2,8 @@
 #include "dinovol.h"
 #include "wload.h"
 #include "xnet.h"
+#include "nn.h"
+#include "nn_lp.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +12,7 @@
 enum { DV_E = 480, DV_H = 10, DV_HD = 48, DV_PRE = 5, DV_MAXBLK = 32, DV_MAXST = 8, DV_PATCH = 8, DV_HCHUNK = 131072 };
 
 typedef struct { xconv c; float *w, *b; } cln;   /* conv + channel LayerNorm (eps 1e-5) */
-typedef struct { cln c1, c2, sk; int has_sk, stride; } bblock;
+typedef struct { cln c1, c2, sk; int has_sk, stride, stage; float *w1f, *w2f; } bblock;   /* w1f / w2f: fp32 conv weights for the MX path (dv_set_mx; w1f only of stride-1 C -> C blocks) */
 typedef struct { float *ln1w, *ln1b, *ln2w, *ln2b, *mix, *qn, *kn; xconv qkv, proj, fc1, fc2; } vblock;   /* qn / kn: QK-norm weights [48] or nullptr */
 
 struct dv_net {
@@ -86,6 +88,11 @@ dv_net *dv_load_dict(const wl_dict *d, const char *ckpt) {
             snprintf(q, sizeof q, "backbone.down_projection.stages.%d.blocks.%d.conv1", s, b); rc |= cln_of(d, &B->c1, q, B->stride, 3, 0);
             snprintf(q, sizeof q, "backbone.down_projection.stages.%d.blocks.%d.conv2", s, b); rc |= cln_of(d, &B->c2, q, 1, 3, 0);
             if (B->has_sk) { snprintf(q, sizeof q, "backbone.down_projection.stages.%d.blocks.%d.skip.1", s, b); rc |= cln_of(d, &B->sk, q, 1, 1, 0); }
+            B->stage = s;
+            if (w->shape[0] == 32 || w->shape[0] == 64 || w->shape[0] == 128) {   /* fp32 weights for the MX path (dv_set_mx): conv2 always, conv1 of stride-1 C -> C blocks */
+                if (B->stride == 1 && !B->has_sk && w->shape[0] == w->shape[1]) { snprintf(q, sizeof q, "backbone.down_projection.stages.%d.blocks.%d.conv1.conv.weight", s, b); B->w1f = devf(d, q); }
+                snprintf(q, sizeof q, "backbone.down_projection.stages.%d.blocks.%d.conv2.conv.weight", s, b); B->w2f = devf(d, q);
+            }
             n->stage_ch[s] = (int)w->shape[0];
         }
         n->stage_end[s] = n->nbb; n->nstage = s + 1;
@@ -209,7 +216,7 @@ static void cln_free(cln *c) { xconv_free(&c->c); xfree_dev(c->w); xfree_dev(c->
 void dv_free(dv_net *n) {
     if (!n) return;
     cln_free(&n->stem);
-    for (int i = 0; i < n->nbb; i++) { cln_free(&n->bb[i].c1); cln_free(&n->bb[i].c2); if (n->bb[i].has_sk) cln_free(&n->bb[i].sk); }
+    for (int i = 0; i < n->nbb; i++) { cln_free(&n->bb[i].c1); cln_free(&n->bb[i].c2); if (n->bb[i].has_sk) cln_free(&n->bb[i].sk); xfree_dev(n->bb[i].w1f); xfree_dev(n->bb[i].w2f); }
     xconv_free(&n->fproj); xfree_dev(n->prefix);
     for (int b = 0; b < n->depth; b++) { vblock *V = &n->vb[b]; xfree_dev(V->ln1w); xfree_dev(V->ln1b); xfree_dev(V->ln2w); xfree_dev(V->ln2b); xfree_dev(V->mix); if (V->qn) { xfree_dev(V->qn); xfree_dev(V->kn); }
         xconv_free(&V->qkv); xconv_free(&V->proj); xconv_free(&V->fc1); xconv_free(&V->fc2); }
@@ -238,7 +245,48 @@ static xt cln_fwd(const cln *c, xt x, const xt *res, int relu) {
     dv_layernorm(y.p, c->w, c->b, 1e-5f, res ? res->p : nullptr, relu, y.p, (long long)y.n * y.d * y.h * y.w, y.c);
     return y;
 }
-static xt bblock_fwd(const bblock *B, xt x) {
+/* dv_set_mx(4 | 8, stage mask): the stem blocks of the masked stages on the MX-fp4 / MX-fp8 conv kernels (src/nn_atlasmini.cu helpers;
+   atlas-mini). Stride-1 blocks wholly; a stride-2 block's strided conv1 and pooled skip stay fp16, its conv2 goes MX */
+static int g_dv_mx, g_dv_mxm = 1;   /* mgpu: single-device (atlas-mini) */
+void dv_set_mx(int bits) { g_dv_mx = bits; }
+void dv_set_mx_stages(int mask) { g_dv_mxm = mask; }
+static int g_dv_mx8m;   /* stages on MX-fp8 instead (dv_set_mx8_stages) */
+void dv_set_mx8_stages(int mask) { g_dv_mx8m = mask; }
+void am_h16_to_mx(int bits, const void *x, size_t S, int C, void *y);
+void am_ln_mx(int bits, const void *yq, size_t S, int C, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16);
+static xt bblock_fwd_mx(const bblock *B, xt x, int lid) {
+    const int bits = (g_dv_mx8m >> B->stage & 1) ? 8 : g_dv_mx, C = B->c2.c.co;
+    if (bits == 8 && g_dv_mx == 4) { nn_set_layer_prec(lid, 2); nn_set_layer_prec(lid + 1, 2); }
+    xt r = x, h = {0}, pooled = {0};
+    if (B->has_sk) {   /* (fp16: the pooled 1x1 skip and the strided conv1, as bblock_fwd) */
+        xt src = x;
+        if (B->stride == 2) { pooled = xt_new(1, x.d / 2, x.h / 2, x.w / 2, x.c); dv_avgpool2(x.p, pooled.p, x.d, x.h, x.w, x.c); src = pooled; }
+        r = cln_fwd(&B->sk, src, nullptr, 0);
+        xt_free(&pooled);
+        h = cln_fwd(&B->c1, x, nullptr, 1);
+    }
+    const xt o = B->has_sk ? h : x;   /* the block's output grid */
+    const size_t S = (size_t)o.d * o.h * o.w; const shape5 xs = {1, C, o.d, o.h, o.w};
+    const size_t nb = bits == 4 ? lp_mx4_bytes(1, C, S) : lp_mx8_bytes(1, C, S);
+    void *xq = xmalloc_dev(nb), *yq = xmalloc_dev(nb); float *z = xmalloc_dev(C * 4), *gs = xmalloc_dev(16 * 4); xt y = xt_new(1, o.d, o.h, o.w, C);
+    am_h16_to_mx(bits, o.p, S, C, xq); xnet_sync();   /* before any nn-stream touch of xnet-cache memory: a block freed by an in-flight xnet kernel
+                                                      is handed out at once (11-28: nn_zero(z) raced one, windows nondeterministic) */
+    nn_zero(z, C * 4);
+    nn_set_storage(xq, nb, bits); nn_set_storage(yq, nb, bits);
+    int rc = 0;
+    if (!B->has_sk) {
+        nn_set_layer(lid); rc |= nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w1f, z, C, 3, 1, (float *)yq, 8, 1e-5f, gs, gs + 8); nn_sync();
+        am_ln_mx(bits, yq, S, C, B->c1.w, B->c1.b, 1e-5f, nullptr, 1, xq, nullptr); xnet_sync();
+    }
+    nn_set_layer(lid + 1); rc |= nn_conv3d_fwd_x((float *)xq, nullptr, nullptr, nullptr, 0, 0, xs, B->w2f, z, C, 3, 1, (float *)yq, 8, 1e-5f, gs, gs + 8); nn_sync();
+    am_ln_mx(bits, yq, S, C, B->c2.w, B->c2.b, 1e-5f, r.p, 1, nullptr, y.p);
+    nn_storage_forget(xq); nn_storage_forget(yq); xfree_dev(xq); xfree_dev(yq); xfree_dev(z); xfree_dev(gs);
+    if (B->has_sk) { xt_free(&h); xt_free(&r); }
+    if (rc) { fprintf(stderr, "dinovol: MX conv unavailable\n"); abort(); }
+    return y;
+}
+static xt bblock_fwd(const bblock *B, xt x, int bi) {
+    if (g_dv_mx && (g_dv_mxm >> B->stage & 1) && B->w2f && (B->w1f || B->has_sk) && x.n == 1) return bblock_fwd_mx(B, x, 8 + 2 * bi);   /* (layer ids 8..: past atlas-mini's tail 0..4) */
     xt r = x, pooled = {0};
     if (B->has_sk) {
         xt src = x;
@@ -264,7 +312,7 @@ int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi,
     xt x = cln_fwd(&n->stem, in, nullptr, 1); xt_free(&in);
     int bi = 0, owned = 1;   /* owned: x is not one of the kept skips */
     for (int s = 0; s < n->nstage; s++) {
-        for (; bi < n->stage_end[s]; bi++) { xt y = bblock_fwd(&n->bb[bi], x); if (owned) xt_free(&x); x = y; owned = 1; }
+        for (; bi < n->stage_end[s]; bi++) { xt y = bblock_fwd(&n->bb[bi], x, bi); if (owned) xt_free(&x); x = y; owned = 1; }
         if (s < 3) { n->sk[s] = x; owned = 0; }   /* the stage output is both a skip and the next input */
     }
     xt tk = xconv_fwd(&n->fproj, x, nullptr, XA_NONE); xt_free(&x);
@@ -298,6 +346,7 @@ int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi,
         dv_prof(DVP_LN);
         xt G;
         if (lt > 1) { xt A = xt_new(1, 1, 1, (int)N, 2 * n->F); if (dv_gemm(h.p, (int)N, n->E, V->fc1.w, V->fc1.Kp, 2 * n->F, V->fc1.bias, A.p, 0, 0)) return -1;
+                  if (!dv_gemm_glu(A.p, (int)N, n->F, V->fc2.w, V->fc2.Kp, n->E, V->fc2.bias, X, 1, 1)) { xt_free(&A); dv_prof(DVP_FC2); continue; }   /* MXFP8: GLU in fc2's quantiser */
                   G = xt_new(1, 1, 1, (int)N, n->F); dv_glu_il(A.p, G.p, N * n->F); xt_free(&A); }
         else G = xconv_fwd(&V->fc1, h, nullptr, XA_GLU);   /* [N][F]: silu(x1) x2 fused */
         dv_prof(DVP_FC1);

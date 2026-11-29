@@ -15,6 +15,7 @@ test_wind_sampler                              |              |    19 | ./$B/tes
 test_sampbias                                  |              |     5 | ./$B/test_sampbias
 test_crush                                     |              |    17 | ./$B/test_crush
 test_xnet_oom                                  |              |     1 | ./$B/test_xnet_oom
+test_xnet_concat                               | gpu          |     2 | ./$B/test_xnet_concat
 test_vwt_aug                                   |              |     2 | ./$B/test_vwt_aug
 test_zcache                                    |              |    10 | ./$B/test_zcache
 test_scrollaug                                 |              |    10 | ./$B/test_scrollaug
@@ -201,6 +202,7 @@ test_render_stream                             |              |     7 | ./$B/tes
 test_imgops                                    | smoke        |     1 | ./$B/test_imgops
 test_tfx                                       |              |     1 | ./$B/test_tfx
 test_annot                                     |              |     2 | ./$B/test_annot
+test_annotimport                               |              |     1 | ./$B/test_annotimport
 test_atlas                                     |              |     2 | ./$B/test_atlas
 test_sheetcut                                  |              |     1 | ./$B/test_sheetcut
 test_dino_loss                                 | gpu,smoke    |     1 | ./$B/test_dino_loss
@@ -336,6 +338,7 @@ test_ink_ext_inksdk_v8hec                      | gpu,slow     |   140 | python3 
 test_dinovol                                   | gpu,slow     |    86 | python3 tests/test_dinovol.py
 test_dinovol_g256                              | gpu,slow     |    90 | env UFSM_DINOVOL_CKPT_NAME=g256_compass_qknorm_checkpoint_step_781000.pt python3 tests/test_dinovol.py
 test_dinovol_embed                             | gpu,slow     |   591 | python3 tests/test_dinovol_embed.py
+test_atlas_mini                                | gpu          |    60 | python3 tests/test_atlas_mini.py
 test_hercuvit                                  | gpu,slow     |    77 | python3 tests/test_hercuvit.py
 # (test_surfrecto reads its CT window from the dl.ash2txt volcomp mirror unless UFSM_SURFRECTO_CT names a local root: it needs the network)
 test_surfrecto                                 | gpu,slow     |    40 | python3 tests/test_surfrecto.py

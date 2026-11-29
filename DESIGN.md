@@ -6,6 +6,212 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
+
+Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
+@ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
+It is the g256 DINOvol backbone, with its last 4 blocks and final norm fine-tuned, plus a ~2M-parameter 3-D U-Net decoder over three inputs:
+the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmini.c`:
+- **Backbone:** `wl_overlay` (new in wload) puts the released backbone tensors (70: blocks 6-9 and the norm, every one replacing a base tensor) over the base
+  safetensors, and dv_load_dict builds it. Compass RoPE per block is converted as before.
+- **Decoder:** xnet fp16 ops (conv, GN8 + SiLU epilogues, ConvTranspose3d, concat). block0's 65-channel input becomes 72 channels: the CT
+  rides in an 8-channel unfold whose weights are zero. The band head uses xhead (fp32 logits).
+- **Input:** standardise() = (x - mean) / max(std_unbiased, 1) per window, as the backbone's input normalisation.
+- **Tiling:** run_pred.py's 128^3 windows, stride 96, ramp min(1, d/32) per axis. The weight sum is the separable product of the per-axis
+  sums. The accumulator is a 256-plane ring, so the memory per cover stays flat.
+- **Empty windows:** a window with no nonzero CT voxel (outside a masked scan) is not run and counts as p = 0.
+- **Zarr mode:** writes the box's 128-aligned cover as whole 128^3 shards (q 0) into one sparse array per scroll. The CT group's zarr.json is
+  copied beside it: the layout `train --aux-input` / topoloss's mini A/B reads.
+
+| check (card 1, RTX PRO 6000) | result |
+|---|---|
+| one 128^3 C10 window vs PyTorch fp32 (tests/test_atlas_mini.py) | logits max abs diff 0.0147, mean 0.00116 (range -10.7..6.3); prob max abs diff 0.0013; normal abs cos 1.000000 |
+| C10 576^3 crop, atlas-rvscore F2 (best t / t 0.5) | C 0.5885 / 0.5865, venv (bf16) 0.5885 / 0.5865: equal |
+| C10 uint8 vs venv | mean abs diff 0.10, p99.9 2, max 7 |
+| zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
+| speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
+
+**Step 2 (Blackwell, desk card 1 RTX PRO 6000, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
+F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 port:
+
+| config | Mvox/s | F2 vs the fp16 port |
+|---|---|---|
+| venv (atlas run_pred.py, bf16 autocast) | 1.7 | the port = venv within 0.0001 on all 7 |
+| topoloss's Python bf16, batch 8 | 4.25 | |
+| fp16 port, blend on the host | 7.8 | 0 |
+| + the blend on the device (CT sliding window, ring accumulator) | 10.4 | 0 (uint8 max abs diff 1 on 251 voxels) |
+| + full-res decoder tail (block0 + refine + band) on MX-fp4 | 13.5 | -0.0013..+0.0017 |
+| + conv-stem full-res blocks on MX-fp4 (UFSM_AM_LP=4) | 14.6 (14.75 after the 11-28 race fix) | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
+| + ViT linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; SwiGLU fused into fc2's quantiser; UFSM_AM_GEMM8) | 16.5 | 139-5 -0.0012, 139-2 +0.0006, HOLD +0.0008, C2 +0.0022, C10 -0.0019, C20 +0.0007, C23 0 |
+| + conv-stem /2 stage on MX-fp4 too (UFSM_AM_STEMS=3; stride-2 blocks: conv1 + pooled skip fp16, conv2 MX) | 17.5 | 139-5 -0.0004, 139-2 +0.0012, HOLD +0.0019, C2 +0.0031, C10 -0.0006, C20 -0.0012, C23 -0.0011 |
+| + up0 and skip0 (1x1 + GN + SiLU) fused into the MX tail's input kernel, fp32 (UFSM_AM_FUSEIN) | 19.4 | the same to 4 decimals (C10 uint8 mean abs diff 0.48 vs unfused) |
+| + the /2 decoder block (block1) on MX-fp4, 56 -> 64 channels (UFSM_AM_MID=1) | 20.5 | 139-5 -0.0006, 139-2 +0.0016, HOLD +0.0020, C2 +0.0036, C10 -0.0015, C20 -0.0013, C23 -0.0001 |
+| + xnet GN finalisation as a block per group (byte-identical) and the /4 decoder block (block2) on MX-fp4, 88 -> 96 (UFSM_AM_MID=3) | 21.4 | 139-5 -0.0010, 139-2 +0.0014, HOLD +0.0018, C2 +0.0036, C10 -0.0013, C20 -0.0021, C23 -0.0010 |
+| + conv-stem /4 stage on MX-fp8 (UFSM_AM_STEMS=7, UFSM_AM_STEMS8=4; **default**) | 22.2 | 139-5 -0.0011, 139-2 +0.0015, HOLD +0.0020, C2 +0.0037, C10 -0.0010, C20 -0.0021, C23 0 |
+| (stems /4 on MX-fp4 instead, UFSM_AM_STEMS=7 alone: 18.1 without the later steps, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
+
+**Step 2 summary** (C10 576^3, desk card 1 RTX PRO 6000, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
+the venv matched the port within 0.0001):
+
+| from -> to | Mvox/s | x venv | F2 range |
+|---|---|---|---|
+| venv bf16 (run_pred.py) | 1.7 | 1 | (reference = port) |
+| fp16 C port | 7.8 | 4.6 | 0 |
+| + device blend | 10.4 | 6.1 | 0 |
+| + MX-fp4 full-res tail, stem /1 on MX (race fixed) | 14.75 | 8.7 | -0.0023..+0.0023 |
+| + MXFP8 ViT linears | 16.5 | 9.7 | -0.0019..+0.0022 |
+| + stem /2 on MX, up0 / skip0 fused | 19.4 | 11.4 | -0.0012..+0.0031 |
+| + decoder /2 and /4 blocks on MX, GN finalise | 21.4 | 12.6 | -0.0021..+0.0036 |
+| + stem /4 on MX-fp8 (**final default**) | 22.2 | 13.1 | -0.0021..+0.0037 |
+
+topoloss's Python bf16 batch 8 ran 4.25 on the same card. **Where the rest goes** (nsys, 39.5 ms of kernels per 128^3 window):
+
+| part | ms | share |
+|---|---|---|
+| MX conv kernels (full-res block0 / refine, stem, decoder blocks) | 9.9 | 25 % |
+| MX glue: input build, GN + residual out, LN, head (memory-bound passes over 2M voxels x 32-96 ch) | 8.0 | 20 % |
+| fp16 xnet convs left: stride-2 stem conv1s, /8 stage, bottom / tokens, transposed convs | 6.9 | 18 % |
+| ViT linears: MXFP8 GEMMs 4.3, activation quantisers 1.5, fp32 residual adds 0.6 | 6.6 | 17 % |
+| attention (k_flash48, fp16 accumulation; the fp8 core is no faster) | 5.6 | 14 % |
+| ViT norms, RoPE, rest | 2.4 | 6 % |
+
+Further gains would need a new attention kernel (~58 TFLOP/s now), the MX glue folded into the conv epilogues / prologues (the trainer
+kernels' GN epilogue only gives statistics), or the stride-2 / transposed convs on MX. Each is worth a few percent; none is cheap.
+
+How the MX steps work:
+- **The MX path:** the trainer's level-0 kernels via nn_conv3d_fwd_x on MX storage, with the GN statistics in the epilogue and GN + SiLU
+  in staging. Fused kernels (src/nn_atlasmini.cu) build the 96-channel MX input from the xnet tensors (u, s, CT; channels 65..95
+  zero), apply silu(GN(y) + res) and the band head, and do the stem blocks' channel LayerNorm + residual + ReLU.
+- **MX-fp8** (UFSM_AM_LP=8) is within 0.0003 everywhere but 7 % slower.
+- **MXFP8 GEMMs** (dv_gemm8, src/nn_dinovol.cu): activations quantised per call into cuBLASLt's VEC32_UE8M0 block-scale layout (128-row x
+  4-block tiles), weights once per pointer. bench_fp8lt on the g256 shapes (M 4101): fp16 45-49, MXFP8 74-146 TFLOP/s. sm_120 has no
+  MXFP8 kernel with fp32 output (heuristic status 15), so proj / fc2 write an fp16 product that is added into the fp32 residual stream.
+  The trainer's lp_mx_gemm_ex (64 x 64 tiles, fp32 operands) reaches only 22-38 TFLOP/s on these shapes (bench_mxgemm).
+  **Trainer pointer:** every plain GEMM of the trainer's MX linear path goes through at_gemm / at_gemm_ex (src/nn_attn.cu) into
+  lp_mx_gemm_ex when UFSM_LINEAR_MX is 4 / 8: the transformer blocks' qkv / oa / vl / o / w1 / w2 forward GEMMs and their weight / input
+  gradient GEMMs (nn_attn.cu, 22 sites), nn_dinor.cu (18), nn_vwt.cu (6), surfeval.c (6) and the U-Net view embedding (unet.c, 2). These
+  are the candidates for the cuBLASLt VEC32_UE8M0 kernels (2-4x here). Caveats: fp32 output is unsupported on sm_120 (fp16 D + an add),
+  and the operands must first be packed into cuBLASLt's 128 x 4 scale-tile layout, which costs a pass that lp_mx_gemm_ex fuses.
+- **Fused tail input** (k_am_in_mx2): per voxel, up0's 2x2x2 transposed conv (56 -> 32) from the /2 output and the 1x1 skip0 from the
+  stem skip, in fp32, written straight as the 96-channel MX rows. A first stats pass gives skip0's GN sums. One block = 4 x-row segments
+  of one z / y parity, so only 2 octants' weights sit in shared memory; each lane does 4 voxels. It replaces the xnet tconv + shuffle +
+  1x1 conv + 3 GN passes at full resolution: 4.9 ms -> 2.2 ms per window.
+- **/2 block on MX:** GroupNorm(8) over 56 channels is 8 groups of 7, so each group gets one zero channel (c = 8 g + j, j < 7 real),
+  giving 64 / 128-wide MX tensors whose 8 epilogue GN groups are the real groups plus a zero. am_gnfix rescales the statistics to the
+  7 real channels: m7 = 8/7 m8, E7[x^2] = 8/7 E8[x^2].
+- **No gain (11-28 evening):** split-K attention (2 / 3 key splits + a join: same speed), RoPE + qknorm in one pass (byte-identical,
+  noise-level), the refine residual as fp16 planes (< 1 %).
+- **Attention:** the MX-fp8 core (at_fa8_fwd, k_a8_fwd 5.64 ms per window) is no faster than k_flash48 (5.53, fp16 accumulation; the
+  one-m-tile variant is slower), so fusing RoPE / qknorm into an fp8 pack can save at most the pack + RoPE + qknorm passes (1.9 ms).
+- **Race (fixed 11-28, ff4601bb):** the stem's nn_zero ran on the nn stream on a fresh xnet-cache block before xnet_sync, so multi-window
+  outputs differed between runs. test_atlas_mini now runs a 27-window crop twice and requires byte-identical output.
+- **One 128^3 window vs fp32 PyTorch:** the MX-fp4 logits are off by mean 0.24 (fp16: 0.0012). The F2 gate is what decides.
+
+Tried, no gain:
+- xnet MX-fp4 convs (UFSM_XNET_MX 5 / 6): slower, 4.4-5.6.
+- F16ACC; other conv tile configs.
+- cuBLASLt autotune over the top 16 heuristics (dv_gemm_tune, UFSM_AM_LTTUNE).
+- Every ViT linear on cuBLAS (UFSM_DV_CUBLAS=2).
+- MX-fp8 attention (dv_set_attn8, UFSM_AM_ATTN8: pack + sync, 14.1 vs 14.6).
+
+Kernel time per window, 56 ms (nsys):
+- ViT ~21 ms: fc1 / proj as xconv GEMMs, flash48 5.5.
+- /2 and /4 decoder and stem convs ~10.
+- xnet GN ~3.5, tconv shuffles 2.
+- MX tail ~9.
+
+## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
+
+Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
+constraints on the global count. `ufsm annot-import DB SCROLL FIELDS OUT` reads them and writes count-field's existing GT-anchor
+records in the fields' box-local native frame. The voxel size comes from each mark's volume name, x um / fields um.
+- `pairs.f32`: ray steps (dW +1), trace steps (dW 0), links (dk). Unsure marks get n 0.5.
+- `pins.f32`, opt-in (`--pins 1 --dir D --w-off O`): the annotator's absolute w. The two r3 rays both start at w 1, at radii
+  4.5 and 3.0 mm, so that w is a start label, not a global turn number.
+- `axisfix.txt`: the hand umbilicus points, for count-field `--axis-fix` (interpolated in z, tapered over 512 native voxels).
+
+`ufsm annot-check PAIRS MODEL [BASE]` gives each record's residual W(b) - W(a) + dir dtheta / 2 pi - dW. Given BASE, it also gives
+the share of a 32-voxel grid that moves by > 0.5 turn, binned by z distance from the marks. Tests: test_annotimport (records,
+frame, weights, pins, umbilicus offset). test_countfield: the band under-count is fixed by 24 imported hand rays (0.000 of
+sector cells off, vs > 0.3 without).
+
+PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone). Recipe: the u1 cf-ref plus `--dir -1`, CPU,
+6 threads, 10 min, 6.7 GB per solve. GT check: 5 ray spans whose ends lie on GT segments (codes 4.798, z 16682).
+
+| ref | hand steps met (\|res\| < 0.5) | mean res / step | GT spans met (mean \|res\|) | moved > 0.5 turn, \|dz\| <= 64 / 256 / 1024 / > 4096 |
+|---|---|---|---|---|
+| base | 22/38 | +0.38 | 5/5 (0.11) | - |
+| anchors w 10 | 22/38 | +0.37 | 5/5 (0.17) | 0.0011 / 0.0006 / 0.0003 / 0.0002 |
+| anchors w 100 | 25/38 | +0.34 | 3/5 (0.37) | 0.0064 / 0.0049 / 0.0031 / 0.0014 |
+| w 10 + axis-fix | 22/38 | +0.37 | 5/5 (0.17) | 0.123 / 0.110 / 0.062 / 0.0005 |
+| gated (22 of 38 steps), w 100 | 22/38 | +0.38 | 5/5 (0.06) | 0.0005 / 0.0003 / 0.0001 / 0.0001 |
+
+- **The hand rays undercount.** Over the 5 GT spans the rays mark 27 turns where the GT has 34 (12 vs 9, 5 vs 3, 9 vs 7, 3 vs
+  2; one span has 6 vs 5). The base ref matches the GT on every span to within 0.18 turn. The tiles are level 1 (4.8 um), so
+  packed sheets merge on screen.
+- **Imposing the rays makes the ref worse.** At w 100 the ref meets more of the marks (25/38) but loses 2 of the 5 GT spans.
+  At w 10 the 38 rows barely move the solve.
+- **The axis-fix moves include a gauge change.** The hand umbilicus is 1.65 mm from umbilicus-full-resolution.json at that z.
+  Its "moves" near the marks are largely W re-measured around another axis (W carries -dir theta / 2 pi), not count changes.
+  The GT spans are unchanged.
+- **Far-z moves are solver noise.** The moves beyond 4096 voxels (0.0002-0.0014) come from CG convergence noise of the changed
+  system.
+- **The gate is now annot-import's default** (lead 11-28). `--ref MODEL` is the current ref of FIELDS. A ray step whose ref
+  turns differ from 1 by >= `--gate-thr` (0.5) is held out of pairs.f32 and listed in OUT/review.json (mark, slice, step,
+  ref_turns, hand_turns) for the annotator to show the user. `--no-gate 1` imposes everything; traces and links are never gated.
+  - On r3 the gate holds 16 of the 38 steps: 15 where the ref counts 1.5-2.6 sheets, and one at 0.495.
+  - Gated at w 100: all 5 GT spans, mean error 0.06 vs the base's 0.11; ungated w 100: 3/5 (0.37).
+  - Its limit, from test_countfield's band case: where the ref under-counts by >= 0.5 per step, true marks are held too (48 of
+    171 there). The review list is the way back: the user confirms them, then they go in with `--no-gate 1` or as links.
+- **Which axis the data favours: neither.** With the user's umbilicus (axis-fix) vs the published one: hand steps 22/38 vs
+  22/38, GT spans 5/5 at 0.165 vs 0.166 turn. One slice cannot separate the two axes; no claim about the published axis.
+
+PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
+count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
+
+## The collapsed core of a flattened scroll: ufsm umbilicus --core, stadium coordinates; PHerc1299 axis check (2026-11-28, branch axisfind2-20261128, axisfind)
+
+Lead 11-28: PHerc1299 u2 used the corpus axis.json (auto_axis.sh was missing from its bin copy), and in xs_z3072 that axis sits where
+the wraps' straight seam edge starts; the fragment's left half has no wraps.
+- (a) The corpus axis is the per-z CT centroid (ufsm umbilicus's own centroid column: 0.07 / 0.17 / 0.76 mm from it).
+  `ufsm umbilicus` (CT L3, uncrush 1.5) sits 5.6 / 7.0 / 7.7 mm (median / p90 / max) from it; with uncrush 0 the distance is 6.9 /
+  10.1 / 11.3 mm. On the slices (/vesuvius/ufsm/axisfind/p1299/xs_z*.jpg: white corpus, magenta vote, yellow core) the vote lands at
+  the lower end of the innermost fitted wraps (blue). Neither is right for a section this flat: 1299 at z 3072 is ~30 mm x 5 mm, and
+  at z 8448 it is L-shaped.
+- (b) The core as a curve. umb_segment fits villa's objective with each point's radial direction taken from its nearest point on a
+  segment (centre, direction, half length; L = 0 is the point model).
+  - Weight floor = the section's half extent: with 0.94 mm the inner wraps' poor normals stretched a round roll's segment to 2.7
+    pitches.
+  - Both ends kept inside the section's 5-95 % oriented box.
+  - Sign-free normals cannot place a long segment ACROSS a flat stack: on 1299 it hugged the outer edge. So umb_midline then moves 9
+    stations along it to the middle of the section's thickness. A flattened roll has as many layers on both sides of its core.
+  - The vertices are LOWESS-fitted along z, vertex by vertex.
+  - On 1299 the midline runs down the middle of the stack beside the innermost fitted wraps and follows the L bend at z 8448. Mean
+    core length 26 mm; its middle vertex is 1.6 / 4.2 / 5.0 mm from the corpus centroid.
+- Format (count-field / globwind): each control point may carry "core": [[y, x] x 9] (level-0), with y / x = its middle vertex
+  (old readers keep a point). vote_y / vote_x and the raw segment "seg" [cy, cx, theta, L] are also written. umb_axis_load /
+  umb_core_poly_at read it.
+- Stadium coordinates: umb_stadium (segment) and umb_stadium_poly (polyline) give d = the distance to the core and s = the position
+  on its ring as a fraction of the perimeter 2 len + 2 pi d. s runs counter-clockwise like theta, so dir keeps its meaning; a zero
+  length core gives exactly r and theta / 2 pi.
+  - Polyline along position: a soft minimum over the edges (tau 0.05 d + 1), because the nearest edge switches inside a bend.
+  - Limit: a sharp bend at d beyond its edge lengths lets the two caps meet (s jumps there).
+- `wrap-xsec --axis R,G,B:AXIS.json [--axis-scale F]` draws an axis point (ring + cross) and its core polyline on the slices.
+- test_umbfind: a stadium spiral (200-voxel core, 28.6 deg) gives centre 0.34 voxels off, length 200.8, direction 0.92 deg. Its
+  midline is <= 0.62 voxels from the true core, and a round roll's segment is 20.5 voxels (< 1 pitch). umb_stadium_poly equals
+  umb_stadium on a straight core and makes one turn per circuit around a 20 deg bend.
+
+Controls, distance from trusted axes in mm (median / p90 / max):
+
+| scroll | point vote | --core middle vertex | centroid |
+|---|---|---|---|
+| PHerc1667 (round, centred) | 1.04 / 2.29 / 3.15 | **0.60** / 1.38 / 6.39 | 0.87 / 2.16 / 4.65 |
+| PHercParis4 | **0.70** / 2.65 / 6.48 | 3.57 / 7.42 / 9.96 (spurious 15 mm core) | 3.75 / 6.65 / 10.61 |
+
+- --core stays opt-in for flattened sections. On a round scroll the mid-thickness midline degrades to a centroid-like point (P4).
+- Next (globwind / count-field): theta -> s and r -> d around the core for 1299. Re-run the 1299 fit with that, or with
+  the core's middle vertex as the point axis, and check whether the wraps fill the left half.
+
 ## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
 
 **Checkpoints (lead / user request).**

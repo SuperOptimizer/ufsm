@@ -133,6 +133,177 @@ int umb_estimate(const umb_pt *p, int n, const umb_cfg *c, uint64_t seed, double
     return 0;
 }
 
+/* ---- the collapsed core: a segment fit (src/umbfind.h umb_segment) ---- */
+static double seg_score(const double *sx, const double *sy, const double *snx, const double *sny, int ns, double nearv,
+                        double cy, double cx, double th, double L) {
+    const double ux = cos(th), uy = sin(th);
+    double s = 0;
+    for (int j = 0; j < ns; j++) {
+        const double dx = sx[j] - cx, dy = sy[j] - cy; double t = dx * ux + dy * uy;
+        t = t < -L ? -L : t > L ? L : t;
+        const double rx = dx - t * ux, ry = dy - t * uy, d = sqrt(rx * rx + ry * ry);
+        if (d < 1e-6) continue;
+        const double ca = (rx * snx[j] + ry * sny[j]) / d; s += ca * ca / fmax(nearv, d);
+    }
+    return s;
+}
+static int seg_inside(double cy, double cx, double t, double L, const double c0[2], double ct, double st, double a05, double a95, double b05, double b95) {
+    for (int e = -1; e <= 1; e += 2) {
+        const double y = cy + e * L * sin(t) - c0[0], x = cx + e * L * cos(t) - c0[1], al = x * ct + y * st, ac = -x * st + y * ct;
+        if (al < a05 || al > a95 || ac < b05 || ac > b95) return 0;
+    }
+    return 1;
+}
+int umb_segment(const umb_pt *p, int n, const umb_cfg *c, uint64_t seed, const double c0[2], double seg[4], double *score) {
+    seg[0] = c0[0]; seg[1] = c0[1]; seg[2] = 0; seg[3] = 0; if (score) *score = 0;
+    if (n < 1 || isnan(c0[0]) || isnan(c0[1])) return -1;
+    double *cw = malloc((size_t)n * sizeof *cw), tot = 0, txx = 0, txy = 0, tyy = 0;
+    if (!cw) return -1;
+    for (int i = 0; i < n; i++) { tot += p[i].w; cw[i] = tot; txx += p[i].w * p[i].nx * p[i].nx; txy += p[i].w * p[i].nx * p[i].ny; tyy += p[i].w * p[i].ny * p[i].ny; }
+    if (!(tot > 0)) { free(cw); return -1; }
+    const int ns = c->nsamp > 0 ? c->nsamp : 10000;
+    double *sx = malloc((size_t)ns * 5 * sizeof *sx), *sy = sx + ns, *snx = sy + ns, *sny = snx + ns, *pr = sny + ns;
+    if (!sx) { free(cw); return -1; }
+    uint64_t rs = seed * 0x2545F4914F6CDD1Dull + 7;
+    for (int j = 0; j < ns; j++) {
+        const double u = sm_unif(&rs) * tot;
+        int a = 0, b = n - 1; while (a < b) { const int m = (a + b) / 2; if (cw[m] > u) b = m; else a = m + 1; }
+        sx[j] = p[a].x; sy[j] = p[a].y; snx[j] = p[a].nx; sny[j] = p[a].ny;
+    }
+    free(cw);
+    /* the major axis: perpendicular to where the normals crowd; the section's extent along it (5th..95th percentile of the samples) */
+    double th = 0.5 * atan2(2 * txy, txx - tyy) + 0.5 * M_PI;
+    th = fmod(th + 2 * M_PI, M_PI);
+    for (int j = 0; j < ns; j++) pr[j] = (sx[j] - c0[1]) * cos(th) + (sy[j] - c0[0]) * sin(th);
+    qsort(pr, (size_t)ns, sizeof *pr, cmp_dbl);
+    const double ext = 0.5 * (pr[(int)(0.95 * (ns - 1))] - pr[(int)(0.05 * (ns - 1))]), a05 = pr[(int)(0.05 * (ns - 1))], a95 = pr[(int)(0.95 * (ns - 1))];
+    for (int j = 0; j < ns; j++) pr[j] = -(sx[j] - c0[1]) * sin(th) + (sy[j] - c0[0]) * cos(th);
+    qsort(pr, (size_t)ns, sizeof *pr, cmp_dbl);
+    const double b05 = pr[(int)(0.05 * (ns - 1))], b95 = pr[(int)(0.95 * (ns - 1))];
+    /* feasible: both ends inside the section's robust oriented box (5th..95th percentiles along / across the major axis through c0):
+       on 1299 an unconstrained segment slid along a flat section and its LOWESS left the section (z 33792) */
+    const double cth0 = cos(th), sth0 = sin(th);
+#define SEG_OK(CY, CX, T, LL) seg_inside((CY), (CX), (T), (LL), c0, cth0, sth0, a05, a95, b05, b95)
+    /* the weight floor: the section's half extent, not near. With near (0.94 mm) the inner wraps, whose structure-tensor normals are
+       the poorest, dominate and stretch the segment (synthetic: a round roll got a 2.7-pitch core, a 200-voxel stadium core 258);
+       with the half extent the score is near the plain mean over the section: 3 / 201 voxels (test_umbfind) */
+    const double nearv = fmax(c->near > 0 ? c->near : 1, ext), smin = c->step_min > 0 ? c->step_min : 1;
+    double best = -1, bs[4] = {c0[0], c0[1], th, 0};
+    const double L0s[3] = {0, 0.25 * ext, 0.5 * ext};
+    for (int k = 0; k < 3; k++) {
+        double cy = c0[0], cx = c0[1], t = th, L = L0s[k];
+        if (!SEG_OK(cy, cx, t, L)) continue;
+        double sc = seg_score(sx, sy, snx, sny, ns, nearv, cy, cx, t, L);
+        double step = c->step0 > 0 ? c->step0 : 1024, dth = 0.25; int moves = 0;
+        while (step >= smin && moves < c->max_moves) {
+            int moved = 0;
+            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) {
+                if (!dx && !dy) continue;
+                if (!SEG_OK(cy + dy * step, cx + dx * step, t, L)) continue;
+                const double v = seg_score(sx, sy, snx, sny, ns, nearv, cy + dy * step, cx + dx * step, t, L);
+                if (v > sc) { sc = v; cy += dy * step; cx += dx * step; moved = 1; }
+            }
+            for (int e = -1; e <= 1; e += 2) {
+                const double v = SEG_OK(cy, cx, t + e * dth, L) ? seg_score(sx, sy, snx, sny, ns, nearv, cy, cx, t + e * dth, L) : -1;
+                if (v > sc) { sc = v; t += e * dth; moved = 1; }
+                if (L + e * step < 0 || !SEG_OK(cy, cx, t, L + e * step)) continue;
+                const double w = seg_score(sx, sy, snx, sny, ns, nearv, cy, cx, t, L + e * step);
+                if (w > sc) { sc = w; L += e * step; moved = 1; }
+            }
+            if (moved) moves++; else { step *= 0.5; dth *= 0.5; }
+        }
+        if (sc > best) { best = sc; bs[0] = cy; bs[1] = cx; bs[2] = fmod(fmod(t, M_PI) + M_PI, M_PI); bs[3] = L; }
+    }
+#undef SEG_OK
+    free(sx);
+    for (int k = 0; k < 4; k++) seg[k] = bs[k];
+    if (score) *score = best;
+    return 0;
+}
+
+void umb_midline(const umb_pt *p, int n, const double seg[4], int K, double (*out)[2]) {
+    const double ux = cos(seg[2]), uy = sin(seg[2]), L = seg[3], half = K > 1 ? L / (K - 1) : L;
+    double *ac = malloc((size_t)(n > 0 ? n : 1) * sizeof *ac);
+    for (int k = 0; k < K; k++) {
+        const double tk = K > 1 ? -L + 2 * L * k / (K - 1) : 0; int m = 0;
+        for (int i = 0; i < n; i++) {
+            const double dx = p[i].x - seg[1], dy = p[i].y - seg[0], al = dx * ux + dy * uy;
+            if (fabs(al - tk) <= fmax(half, 1.0)) ac[m++] = -dx * uy + dy * ux;
+        }
+        double mid = 0;
+        if (m >= 20) { qsort(ac, (size_t)m, sizeof *ac, cmp_dbl); mid = 0.5 * (ac[(int)(0.02 * (m - 1))] + ac[(int)(0.98 * (m - 1))]); }
+        out[k][0] = seg[0] + tk * uy + mid * ux; out[k][1] = seg[1] + tk * ux - mid * uy;
+    }
+    free(ac);
+}
+
+void umb_stadium(const double a[2], const double b[2], double y, double x, double *d, double *s) {
+    const double ey = b[0] - a[0], ex = b[1] - a[1], len = hypot(ey, ex);
+    if (!(len > 1e-9)) {
+        *d = hypot(y - a[0], x - a[1]);
+        double th = atan2(y - a[0], x - a[1]); if (th < 0) th += 2 * M_PI;
+        *s = th / (2 * M_PI); if (*s >= 1) *s -= 1;
+        return;
+    }
+    const double ux = ex / len, uy = ey / len, px = x - a[1], py = y - a[0];
+    const double t = px * ux + py * uy, cr = ux * py - uy * px;   /* along u from a; across (+: left, n = u rotated +90 deg) */
+    double dist, arc;
+    if (t >= len) {   /* b's cap */
+        const double fx = t - len; dist = hypot(fx, cr);
+        const double ph = atan2(cr, fx);
+        arc = ph >= 0 ? dist * ph : 2 * len + 2 * M_PI * dist + dist * ph;
+    } else if (t <= 0) {   /* a's cap */
+        dist = hypot(t, cr);
+        double ph = atan2(cr, t); if (ph < 0) ph += 2 * M_PI;   /* [pi / 2, 3 pi / 2] */
+        arc = dist * 0.5 * M_PI + len + dist * (ph - 0.5 * M_PI);
+    } else {
+        dist = fabs(cr);
+        arc = cr >= 0 ? dist * 0.5 * M_PI + (len - t) : dist * 1.5 * M_PI + len + t;
+    }
+    const double per = 2 * len + 2 * M_PI * dist;
+    *d = dist; *s = per > 0 ? arc / per : 0; if (*s >= 1) *s -= 1; if (*s < 0) *s += 1;
+}
+
+void umb_stadium_poly(const double (*v)[2], int nv, double y, double x, double *d, double *s) {
+    if (nv <= 2) { umb_stadium(v[0], v[nv > 1 ? 1 : 0], y, x, d, s); return; }
+    double best = INFINITY, q = 0, cum = 0, cr = 0; int bk = 0; double bt = 0, Lt = 0;
+    for (int k = 0; k + 1 < nv; k++) Lt += hypot(v[k + 1][0] - v[k][0], v[k + 1][1] - v[k][1]);
+    if (!(Lt > 1e-9)) { umb_stadium(v[0], v[0], y, x, d, s); return; }
+    for (int k = 0; k + 1 < nv; k++) {   /* the nearest point: edge k, parameter t (unclamped kept for the caps) */
+        const double ey = v[k + 1][0] - v[k][0], ex = v[k + 1][1] - v[k][1], l2 = ey * ey + ex * ex, len = sqrt(l2);
+        const double t = l2 > 0 ? ((y - v[k][0]) * ey + (x - v[k][1]) * ex) / l2 : 0, tc = t < 0 ? 0 : t > 1 ? 1 : t;
+        const double dd = hypot(y - v[k][0] - tc * ey, x - v[k][1] - tc * ex);
+        if (dd < best - 1e-12) { best = dd; bk = k; bt = t; q = cum + tc * len; }
+        cum += len;
+    }
+    /* the caps: beyond the first vertex along edge 0, beyond the last along the last edge */
+    if (bk == 0 && bt <= 0) { const double a2[2] = {v[0][0], v[0][1]}, b2[2] = {v[0][0] + (v[1][0] - v[0][0]) / hypot(v[1][0] - v[0][0], v[1][1] - v[0][1]) * Lt, v[0][1] + (v[1][1] - v[0][1]) / hypot(v[1][0] - v[0][0], v[1][1] - v[0][1]) * Lt};
+        umb_stadium(a2, b2, y, x, d, s); return; }
+    if (bk == nv - 2 && bt >= 1) { const double e0 = v[nv - 1][0] - v[nv - 2][0], e1 = v[nv - 1][1] - v[nv - 2][1], el = hypot(e0, e1);
+        const double b2[2] = {v[nv - 1][0], v[nv - 1][1]}, a2[2] = {b2[0] - e0 / el * Lt, b2[1] - e1 / el * Lt};
+        umb_stadium(a2, b2, y, x, d, s); return; }
+    /* a side: the local tangent (at a vertex the mean of its two edges) decides left / right */
+    double ty = v[bk + 1][0] - v[bk][0], tx = v[bk + 1][1] - v[bk][1];
+    if (bt >= 1 && bk + 2 < nv) { ty += v[bk + 2][0] - v[bk + 1][0]; tx += v[bk + 2][1] - v[bk + 1][1]; }
+    if (bt <= 0 && bk > 0) { ty += v[bk][0] - v[bk - 1][0]; tx += v[bk][1] - v[bk - 1][1]; }
+    const double tl = hypot(ty, tx); ty /= tl; tx /= tl;
+    const double py = y - (v[bk][0] + fmin(fmax(bt, 0), 1) * (v[bk + 1][0] - v[bk][0])), px = x - (v[bk][1] + fmin(fmax(bt, 0), 1) * (v[bk + 1][1] - v[bk][1]));
+    cr = tx * py - ty * px;
+    /* the along position: a soft minimum over the edges' projections (weights exp(-(d_k - d) / tau), tau = 0.05 d + 1)
+       instead of the nearest edge's alone: inside a bend the nearest edge switches and its projection jumps by ~2 d tan(angle / 2)
+       (20 deg, d 70: 0.03 of a turn); the soft minimum spreads that over a ~tau band, so s stays continuous */
+    { const double tau = 0.05 * best + 1; double sw = 0, sq = 0, c2 = 0;
+      for (int k = 0; k + 1 < nv; k++) {
+          const double ey = v[k + 1][0] - v[k][0], ex = v[k + 1][1] - v[k][1], l2 = ey * ey + ex * ex, len = sqrt(l2);
+          const double t = l2 > 0 ? ((y - v[k][0]) * ey + (x - v[k][1]) * ex) / l2 : 0, tc = t < 0 ? 0 : t > 1 ? 1 : t;
+          /* weight by the clamped distance, position by the unclamped projection (collinear edges then agree exactly) */
+          const double w = exp(-(hypot(y - v[k][0] - tc * ey, x - v[k][1] - tc * ex) - best) / tau); sw += w; sq += w * (c2 + t * len); c2 += len;
+      }
+      q = sq / sw; }
+    const double dist = best, arc = cr >= 0 ? dist * 0.5 * M_PI + (Lt - q) : dist * 1.5 * M_PI + Lt + q, per = 2 * Lt + 2 * M_PI * dist;
+    *d = dist; *s = arc / per; if (*s >= 1) *s -= 1; if (*s < 0) *s += 1;
+}
+
 /* ---- CT slice -> points (2-D structure tensor) ---- */
 static void blur(const float *src, float *dst, float *tmp, int H, int W, double sig) {   /* separable Gaussian, clamped edges */
     if (sig <= 0) { memcpy(dst, src, (size_t)H * W * sizeof *dst); return; }
@@ -250,8 +421,7 @@ int umb_zfit(const double *z, const double *y, const double *x, int n, const dou
     return 0;
 }
 
-/* ---- axis files: control_points [{z, y, x}], linear in z, clamped at the ends (sources.c axis_at) ---- */
-typedef struct { int n; double *z, *y, *x; } umb_axis;
+/* ---- axis files: control_points [{z, y, x[, core]}], linear in z, clamped at the ends (sources.c axis_at) ---- */
 static char *slurp(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb"); if (!f) return nullptr;
     fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -259,28 +429,63 @@ static char *slurp(const char *path, size_t *len) {
     if (!t || fread(t, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(t); return nullptr; }
     fclose(f); t[n] = 0; *len = (size_t)n; return t;
 }
-static int ax_load(umb_axis *a, const char *path) {
+enum { UMB_MAXV = 64 };
+typedef struct { double z, y, x; int nv; double v[UMB_MAXV][2]; } zyxc;
+static int cmp_zyxc(const void *a, const void *b) { const double p = ((const zyxc *)a)->z, q = ((const zyxc *)b)->z; return (p > q) - (p < q); }
+int umb_axis_load(umb_axis *a, const char *path) {
     memset(a, 0, sizeof *a);
     size_t len; char *t = slurp(path, &len); if (!t) return -1;
     json *j = json_parse(t, len); free(t);
     const json *cp = json_get(j, "control_points");
     if (!cp || !cp->n) { json_free(j); return -1; }
-    zyx *e = malloc(cp->n * sizeof *e);
-    for (size_t i = 0; i < cp->n; i++) { const json *p = json_at(cp, i); e[i] = (zyx){json_num(json_get(p, "z"), 0), json_num(json_get(p, "y"), 0), json_num(json_get(p, "x"), 0)}; }
+    zyxc *e = calloc(cp->n, sizeof *e); int nv = 1;
+    for (size_t i = 0; i < cp->n; i++) {
+        const json *p = json_at(cp, i), *c = json_get(p, "core");
+        e[i].z = json_num(json_get(p, "z"), 0); e[i].y = json_num(json_get(p, "y"), 0); e[i].x = json_num(json_get(p, "x"), 0);
+        e[i].nv = c && c->n >= 2 ? (int)(c->n < UMB_MAXV ? c->n : UMB_MAXV) : 0;
+        for (int k = 0; k < e[i].nv; k++) { const json *q = json_at(c, (size_t)k); e[i].v[k][0] = json_num(json_at(q, 0), e[i].y); e[i].v[k][1] = json_num(json_at(q, 1), e[i].x); }
+        if (e[i].nv > nv) nv = e[i].nv;
+    }
     json_mark_read(j);
-    qsort(e, cp->n, sizeof *e, cmp_zyx);
-    a->n = (int)cp->n; a->z = malloc(3 * cp->n * sizeof(double)); a->y = a->z + cp->n; a->x = a->y + cp->n;
-    for (int i = 0; i < a->n; i++) { a->z[i] = e[i].z; a->y[i] = e[i].y; a->x[i] = e[i].x; }
+    qsort(e, cp->n, sizeof *e, cmp_zyxc);
+    const size_t n = cp->n;
+    a->n = (int)n; a->nv = nv; a->has_core = nv >= 2;
+    a->z = malloc((3 + 2 * (size_t)nv) * n * sizeof(double)); a->y = a->z + n; a->x = a->y + n; a->cv = a->x + n;
+    for (size_t i = 0; i < n; i++) {
+        a->z[i] = e[i].z; a->y[i] = e[i].y; a->x[i] = e[i].x;
+        for (int k = 0; k < nv; k++) {
+            double *o = a->cv + ((size_t)i * nv + k) * 2;
+            if (e[i].nv < 2) { o[0] = e[i].y; o[1] = e[i].x; continue; }
+            const double u = nv > 1 ? (double)k * (e[i].nv - 1) / (nv - 1) : 0; const int k0 = (int)fmin(floor(u), e[i].nv - 2); const double f = u - k0;
+            o[0] = e[i].v[k0][0] + f * (e[i].v[k0 + 1][0] - e[i].v[k0][0]); o[1] = e[i].v[k0][1] + f * (e[i].v[k0 + 1][1] - e[i].v[k0][1]);
+        }
+    }
     free(e); json_free(j);
     return 0;
 }
-static void ax_at(const umb_axis *a, double z, double *y, double *x) {
-    if (z <= a->z[0]) { *y = a->y[0]; *x = a->x[0]; return; }
-    if (z >= a->z[a->n - 1]) { *y = a->y[a->n - 1]; *x = a->x[a->n - 1]; return; }
-    int lo = 0, hi = a->n - 1; while (hi - lo > 1) { const int m = (lo + hi) / 2; if (a->z[m] <= z) lo = m; else hi = m; }
-    const double t = a->z[hi] > a->z[lo] ? (z - a->z[lo]) / (a->z[hi] - a->z[lo]) : 0;
-    *y = a->y[lo] + t * (a->y[hi] - a->y[lo]); *x = a->x[lo] + t * (a->x[hi] - a->x[lo]);
+void umb_axis_free(umb_axis *a) { free(a->z); memset(a, 0, sizeof *a); }
+static void ax_seg(const umb_axis *a, double z, int *lo, int *hi, double *t) {
+    if (z <= a->z[0]) { *lo = *hi = 0; *t = 0; return; }
+    if (z >= a->z[a->n - 1]) { *lo = *hi = a->n - 1; *t = 0; return; }
+    int l = 0, h = a->n - 1; while (h - l > 1) { const int m = (l + h) / 2; if (a->z[m] <= z) l = m; else h = m; }
+    *lo = l; *hi = h; *t = a->z[h] > a->z[l] ? (z - a->z[l]) / (a->z[h] - a->z[l]) : 0;
 }
+void umb_axis_at(const umb_axis *a, double z, double *y, double *x) {
+    int l, h; double t; ax_seg(a, z, &l, &h, &t);
+    *y = a->y[l] + t * (a->y[h] - a->y[l]); *x = a->x[l] + t * (a->x[h] - a->x[l]);
+}
+void umb_core_poly_at(const umb_axis *a, double z, double (*v)[2]) {
+    int l, h; double t; ax_seg(a, z, &l, &h, &t);
+    for (int k = 0; k < a->nv; k++) for (int d = 0; d < 2; d++) {
+        const double p = a->cv[((size_t)l * a->nv + k) * 2 + d], q = a->cv[((size_t)h * a->nv + k) * 2 + d]; v[k][d] = p + t * (q - p);
+    }
+}
+void umb_core_at(const umb_axis *a, double z, double pa[2], double pb[2]) {
+    double (*v)[2] = malloc((size_t)a->nv * sizeof *v); umb_core_poly_at(a, z, v);
+    pa[0] = v[0][0]; pa[1] = v[0][1]; pb[0] = v[a->nv - 1][0]; pb[1] = v[a->nv - 1][1]; free(v);
+}
+#define ax_load umb_axis_load
+#define ax_at umb_axis_at
 /* distance stats (mm) of the points (z, y, x)[n] against the reference axis, over the points inside the reference's z range */
 static int dist_stats(const umb_axis *ref, const double *z, const double *y, const double *x, int n, double um0, double st[4]) {
     double *d = malloc((size_t)(n > 0 ? n : 1) * sizeof *d); int m = 0;
@@ -318,7 +523,7 @@ int cmd_axis_diff(int argc, char **argv) {
     for (int i = 0; i < n; i++) { z[i] = z0 + i * dz; ax_at(&a, z[i], &y[i], &x[i]); }
     double st[4]; dist_stats(&b, z, y, x, n, um0, st);
     printf("axis-diff %s vs %s: z %.0f..%.0f, %d samples: median %.3f mm, p90 %.3f mm, max %.3f mm\n", argv[2], argv[3], z0, z1, (int)st[0], st[1], st[2], st[3]);
-    free(z); free(a.z); free(b.z);
+    free(z); umb_axis_free(&a); umb_axis_free(&b);
     return 0;
 }
 
@@ -329,6 +534,7 @@ typedef struct {
     umb_pt *p; int n;
     double cen[2]; long long ncen;
     double est[2], score; int ok, inside;
+    double seg[4]; int segok;   /* --core: the segment fit (cy, cx, theta, L) */
 } umb_slice;
 
 typedef struct {   /* one input row span shared by the slices of a chunk row */
@@ -336,7 +542,7 @@ typedef struct {   /* one input row span shared by the slices of a chunk row */
     const uint8_t *buf[4]; int r0, H, W;   /* CT: buf[0]; fields: t1 t2 t5 w */
     int s; double thr, sig_d, sig_t, min_coh; int stride;   /* CT */
     double org[3], h, f; int pool;   /* fields: origin (native), cell edge (native), native -> level-0 factor, pooling */
-    umb_slice *sl; const umb_cfg *cfg; uint64_t seed;
+    umb_slice *sl; const umb_cfg *cfg; uint64_t seed; int core;
 } umb_job;
 
 static int slice_points(const umb_job *J, umb_slice *S) {
@@ -388,6 +594,7 @@ static void *umb_worker(void *arg) {
         umb_slice *S = &P->s[i];
         if (P->phase == 0) { if (slice_points(P->J, S)) atomic_fetch_add(&P->fail, 1); continue; }
         S->ok = umb_estimate(S->p, S->n, P->J->cfg, P->J->seed + (uint64_t)llround(S->z), S->est, &S->score, &S->inside) == 0;
+        if (P->J->core && S->ok && S->inside) { double sc; S->segok = umb_segment(S->p, S->n, P->J->cfg, P->J->seed + (uint64_t)llround(S->z), S->est, S->seg, &sc) == 0; }
     }
     return nullptr;
 }
@@ -414,7 +621,10 @@ static void usage_umb(void) {
         "  --zfit-mm 4.7     LOWESS half width (villa's measured 4.7 mm; 0: each slice's own estimate)\n"
         "  --uncrush 1.5     villa un-crush beta (their measured setting; vs 0: lower median on 1667 / P4 / Paris3 and 1203's clear core, DESIGN 11-27); --samples 10000 --cands 1000 --near-mm 0.94 --seed 1\n"
         "  --min-pts 200     slices with fewer points are skipped (reported); --threads 6; --csv FILE per-slice table\n"
-        "  --ref AXIS.json   also report the per-z distance (mm) of the fitted, raw and CT-centroid axes from AXIS\n");
+        "  --ref AXIS.json   also report the per-z distance (mm) of the fitted, raw and CT-centroid axes from AXIS\n"
+        "  --core 1          flattened scrolls: also fit the collapsed core per slice (umb_segment started at the vote, then its 9-vertex\n"
+        "                    midline umb_midline) and write it per control point as \"core\": [[y, x] x 9] (LOWESS along z vertex by vertex);\n"
+        "                    the point (y, x) is then the middle vertex, the vote's own point stays in vote_y / vote_x\n");
 }
 
 int cmd_umbilicus(int argc, char **argv) {
@@ -433,8 +643,9 @@ int cmd_umbilicus(int argc, char **argv) {
     const int rows = opt_atoi("--rows", opt(argc, argv, "--rows", "4")), nt = opt_atoi("--threads", opt(argc, argv, "--threads", "6"));
     const int min_pts = opt_atoi("--min-pts", opt(argc, argv, "--min-pts", "200"));
     const uint64_t seed = (uint64_t)opt_atoll("--seed", opt(argc, argv, "--seed", "1"));
+    const int core = opt_atoi("--core", opt(argc, argv, "--core", "0"));
     if (!(dz > 0) || rows < 1 || !(zfit >= 0)) { fprintf(stderr, "umbilicus: bad --dz-mm / --rows / --zfit-mm\n"); return 2; }
-    umb_job J = {.cfg = &cfg, .seed = seed};
+    umb_job J = {.cfg = &cfg, .seed = seed, .core = core};
     J.thr = opt_atof("--thr", opt(argc, argv, "--thr", "0"));
     J.min_coh = opt_atof("--min-coh", opt(argc, argv, "--min-coh", "0.2"));
     J.sig_d = opt_atof("--sigma", opt(argc, argv, "--sigma", "1"));
@@ -542,18 +753,59 @@ int cmd_umbilicus(int argc, char **argv) {
         umb_zfit(ez, ey, ex, nok, qz, ns, zfit, 3, fy, fx, &nfall);
         if (nfall) UFSM_DEFAULTED("umbilicus: %d slices kept their own estimate (fewer than 3 weighted estimates within +-%.1f mm)", nfall, zfit / v);
     } else for (int i = 0; i < ns; i++) { fy[i] = sl[i].ok && sl[i].inside ? sl[i].est[0] : NAN; fx[i] = sl[i].ok && sl[i].inside ? sl[i].est[1] : NAN; }
+    enum { KV = 9 };   /* --core: midline vertices per slice */
+    double *cbuf = nullptr, *wy = nullptr, *wx = nullptr, *ly = nullptr, *lx = nullptr;   /* ly / lx: ns x KV fitted vertices */
+    if (core) {
+        double *gz = cbuf = malloc((size_t)ns * (4 + 4 * KV) * sizeof *gz), *gy = gz + ns, *gx = gy + ns * KV;
+        wy = gx + ns * KV; wx = wy + ns; ly = wx + ns; lx = ly + (size_t)ns * KV;
+        double *ty = malloc((size_t)ns * 4 * sizeof *ty), *tx = ty + ns, *oy = tx + ns, *ox = oy + ns;
+        int ng = 0; double pvy = 0, pvx = 0;
+        for (int i = 0; i < ns; i++) {
+            if (!sl[i].segok) continue;
+            double mid[KV][2]; umb_midline(sl[i].p, sl[i].n, sl[i].seg, KV, mid);
+            const double vy0 = sin(sl[i].seg[2]), vx0 = cos(sl[i].seg[2]);
+            const int flip = ng && vy0 * pvy + vx0 * pvx < 0;   /* one orientation along z (the segment is unsigned) */
+            pvy = flip ? -vy0 : vy0; pvx = flip ? -vx0 : vx0;
+            for (int k = 0; k < KV; k++) { const int kk = flip ? KV - 1 - k : k; gy[(size_t)k * ns + ng] = mid[kk][0]; gx[(size_t)k * ns + ng] = mid[kk][1]; }
+            gz[ng++] = sl[i].z;
+        }
+        if (!ng) { fprintf(stderr, "umbilicus: --core: no slice gave a segment\n"); return 1; }
+        int nfmax = 0;
+        for (int k = 0; k < KV; k++) {
+            int nf = 0;
+            if (zfit > 0) umb_zfit(gz, gy + (size_t)k * ns, gx + (size_t)k * ns, ng, qz, ns, zfit, 3, oy, ox, &nf);
+            else for (int i = 0, m = 0; i < ns; i++) { if (m < ng && gz[m] == qz[i]) { oy[i] = gy[(size_t)k * ns + m]; ox[i] = gx[(size_t)k * ns + m]; m++; } else oy[i] = ox[i] = NAN; }
+            for (int i = 0; i < ns; i++) { ly[(size_t)i * KV + k] = oy[i]; lx[(size_t)i * KV + k] = ox[i]; }
+            if (nf > nfmax) nfmax = nf;
+        }
+        free(ty);
+        if (nfmax) UFSM_DEFAULTED("umbilicus: --core: up to %d slices kept their own midline vertex (fewer than 3 weighted estimates within +-%.1f mm)", nfmax, zfit / v);
+        double lm = 0; int nl = 0;
+        for (int i = 0; i < ns; i++) { if (isnan(ly[(size_t)i * KV])) continue; double a = 0; for (int k = 1; k < KV; k++) a += hypot(ly[(size_t)i * KV + k] - ly[(size_t)i * KV + k - 1], lx[(size_t)i * KV + k] - lx[(size_t)i * KV + k - 1]); lm += a; nl++; }
+        fprintf(stderr, "umbilicus: --core: %d slices with a core, mean fitted core length %.2f mm (%d-vertex midline)\n", ng, nl ? lm / nl / v : 0.0, KV);
+        for (int i = 0; i < ns; i++) { wy[i] = fy[i]; wx[i] = fx[i]; const double cy0 = ly[(size_t)i * KV + KV / 2], cx0 = lx[(size_t)i * KV + KV / 2];
+            if (!isnan(cy0) && !isnan(cx0)) { fy[i] = cy0; fx[i] = cx0; } else fy[i] = fx[i] = NAN; }
+    }
     FILE *f = fopen(out, "w");
     if (!f) { fprintf(stderr, "umbilicus: cannot write %s\n", out); return 1; }
     fprintf(f, "{\"control_points\":[");
     int nw = 0, nnan = 0;
     for (int i = 0; i < ns; i++) {
         if (isnan(fy[i]) || isnan(fx[i])) { nnan++; continue; }
-        json_fprintf(f, "%s{\"z\":%.1f,\"y\":%.2f,\"x\":%.2f,\"raw_y\":%.2f,\"raw_x\":%.2f,\"cen_y\":%.2f,\"cen_x\":%.2f,\"points\":%d,\"inside\":%d}", nw++ ? "," : "", sl[i].z, fy[i], fx[i],
+        json_fprintf(f, "%s{\"z\":%.1f,\"y\":%.2f,\"x\":%.2f,\"raw_y\":%.2f,\"raw_x\":%.2f,\"cen_y\":%.2f,\"cen_x\":%.2f,\"points\":%d,\"inside\":%d", nw++ ? "," : "", sl[i].z, fy[i], fx[i],
                      sl[i].ok ? sl[i].est[0] : NAN, sl[i].ok ? sl[i].est[1] : NAN, sl[i].cen[0], sl[i].cen[1], sl[i].n, sl[i].inside);
+        if (core) {
+            double cl = 0; for (int k = 1; k < KV; k++) cl += hypot(ly[(size_t)i * KV + k] - ly[(size_t)i * KV + k - 1], lx[(size_t)i * KV + k] - lx[(size_t)i * KV + k - 1]);
+            fprintf(f, ",\"core\":[");
+            for (int k = 0; k < KV; k++) json_fprintf(f, "%s[%.2f,%.2f]", k ? "," : "", ly[(size_t)i * KV + k], lx[(size_t)i * KV + k]);
+            json_fprintf(f, "],\"core_len_mm\":%.3f,\"vote_y\":%.2f,\"vote_x\":%.2f,\"seg\":[%.2f,%.2f,%.4f,%.2f]", cl / v, wy[i], wx[i],
+                         sl[i].segok ? sl[i].seg[0] : NAN, sl[i].segok ? sl[i].seg[1] : NAN, sl[i].segok ? sl[i].seg[2] : NAN, sl[i].segok ? sl[i].seg[3] : NAN);
+        }
+        fputc('}', f);
     }
     json_fprintf(f, "],\"method\":\"ufsm umbilicus: sheet-normal voting per slice (villa vc_gen_umbilicus port) + LOWESS along z\",\"source\":\"%s\","
-                 "\"um0\":%.4f,\"dz_mm\":%.3f,\"rows\":%d,\"zfit_mm\":%.3f,\"uncrush\":%.3f,\"samples\":%d,\"cands\":%d,\"near_mm\":%.3f,\"seed\":%llu}\n",
-                 src_desc, um0, dz / v, rows, zfit / v, cfg.uncrush, cfg.nsamp, cfg.ncand, cfg.near / v, (unsigned long long)seed);
+                 "%s\"um0\":%.4f,\"dz_mm\":%.3f,\"rows\":%d,\"zfit_mm\":%.3f,\"uncrush\":%.3f,\"samples\":%d,\"cands\":%d,\"near_mm\":%.3f,\"seed\":%llu}\n",
+                 src_desc, core ? "\"core\":\"umb_segment per slice, its 9-vertex midline (umb_midline) LOWESS-fitted vertex by vertex; y / x = the middle vertex\"," : "", um0, dz / v, rows, zfit / v, cfg.uncrush, cfg.nsamp, cfg.ncand, cfg.near / v, (unsigned long long)seed);
     if (fclose(f)) { fprintf(stderr, "umbilicus: write error %s\n", out); return 1; }
     if (nnan) fprintf(stderr, "umbilicus: %d slices without a fitted point (no estimate within the window) left out\n", nnan);
     fprintf(stderr, "umbilicus: %d control points -> %s\n", nw, out);
@@ -580,10 +832,10 @@ int cmd_umbilicus(int argc, char **argv) {
         printf("  vote + zfit        %4d   %8.3f   %7.3f   %7.3f\n", (int)s1[0], s1[1], s1[2], s1[3]);
         printf("  vote per slice     %4d   %8.3f   %7.3f   %7.3f\n", (int)s2[0], s2[1], s2[2], s2[3]);
         printf("  centroid           %4d   %8.3f   %7.3f   %7.3f\n", (int)s3[0], s3[1], s3[2], s3[3]);
-        free(ry); free(ra.z);
+        free(ry); umb_axis_free(&ra);
     }
     for (int i = 0; i < ns; i++) free(sl[i].p);
-    free(sl); free(ez);
+    free(sl); free(ez); free(cbuf);
     store_close(st);
     return 0;
 }
