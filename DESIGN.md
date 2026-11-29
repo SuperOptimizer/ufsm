@@ -6,6 +6,62 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## spiral-diffeo: the winding as an ideal spiral pulled back through a radial diffeomorphism; REJECTED as a refinement, kept opt-in (2026-11-27, branch diffeo-20261127, diffeo)
+
+Idea (lead / user): a smooth invertible map of each box onto an ideal spiral cannot create, merge or split sheets, so it should reject
+w24's confident spurious phase wraps (1667 C10 / C12). Prior art: Henderson, arXiv 2512.04927 (WACV 2026), a 3-D SVF fit to an idealised
+spiral over a whole scroll. We treat it as design prior art and did not port it: it needs their nnU-Net path graphs.
+
+**Model** (`ufsm spiral-diffeo FIELDS --out MODEL [--init MODEL] [--fields2 DIR]`, src/diffeo.c):
+- The map moves points along the rays from the umbilicus only: R(r, theta, z) = r_c + p0 (U - U_c), U = A(theta, z) + rho0 * integral exp(g) dr.
+  Tangential motion only shifts S = R / p0 - dir theta / 2 pi like a radial move, so the radial map covers every reachable winding field.
+- det J = exp(g) R / r > 0 analytically, with no folding penalty and no scaling-and-squaring. Each fit reports its min det J, and the
+  test also checks that the written model increases outward.
+- Lattice: g on (z, theta, r), A on (z, theta), log rho0 global. Data: robust (Cauchy 0.2 turn) confidence-weighted phase, sign-free
+  normals in the local basis, log density; optional tether to the init U. The energy is first differences of g plus second differences
+  of A.
+- Optimisation: Adam with an analytic adjoint (`dfo_gradcheck`). A second field set is mapped by um / origin. The output is a fit model
+  (L = h lattice), scored by `ufsm fit FIELDS --model M --cpu --codes ...`. Re-scoring try9's saved C10 model on the CPU gives the
+  same ids 0.9381.
+
+**Synthetic** (tests/test_spiral_diffeo.c: dir +1, pitch 24, radial wave +-5 and tangential wobble +-4 voxels, one extra turn over a
+one-pitch band in half the box):
+
+| | warp recovered (< 0.1 turn) | right beyond the spurious band | det J min |
+|---|---|---|---|
+| spiral-diffeo (ideal-spiral init, right count) | 1.000 | 1.000 | 0.43 |
+| ufsm fit --uw-repair 8 | (gauge mixed) | 0.000 | - |
+
+With a patch of arc +-50 voxels both reject the sheet. With the energy scaled down 1000x the diffeo still rejects it, because local
+descent from the right count does not cross a full turn. With the patch over the whole box no method can tell the sheet is spurious.
+
+**wbench boxes** (box fit only, REP 0, so ids0 / p05x; arc 2, init 100 + 200 steps; ~2-7 min per box on 6 threads; try9 fields with
+try9's own fit as init, vs bl-t9's rows):
+
+| set | n | ids0 diffeo - try9 | p05x diffeo - try9 |
+|---|---|---|---|
+| packed (C19 C21 C22 C24) | 4 | -0.030 [-0.039, -0.022] | -0.049 [-0.066, -0.039] |
+| controls | 16 | -0.020 [-0.029, -0.013] | -0.035 [-0.046, -0.026] |
+| all | 20 | -0.022 [-0.030, -0.015] | -0.038 [-0.047, -0.029] |
+
+On 3 boxes, the other inputs (ids0 C10 / C12 / C19; try9 0.938 / 0.992 / 0.683, w24-2000 0.365 / 0.524 / 0.545, condnet fz-phbm
+0.941 / 0.991 / 0.682):
+
+| fields | init | C10 | C12 | C19 |
+|---|---|---|---|---|
+| w24 | try9 fit | 0.924 | 0.921 | 0.571 |
+| w24 | w24 fit | 0.374 | 0.510 | 0.508 |
+| try9 + w24 | try9 fit | 0.937 | 0.971 | 0.647 |
+
+- What the map does in practice: it keeps the count it starts from. From try9's count it lifts w24 from 0.37 to 0.92 on C10, but that
+  is try9's count carried over. From w24's own wrong count it stays at w24's level.
+- On every input it ends below the try9 fit alone.
+- The loss is in the data stage, not the representation: C12 init fit only (no data steps) scores ids0 0.991-0.992 at arc 1-2,
+  equal to try9's 0.9916. After 200 data steps it falls to 0.976.
+- A likely cause is the radial-only form: try9's fit is not monotone in r on 0.4-8 % of segments (C19 8.1 %). Pulling such a fit to
+  a monotone W moves real sheets, and C19's integers changed on 41 % of the box (recount 0.41).
+- Verdict: no gain over try9 or condnet's fusion. Merged as an opt-in command only (no other path changed); not for the unroll.
+  Rows: /vesuvius/ufsm/diffeo/res/, stats inputs st/.
 ## Building ufsm on a pod without CMake: scripts/toolchain/hostfs-make.sh (2026-11-29, branch podbuild-20261129)
 
 The microc hostfs image (RunPod template rf87mmy5a7) has mcc, its libc, make, ar / ld, sh / awk / sed, but no CMake (C++).
@@ -376,6 +432,9 @@ Why fit's output moved:
 - 2026-11-29: the pin moved to cc4c1f3 (microc main with unrollamp: no auto-unroll when the loop body takes the counter's
   address). Against cde3b96, 0 of 137 release and 0 of 180 verify PTX texts differ, and so does host code in 0 of 726 objects. The
   CPU fast tier: 192 PASS, 0 FAIL. The GPU half was not rerun, because the code it runs is unchanged.
+- 2026-11-29: then to 394e7d9 (+ ptxcap: when the driver's maximum PTX version is below the kernels', mcudahw stops with one message).
+  PTX and host code are unchanged against cc4c1f3 (0 / 137, 0 / 180, 0 / 726); only the linked libmcudahw differs. The CPU fast tier
+  is 192 PASS; a card-1 GPU subset of 8 tests (train_every0, pipeline_cli, restore_task, heads, scan_norm, gpu_input, ...) all PASS.
 
 ## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
 

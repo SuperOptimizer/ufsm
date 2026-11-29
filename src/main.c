@@ -382,6 +382,7 @@ static int usage(void) {
         "  ufsm field-disagree OUT FIELDS1 FIELDS2 .. [--gt ORACLE] [--labelled ROOT KEY --lab-um U] [--region 512 --frame-um U]   where models' fit fields disagree (position, normal wrap count, winding mod 4): volume + ranked labelling regions\n"
         "  ufsm field-blend <out> <fields1> <fields2> ... [--weights a,b,..] [--tile SZ,SY,SX --grids z,y,x:..] [--conf mean] [--paste F [--box z,y,x,nz,ny,nx]] [--plane-w GROUP=a,b,..:..]  fit fields averaged (phase: confidence-weighted complex mean; --tile: overlapping predicts, centre-weighted)\n"
         "  ufsm wind-score <sweep-dir> <codes-root> <codes-key>             the fit --codes score of a predict --cond-sweep winding raster\n"
+        "  ufsm spiral-diffeo FIELDS --out MODEL [--init MODEL] [--fields2 DIR]  winding as an ideal spiral pulled back through a radial diffeomorphism (src/diffeo.h)\n"
         "  ufsm store-bench <root> <array-key> [--box 128,256,512] [--n 8] [--par 1] [--threads 16]   HTTP zarr fetch benchmark\n"
         "  ufsm z3-diff <root-a> <key-a> <root-b> <key-b> [--box ..]   two uint8 arrays: differing voxels, |a-b| histogram, flips across 128\n"
         "  ufsm phase-pack ROOT KEY OUT --row R [--level 19] [--threads 8] / phase-unpack IN DIR / phase-cmp RA KA RB KB --row R   6-bit phase-label transfer\n"
@@ -5052,6 +5053,7 @@ int cmd_fiber_onfly(int argc, char **argv);
 int cmd_codes_onfly(int argc, char **argv);
 int cmd_fiber_link(int argc, char **argv);     /* src/fiberlink.c */
 int cmd_count_field(int argc, char **argv);   /* src/countfield.c */
+int cmd_spiral_diffeo(int argc, char **argv);   /* src/diffeo.c */
 int cmd_hires_phase(int argc, char **argv);   /* src/hiresphase.c */
 int cmd_phase_gate(int argc, char **argv);   /* src/phasegate.c */
 int cmd_ct_cal(int argc, char **argv);   /* src/ctcal.c */
@@ -5325,6 +5327,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "papyrus-labels")) return cmd_papyrus_labels(argc, argv);
     if (!strcmp(cmd, "overlay")) return cmd_overlay(argc, argv);
     if (!strcmp(cmd, "wind-score")) return cmd_wind_score(argc, argv);
+    if (!strcmp(cmd, "spiral-diffeo")) return cmd_spiral_diffeo(argc, argv);
     if (!strcmp(cmd, "latvol")) { int cmd_latvol(int, char **); return cmd_latvol(argc, argv); }   /* a CT group as latent cells, a drop-in CT source (src/latvol.h, latvol_cli.c) */
     if (!strcmp(cmd, "codec-fit")) { int cmd_codec_fit(int, char **); return cmd_codec_fit(argc, argv); }   /* the learned input codec, stage 1 + its KLT pre-check (src/lcodec.h) */
     if (!strcmp(cmd, "latvol-check")) { int cmd_latvol_check(int, char **); return cmd_latvol_check(argc, argv); }
