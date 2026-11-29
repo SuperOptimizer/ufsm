@@ -477,6 +477,66 @@ static int cmd_triplets(int argc, char **argv) {
     free(ps); free(ng); free(gap); free(ts); free(tb); dvf_free(&D); return 0;
 }
 
+/* tricmp: two sheet-identity features on the same triplets (merge-flag --sheet-pairs tsv + pfeats-order feature files), paired: per gap bin
+   both accuracies P(score(a, s) > score(a, b)), their difference with a paired bootstrap 95 % interval (triplets resampled with
+   replacement, --boot draws), and both pair AUCs. A feature is FILE.dvf:BLOCK (tok | dense | ink; default dense: the whole row of a
+   dino-pfeats file) or try9 (-|phase turns| from the tsv). --boxes LIST (comma-separated tsv box names, or @FILE one per line): only those */
+static int tri_feat(const char *spec, dvf *D, int *a0, int *a1) {   /* 0 dvf block, 1 try9, -1 error */
+    if (!strcmp(spec, "try9")) return 1;
+    char p[1024]; snprintf(p, sizeof p, "%s", spec); char *c = strrchr(p, ':'); const char *blk = "dense";
+    if (c && (!strcmp(c + 1, "tok") || !strcmp(c + 1, "dense") || !strcmp(c + 1, "ink"))) { *c = 0; blk = c + 1; }
+    if (dvf_read(D, p, "tok,dense,ink")) return -1;
+    if (!strcmp(blk, "tok")) { *a0 = 0; *a1 = D->H.E; } else if (!strcmp(blk, "dense")) { *a0 = D->H.E; *a1 = D->H.E + D->H.nd; } else { *a0 = D->H.E + D->H.nd; *a1 = D->H.F; }
+    if (*a1 <= *a0) { fprintf(stderr, "dinovol-probe tricmp: %s: empty %s block\n", p, blk); return -1; }
+    return 0;
+}
+static int cmd_tricmp(int argc, char **argv) {
+    const char *tsv = opt(argc, argv, "--pairs", nullptr), *sc = opt(argc, argv, "--scroll", nullptr), *fa = opt(argc, argv, "--a", nullptr), *fb = opt(argc, argv, "--b", nullptr);
+    const char *bx = opt(argc, argv, "--boxes", ""), *tag = opt(argc, argv, "--tag", ""); const int nboot = opt_atoi("--boot", opt(argc, argv, "--boot", "2000"));
+    if (!tsv || !sc || !fa || !fb) { fprintf(stderr, "usage: ufsm dinovol-probe tricmp --pairs PAIRS.tsv --scroll S --a F.dvf[:tok|dense|ink]|try9 --b ... [--boxes B1,B2|@FILE] [--boot 2000] [--tag T]\n"); return 2; }
+    char (*keep)[64] = nullptr; int nkeep = 0;
+    if (bx[0]) { keep = malloc(sizeof *keep * 4096);
+        if (bx[0] == '@') { FILE *kf = fopen(bx + 1, "r"); char l[256]; if (!kf) { fprintf(stderr, "dinovol-probe tricmp: cannot read %s\n", bx + 1); return 1; }
+                            while (nkeep < 4096 && fgets(l, sizeof l, kf)) { l[strcspn(l, " \t\r\n")] = 0; if (l[0] && l[0] != '#') snprintf(keep[nkeep++], 64, "%s", l); } fclose(kf); }
+        else { char *t = strdup(bx), *sv = nullptr; for (char *q = strtok_r(t, ",", &sv); q && nkeep < 4096; q = strtok_r(nullptr, ",", &sv)) snprintf(keep[nkeep++], 64, "%s", q); free(t); } }
+    dvf DA = {0}, DB = {0}; int a0 = 0, a1 = 0, b0 = 0, b1 = 0; const int ka = tri_feat(fa, &DA, &a0, &a1), kb = tri_feat(fb, &DB, &b0, &b1);
+    if (ka < 0 || kb < 0) return 1;
+    FILE *f = fopen(tsv, "r"); if (!f) return 1; char ln[2048]; long n = 0, cap = 1024, row = 0;
+    float *gap = malloc(sizeof(float) * cap), *ts = malloc(sizeof(float) * cap), *tb = malloc(sizeof(float) * cap); long *ri = malloc(sizeof(long) * cap);
+    while (fgets(ln, sizeof ln, f)) { if (ln[0] == '#') continue; char box[64], s2[32]; float gg, ds, db, t1, t2;
+        if (sscanf(ln, "%63s %31s %f %f %f %f %f", box, s2, &gg, &ds, &db, &t1, &t2) != 7 || strcmp(s2, sc)) continue;
+        const long r = row++; int ok = !nkeep; for (int k = 0; k < nkeep && !ok; k++) ok = !strcmp(keep[k], box);
+        if (!ok) continue;
+        if (n == cap) { cap *= 2; gap = realloc(gap, sizeof(float) * cap); ts = realloc(ts, sizeof(float) * cap); tb = realloc(tb, sizeof(float) * cap); ri = realloc(ri, sizeof(long) * cap); }
+        gap[n] = gg; ts[n] = t1; tb[n] = t2; ri[n] = r; n++; }
+    fclose(f);
+    if ((!ka && DA.n != 3 * row) || (!kb && DB.n != 3 * row)) { fprintf(stderr, "dinovol-probe tricmp: feature rows %ld / %ld for %ld %s triplets\n", DA.n, DB.n, row, sc); return 1; }
+    /* per triplet: score pairs (same, adjacent) of both features */
+    double *sa = malloc(sizeof(double) * n * 4);
+    for (long i = 0; i < n; i++) for (int w = 0; w < 2; w++) {
+        const int k = w ? kb : ka; const dvf *D = w ? &DB : &DA; const int c0 = w ? b0 : a0, c1 = w ? b1 : a1; double cs, cb;
+        if (k == 1) { cs = -ts[i]; cb = -tb[i]; }
+        else { const long r = ri[i]; const float *a = D->X + (size_t)(3 * r) * D->Fs + c0, *s = D->X + (size_t)(3 * r + 1) * D->Fs + c0, *b = D->X + (size_t)(3 * r + 2) * D->Fs + c0;
+               cs = cosf16(a, s, c1 - c0); cb = cosf16(a, b, c1 - c0); }
+        sa[4 * i + 2 * w] = cs; sa[4 * i + 2 * w + 1] = cb; }
+    const double ge[5] = {0, 50, 100, 200, 1e30}; long *idx = malloc(sizeof(long) * n); double *p1 = malloc(sizeof(double) * n), *g1 = malloc(sizeof(double) * n), *bd = malloc(sizeof(double) * (nboot > 0 ? nboot : 1));
+    uint64_t rs = 0x9e3779b97f4a7c15ull;
+    for (int bin = -1; bin < 4; bin++) {
+        long m = 0; for (long i = 0; i < n; i++) if (bin < 0 || (gap[i] >= ge[bin] && gap[i] < ge[bin + 1])) idx[m++] = i;
+        double wa = 0, wb = 0; for (long j = 0; j < m; j++) { const double *q = sa + 4 * idx[j]; wa += q[0] > q[1]; wb += q[2] > q[3]; }
+        double aucv[2]; for (int w = 0; w < 2; w++) { for (long j = 0; j < m; j++) { p1[j] = sa[4 * idx[j] + 2 * w]; g1[j] = sa[4 * idx[j] + 2 * w + 1]; } aucv[w] = pair_auc(p1, g1, m); }
+        for (int t = 0; t < nboot && m; t++) { double d = 0;
+            for (long j = 0; j < m; j++) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; const double *q = sa + 4 * idx[rs % (uint64_t)m]; d += (double)(q[0] > q[1]) - (double)(q[2] > q[3]); }
+            bd[t] = d / m; }
+        for (int i = 1; i < nboot; i++) { const double v = bd[i]; int j = i - 1; while (j >= 0 && bd[j] > v) { bd[j + 1] = bd[j]; j--; } bd[j + 1] = v; }
+        const double lo = nboot && m ? bd[(int)(0.025 * nboot)] : NAN, hi = nboot && m ? bd[(int)(0.975 * nboot) < nboot ? (int)(0.975 * nboot) : nboot - 1] : NAN;
+        if (bin < 0) printf("tricmp %s %s all     ", tag, sc); else printf("tricmp %s %s %g-%g%*s", tag, sc, ge[bin], ge[bin + 1] > 1e29 ? INFINITY : ge[bin + 1], bin == 3 ? 4 : bin == 0 ? 3 : 1, "");
+        printf(" n %6ld | acc a %.3f b %.3f d %+.3f [%+.3f, %+.3f] | auc a %.3f b %.3f\n", m, m ? wa / m : NAN, m ? wb / m : NAN, m ? (wa - wb) / m : NAN, lo, hi, aucv[0], aucv[1]);
+    }
+    free(sa); free(idx); free(p1); free(g1); free(bd); free(gap); free(ts); free(tb); free(ri); free(keep); if (!ka) dvf_free(&DA); if (!kb) dvf_free(&DB);
+    return 0;
+}
+
 /* stats: the normalisation statistics of every scan a crop list uses, CPU only (so feats does not hold a GPU while it reads them) */
 static int cmd_stats(int argc, char **argv) {
     const char *root = opt(argc, argv, "--root", "/vesuvius/ufsm/v2/ct"), *cdir = opt(argc, argv, "--crops", nullptr), *list = opt(argc, argv, "--list", nullptr),
@@ -503,10 +563,11 @@ int cmd_dinovol_probe(int argc, char **argv) {
     if (!strcmp(m, "stats")) return cmd_stats(argc, argv);
     if (!strcmp(m, "pfeats")) return cmd_pfeats(argc, argv);
     if (!strcmp(m, "triplets")) return cmd_triplets(argc, argv);
+    if (!strcmp(m, "tricmp")) return cmd_tricmp(argc, argv);
     if (!strcmp(m, "feats")) return cmd_feats(argc, argv);
     if (!strcmp(m, "fit")) return cmd_fit(argc, argv);
     if (!strcmp(m, "apply")) return cmd_apply(argc, argv);
-    fprintf(stderr, "usage: ufsm dinovol-probe stats|feats|fit|apply|pfeats|triplets ...   linear ink probe of frozen dinovol features on ink-devcrops crops\n");
+    fprintf(stderr, "usage: ufsm dinovol-probe stats|feats|fit|apply|pfeats|triplets|tricmp ...   linear ink probe of frozen dinovol features on ink-devcrops crops\n");
     return 2;
 }
 

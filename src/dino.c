@@ -2996,3 +2996,86 @@ int cmd_dino_seamprobe(int argc, char **argv) {
     fprintf(stderr, "seamprobe: mean test R^2 %.4f (0: no phase information; 1: the token encodes the absolute 16-phase)\n", r2);
     return 0;
 }
+
+/* ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm c,s [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32] :
+   a dino-train net's embedding at arbitrary points (float32 [n][3] z y x in the coordinates of --points, times --pt-scale = CT voxels of
+   ct-key), in the dinovol-probe feature-file format (the dense block = the D embedding channels; dinovol-probe triplets / tricmp read it).
+   --pool K: the mean over the K^3 voxels nearest the scaled point (an output average-pooled K x, e.g. a 2.4 um net read on a 9.6 um
+   triplet grid: --pt-scale 4 --pool 4). Points are grouped by --tile cells; each cell is one window of tile + 2 pool + 2 halo voxels
+   (a multiple of 32). The network's EMA weights (--ema 1), the normalisation of its training source (--norm, dino-train's log line). */
+static uint16_t dnp_f2h(float f) {   /* round to nearest even fp16 (finite inputs; src/dvprobe.c f2h) */
+    uint32_t x; memcpy(&x, &f, 4); const uint32_t s = (x >> 16) & 0x8000u; int e = (int)((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffffu;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    if (e <= 0) { if (e < -10) return (uint16_t)s; m |= 0x800000u; const int sh = 14 - e; uint32_t r = m >> sh; const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) r++; return (uint16_t)(s | r); }
+    uint32_t r = ((uint32_t)e << 10) | (m >> 13); const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
+    return (uint16_t)(s | r);
+}
+typedef struct { int64_t t[3]; long i; } dnp_key;
+static int dnp_cmp(const void *a, const void *b) {
+    const dnp_key *x = a, *y = b;
+    for (int d = 0; d < 3; d++) if (x->t[d] != y->t[d]) return x->t[d] < y->t[d] ? -1 : 1;
+    return x->i < y->i ? -1 : x->i > y->i;
+}
+int cmd_dino_pfeats(int argc, char **argv) {
+    const char *pp = opt(argc, argv, "--points", nullptr), *out = opt(argc, argv, "--out", nullptr); float c = 0, s = 0;
+    if (argc < 5 || !pp || !out || sscanf(opt(argc, argv, "--norm", ""), "%f,%f", &c, &s) != 2) {
+        fprintf(stderr, "usage: ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm center,scale [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32]\n"
+                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8]\n"
+                        "  a dino-train net's embedding at points (float32 z y x; x --pt-scale = CT voxels), --pool K: mean over the nearest K^3 voxels; dinovol-probe feature file\n");
+        return 2;
+    }
+    const double ps = opt_atof("--pt-scale", opt(argc, argv, "--pt-scale", "1")); const int K = opt_atoi("--pool", opt(argc, argv, "--pool", "1"));
+    const int T = opt_atoi("--tile", opt(argc, argv, "--tile", "128")), h = opt_atoi("--halo", opt(argc, argv, "--halo", "32")), P = T + 2 * K + 2 * h;
+    const int nthreads = ufsm_threads(opt_atoi("--threads", opt(argc, argv, "--threads", "0")), 8);
+    if (K < 1 || T < 8 || P % 32) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 32\n", P); return 2; }
+    FILE *f = fopen(pp, "rb"); if (!f) { fprintf(stderr, "dino-pfeats: cannot read %s\n", pp); return 1; }
+    fseek(f, 0, SEEK_END); const long nb = ftell(f); fseek(f, 0, SEEK_SET); const long n = nb / 12; float *pt = malloc((size_t)n * 12 + 12);
+    if (fread(pt, 12, (size_t)n, f) != (size_t)n) { fclose(f); fprintf(stderr, "dino-pfeats: short read %s\n", pp); return 1; }
+    fclose(f);
+    nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")));
+    dn_precision(0); dn_precision_after_init(0);
+    unet_cfg cfg; int step = 0;
+    if (unet_peek(argv[2], &cfg, &step)) { fprintf(stderr, "dino-pfeats: cannot read %s\n", argv[2]); return 1; }
+    unet *u = unet_create(&cfg); if (unet_load(u, argv[2]) < 0) return 1;
+    if (cfg.cout <= 16) unet_set_fp16_logits(u, 1);
+    const int D = dn_embed_dim(&cfg);
+    store *st = store_open(argv[3]); z3 *ct = st ? z3_open(st, argv[4], opt(argc, argv, "--cache", nullptr)) : nullptr;
+    if (!ct) { fprintf(stderr, "dino-pfeats: %s\n", z3_error()); return 1; }
+    /* the pool cube of point i: voxels [lo, lo + K) per axis, lo = round(p ps - K / 2); its tile = floor(lo / T) */
+    int64_t *lo = malloc(sizeof(int64_t) * 3 * (size_t)n); dnp_key *ky = malloc(sizeof *ky * (size_t)n);
+    for (long i = 0; i < n; i++) { for (int d = 0; d < 3; d++) { lo[3 * i + d] = (int64_t)floor(pt[3 * i + d] * ps + 0.5 * (ps - 1) - 0.5 * (K - 1) + 0.5);   /* (voxel centres at
+                                                               integers: a coarse voxel j is fine voxels ps j .. ps j + ps - 1, centre ps j + (ps - 1) / 2) */
+                                                               ky[i].t[d] = lo[3 * i + d] >= 0 ? lo[3 * i + d] / T : -((-lo[3 * i + d] + T - 1) / T); }
+                                   ky[i].i = i; }
+    qsort(ky, (size_t)n, sizeof *ky, dnp_cmp);
+    float *feat = calloc((size_t)n * D, sizeof(float)); const double t0 = dn_now(); long ntile = 0;
+    for (long a = 0; a < n;) {
+        long b = a; while (b < n && !memcmp(ky[b].t, ky[a].t, sizeof ky[a].t)) b++;
+        const int64_t box[6] = {ky[a].t[0] * T - K, ky[a].t[1] * T - K, ky[a].t[2] * T - K, T + 2 * K, T + 2 * K, T + 2 * K};
+        int8_t *e = dn_embed_box(u, ct, box, P, h, c, s, nthreads, opt_atoi("--ema", opt(argc, argv, "--ema", "1")), nullptr, 0.001f);
+        if (!e) { fprintf(stderr, "dino-pfeats: tile %lld,%lld,%lld failed\n", (long long)box[0], (long long)box[1], (long long)box[2]); return 1; }
+        const int64_t W = T + 2 * K;
+        for (long q = a; q < b; q++) {
+            const long i = ky[q].i; float *o = feat + (size_t)i * D;
+            for (int z = 0; z < K; z++) for (int y = 0; y < K; y++) for (int x = 0; x < K; x++) {
+                const int64_t lz = lo[3 * i] + z - box[0], ly = lo[3 * i + 1] + y - box[1], lx = lo[3 * i + 2] + x - box[2];
+                const int8_t *v = e + (((size_t)lz * W + ly) * W + lx) * D;
+                for (int k = 0; k < D; k++) o[k] += v[k] / 127.f;
+            }
+        }
+        free(e); ntile++; a = b;
+        if (ntile % 500 == 0) fprintf(stderr, "dino-pfeats: %ld / %ld points, %ld tiles, %.0f s\n", b, n, ntile, dn_now() - t0);
+    }
+    z3_close(ct);
+    FILE *fo = fopen(out, "wb"); if (!fo) { fprintf(stderr, "dino-pfeats: cannot write %s\n", out); return 1; }
+    const dvf_head H = {{'D', 'V', 'P', 'F', '0', '0', '0', '1'}, D, 0, D, 0, 1, 0, 0, 0}; char nm[DVF_NAME] = {0}; snprintf(nm, sizeof nm, "%s", argv[4]);
+    fwrite(&H, sizeof H, 1, fo); fwrite(nm, DVF_NAME, 1, fo);
+    uint16_t *row = malloc(2 * (size_t)D);
+    for (long i = 0; i < n; i++) { const dvf_row R = {0, 0, 0, 0.f, 0.f}; for (int k = 0; k < D; k++) row[k] = dnp_f2h(feat[(size_t)i * D + k] / (float)(K * K * K)); fwrite(&R, sizeof R, 1, fo); fwrite(row, 2, (size_t)D, fo); }
+    const int rc = fclose(fo) ? 1 : 0;
+    fprintf(stderr, "dino-pfeats: %ld points, %ld tiles (%d^3 windows), D %d, pool %d, %.0f s -> %s\n", n, ntile, P, D, K, dn_now() - t0, out);
+    free(row); free(feat); free(lo); free(ky); free(pt); unet_free(u);
+    return rc;
+}
