@@ -1030,6 +1030,12 @@ int cmd_count_field(int argc, char **argv) {
             fib_set fs; if (fib_load(cf_opt(argc, argv, "--fibers", ""), &fs)) { fprintf(stderr, "count-field: cannot read --fibers %s\n", cf_opt(argc, argv, "--fibers", "")); return 1; }
             int sp[8] = {16, 32, 64, 128}, nsp = 4; const int fev = opt_atoi("--cf-fib-every", cf_opt(argc, argv, "--cf-fib-every", "4"));   /* (pairs every fev samples: a whole scroll's AFV gives ~10^8 pairs at 4) */
             if (*cf_opt(argc, argv, "--cf-fib-spans", "")) { nsp = 0; char *t = strdup(cf_opt(argc, argv, "--cf-fib-spans", "")); for (char *q = strtok(t, ","); q && nsp < 8; q = strtok(nullptr, ",")) sp[nsp++] = atoi(q); free(t); }
+            /* --cf-fib-split T (turns, 0: off; ledger #5, villa #6): a tracer fibre that hops a sheet gap ties two sheets as one. Along
+               each resampled fibre integrate the local turn estimate dW = rho n . dx (the pooled level-0 target, G / S trilinear, minus
+               theta is not in G: W, not U), no global solve; start a new segment where the running dW leaves the segment start by more
+               than T, and pair only within a segment. A fibre on its sheet runs along it (n . dx ~ 0): it keeps its pairs. */
+            const double fsplit = opt_atof("--cf-fib-split", cf_opt(argc, argv, "--cf-fib-split", "0"));
+            size_t ncut = 0, nfcut = 0, npdrop = 0; int *seg = nullptr; size_t scap = 0;
             double *rq = nullptr; size_t rcap = 0;
             for (int r = 0; r < fs.n; r++) {
                 const float *pp = fs.pts + 3 * (size_t)fs.off[r]; const int n = fs.off[r + 1] - fs.off[r]; size_t ns = 0; double acc = 0, next = 0;
@@ -1042,14 +1048,31 @@ int cmd_count_field(int argc, char **argv) {
                     }
                     acc += Ls;
                 }
+                if (fsplit > 0 && ns) {
+                    if (ns > scap) { scap = 2 * ns; seg = realloc(seg, scap * sizeof *seg); if (!seg) return 1; }
+                    const cf_lvl *L0 = &lv[0]; double c = 0, c0 = 0; int s = 0; seg[0] = 0;
+                    for (size_t b = 1; b < ns; b++) {
+                        const float pm[3] = {(float)(0.5 * (rq[3 * b - 3] + rq[3 * b])), (float)(0.5 * (rq[3 * b - 2] + rq[3 * b + 1])), (float)(0.5 * (rq[3 * b - 1] + rq[3 * b + 2]))};
+                        uint32_t ix[8]; float cw[8]; cf_tri_w(L0, pm, ix, cw, 1.0f); double ss = 0, gg[3] = {0, 0, 0};
+                        for (int e = 0; e < 8; e++) { ss += cw[e] * Sl[0][ix[e]]; for (int k = 0; k < 3; k++) gg[k] += cw[e] * Gl[0][k][ix[e]]; }
+                        if (ss > 0) for (int k = 0; k < 3; k++) c += gg[k] / ss * (rq[3 * b + k] - rq[3 * b - 3 + k]) / h;   /* (turns per field cell x field cells) */
+                        if (fabs(c - c0) > fsplit) { s++; c0 = c; ncut++; }
+                        seg[b] = s;
+                    }
+                    nfcut += s > 0;
+                }
                 for (size_t b = 0; b < ns; b++) for (int di = 0; di < nsp; di++) {
                     if (b < (size_t)sp[di] || (b - sp[di]) % (size_t)(fev > 0 ? fev : 4)) continue;
                     const double *A = rq + 3 * (b - sp[di]), *B = rq + 3 * b;
                     if (A[0] < 0 || B[0] < 0 || A[0] > D * h || B[0] > D * h) continue;   /* (inside the box's rows) */
+                    if (fsplit > 0 && seg[b - sp[di]] != seg[b]) { npdrop++; continue; }
                     CF_PUSH(A, B, 0.0);
                 }
             }
-            free(rq); fprintf(stderr, "count-field: %d fibres -> %zu same-sheet pairs (spans", fs.n, npt); for (int k = 0; k < nsp; k++) fprintf(stderr, " %d", sp[k]); fprintf(stderr, ")\n"); fib_free(&fs);
+            free(rq); free(seg); fprintf(stderr, "count-field: %d fibres -> %zu same-sheet pairs (spans", fs.n, npt); for (int k = 0; k < nsp; k++) fprintf(stderr, " %d", sp[k]); fprintf(stderr, ")\n");
+            if (fsplit > 0) fprintf(stderr, "count-field: --cf-fib-split %g: %zu cuts in %zu of %d fibres (turn estimate rho n . dx along the fibre), %zu pairs across a cut dropped (%.4f)\n",
+                                    fsplit, ncut, nfcut, fs.n, npdrop, npt + npdrop ? (double)npdrop / (double)(npt + npdrop) : 0);
+            fib_free(&fs);
         }
         if (wfib > 0 && *cf_opt(argc, argv, "--pairs", "")) {
             FILE *pf = fopen(cf_opt(argc, argv, "--pairs", ""), "rb"); float rec[7]; size_t n0 = npt;

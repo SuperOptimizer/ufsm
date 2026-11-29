@@ -465,6 +465,47 @@ int main(void) {
         CHECK(err[0] > 0.3, "the band under-count should break the sector without pairs (%.3f off)", err[0]);
         CHECK(err[1] < 0.05, "the fibre pairs should restore the sector (%.3f off with --cf-fib 4)", err[1]);
     }
+    {   /* --cf-fib-split (ledger #5): the band under-count above, its arcs now hop one sheet out at th 0.8 (a tracer crossing a gap:
+           every arc ties sheet k to k + 1 as one). Unsplit, the wrong ties break the sector; --cf-fib-split 0.5 cuts each arc at the hop
+           (the turn estimate rho n . dx along it jumps ~1 there) and the halves restore it as the clean arcs do; the clean arcs keep
+           every pair (no cut: n . dx ~ 0 along a sheet). Same error measure as the band test. */
+        char in3[600], fh[700], fc[700]; snprintf(in3, sizeof in3, "%s/in_band", dir); snprintf(fh, sizeof fh, "%s/arcs_hop.fib", dir); snprintf(fc, sizeof fc, "%s/arcs.fib", dir);
+        fib_set fs = {0}; int cap = 4096; fs.off = malloc(512 * sizeof(int)); fs.fam = calloc(512, 1); fs.pts = malloc((size_t)cap * 3 * sizeof(float)); fs.off[0] = 0;
+        for (int k = 3; k < 12; k += 1) for (int zz = 1; zz < D * h; zz += 4) {
+            for (double th = -0.6; th <= 2.2; th += 0.02) {
+                const double r = p * (k + (th > 0.8) + th / (2 * M_PI)); if (r < 20 * h || r > 44 * h) continue;
+                if (fs.npts == cap) { cap *= 2; fs.pts = realloc(fs.pts, (size_t)cap * 3 * sizeof(float)); }
+                fs.pts[3 * fs.npts] = (float)(zz + 0.5); fs.pts[3 * fs.npts + 1] = (float)(cy0 + r * sin(th)); fs.pts[3 * fs.npts + 2] = (float)(cx0 + r * cos(th)); fs.npts++;
+            }
+            if (fs.npts > fs.off[fs.n]) { fs.n++; fs.off[fs.n] = fs.npts; }
+        }
+        CHECK(!fib_save(fh, &fs), "save the hopping arcs"); free(fs.off); free(fs.fam); free(fs.pts);
+        const char *vf[3] = {fh, fh, fc}, *vs[3] = {"0", "0.5", "0.5"}, *vn[3] = {"hopping arcs, no split", "hopping arcs, --cf-fib-split 0.5", "clean arcs, --cf-fib-split 0.5"}; double err[3] = {1, 1, 1};
+        for (int v = 0; v < 3; v++) {
+            char o[700]; snprintf(o, sizeof o, "%s/out_fsplit%d", dir, v);
+            char *av[] = {"ufsm", "count-field", in3, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--fibers", (char *)vf[v], "--cf-fib", "4",
+                          "--cf-fib-split", (char *)vs[v], nullptr};
+            CHECK(cmd_count_field(22, av) == 0, "count-field (%s) failed", vn[v]);
+            snprintf(pth, sizeof pth, "%s/wc.f32", o); size_t nw = 0; float *w3 = read_f32(pth, &nw); CHECK(w3 && nw == n, "no wc.f32 (%s)", vn[v]); if (!w3 || nw != n) { free(w3); continue; }
+            double gs = 0, gc = 0, me = 0; int ne = 0, nb = 0;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const size_t i = ((size_t)3 * H + y) * W + x; const double py = (y + 0.5) * h, px = (x + 0.5) * h, r = hypot(py - cy0, px - cx0), th = atan2(py - cy0, px - cx0);
+                if (!(w3[i] == w3[i]) || r < 8 * h || r > 44 * h) continue;
+                if (th < -0.4 && th > -2.7) { gs += w3[i] - trueW(py, px); gc++; }
+            }
+            const double g0 = gc ? gs / gc : 0;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const size_t i = ((size_t)3 * H + y) * W + x; const double py = (y + 0.5) * h, px = (x + 0.5) * h, r = hypot(py - cy0, px - cx0), th = atan2(py - cy0, px - cx0);
+                if (!(w3[i] == w3[i]) || r < 30 * h || r > 44 * h || th < 0.4 || th > 1.2) continue;
+                ne++; nb += fabs(w3[i] - trueW(py, px) - g0) > 0.5; me += fabs(w3[i] - trueW(py, px) - g0);
+            }
+            err[v] = ne ? (double)nb / ne : 1; free(w3);
+            printf("band under-count, %s: W off by > 0.5 turn on %.3f of %d sector cells beyond the band, mean |error| %.3f\n", vn[v], err[v], ne, ne ? me / ne : 0);
+        }
+        CHECK(err[0] > 0.3, "the hopping arcs should break the sector unsplit (%.3f off)", err[0]);
+        CHECK(err[1] < 0.05, "--cf-fib-split 0.5 should restore the sector from the hopping arcs (%.3f off)", err[1]);
+        CHECK(err[2] < 0.05, "--cf-fib-split 0.5 on the clean arcs should keep them working (%.3f off)", err[2]);
+    }
     {   /* GT anchors (--anchor-pairs / --anchor-pins, ufsm gt-anchors' records; anchors-20261118) on the band under-count above: radial
            pairs 2 sheets apart across the band in the sector (dU = 2, gauge-free), or pins U' = r / p (U = W + theta / 2 pi) in and out
            of the sector; both should restore the sector beyond the band as the fibres do. A wrong pair target (dU = 1) should not. */
