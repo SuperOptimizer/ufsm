@@ -6,6 +6,43 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Ink input standardisation (ledger #9) and one self-training round (ledger #4) (2026-11-29, inklabelfix)
+
+**CT histogram standardisation at inference: negative, not adopted.** The idea: map an unseen scan's grey levels onto the training scrolls'
+statistics before the ink net reads it. predict z-scores every window, so an affine change is a no-op; it takes a nonlinear match.
+- Reference: the pooled level-0 histogram of 256³ cubes around the 99 dev crops (`ufsm ct-hist`, v2/ct).
+- E2D2: predict's scanner hist op at full strength (`--aug-hist ref --aug-hist-p 1 --aug-hist-s 2`).
+- reader3: `ufsm ct-lut` (new) turns 1447's histogram, from the lossless CT the arm reads, into a 256-entry quantile map. `ink-ext --ct-lut FILE`
+  (new) applies it after decode, and 0 stays 0. It moves 1447's mid-grey 128 to 113; the 1/50/99 % points match v2/ct within 1 grey level.
+
+| arm (paired by crop vs plain) | 0841 | 1447 |
+|---|---|---|
+| E2D2-avg, plain pipeline (0.645 / 0.823 plain) | −0.006 ± 0.010 | **−0.045 ± 0.010** (4/28 up) |
+| reader3 ctx-m8-ll vs rv4-r3 (0.806) | – | **−0.046 ± 0.014** (6/28 up) |
+
+Both nets lose on the scroll the match was meant to help. The nets rely on absolute contrast that z-scoring keeps and the quantile map distorts. Tags:
+E2D2-avg-hist, reader3-lut-ctx-m8-ll. Scripts: /vesuvius/ufsm/inklabelfix/{hist,lut1447,r3lut2}.sh.
+
+**Self-training round 1 (E2D2 x reader3 agreement pseudo-labels).**
+- **Pool:** 120 unlabelled 256 px windows, 20 per scroll, on the R1ET wraps of 0343, 0483A, 0483B, 0175B, 0358 and 0125, outside the dev holdouts
+  (ink-devcrops --exclude). Never 1203 / 0841 / 1447.
+- **Leak check:** st/leak.sh found 0 overlaps with dev crops (gap ≥ 310 voxels). One window reaches 40 voxels into the 256 guard of dev-PHerc0358-6;
+  it is dropped in the master rerun.
+- **Per window:** E2D2-avg's rendered voxel map (predict + render, depth 2) and reader3's ink-ext map, then `ufsm ink-agree` (new).
+  - ink: E2D2 ≥ 0.8 and reader3 ≥ 0.5;
+  - no ink: E2D2 ≤ 0.1 and reader3 ≤ 0.35 (reader3's no-ink sits near 0.25);
+  - unknown: elsewhere.
+- **Training:** six `<S>-ST` sources at weight 0.05 each, copies of the R1ET sources (holdouts-dev2 reject), added to DEV2h. Fine-tune E2D2-avg for
+  2000 steps (muon lr 0.001, lr 1e-4, cooldown 0.5), paired vs the same-seed, same-binary control.
+
+| binary | seed | 0841 | 1447 | mean of 2 |
+|---|---|---|---|---|
+| 081b5048 | 3 | +0.009 ± 0.010 | +0.000 ± 0.006 | +0.0047 ± 0.0058 |
+| 081b5048 | 4 | +0.017 ± 0.012 | +0.007 ± 0.006 | +0.0119 ± 0.0068 |
+
+The round was positive on the older binary, so both arms are retrained on master (ufsm.maf93664b), seeds 3, 4 and 5. It is adopted only if the
+3-seed mean is > 2 SE with 1447 ≥ 0 (st4.sh; rows below once scored).
+
 ## spiral-diffeo: the winding as an ideal spiral pulled back through a radial diffeomorphism; REJECTED as a refinement, kept opt-in (2026-11-27, branch diffeo-20261127, diffeo)
 
 Idea (lead / user): a smooth invertible map of each box onto an ideal spiral cannot create, merge or split sheets, so it should reject
