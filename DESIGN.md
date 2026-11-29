@@ -6,7 +6,7 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
-## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 21.4 Mvox/s (step 2a-d) (2026-11-28, branch atlasmini-20261128, dinovol)
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
 
 Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
 @ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
@@ -46,8 +46,37 @@ F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 p
 | + conv-stem /2 stage on MX-fp4 too (UFSM_AM_STEMS=3; stride-2 blocks: conv1 + pooled skip fp16, conv2 MX) | 17.5 | 139-5 -0.0004, 139-2 +0.0012, HOLD +0.0019, C2 +0.0031, C10 -0.0006, C20 -0.0012, C23 -0.0011 |
 | + up0 and skip0 (1x1 + GN + SiLU) fused into the MX tail's input kernel, fp32 (UFSM_AM_FUSEIN) | 19.4 | the same to 4 decimals (C10 uint8 mean abs diff 0.48 vs unfused) |
 | + the /2 decoder block (block1) on MX-fp4, 56 -> 64 channels (UFSM_AM_MID=1) | 20.5 | 139-5 -0.0006, 139-2 +0.0016, HOLD +0.0020, C2 +0.0036, C10 -0.0015, C20 -0.0013, C23 -0.0001 |
-| + xnet GN finalisation as a block per group (byte-identical) and the /4 decoder block (block2) on MX-fp4, 88 -> 96 (UFSM_AM_MID=3; **default**) | 21.4 | 139-5 -0.0010, 139-2 +0.0014, HOLD +0.0018, C2 +0.0036, C10 -0.0013, C20 -0.0021, C23 -0.0010 |
-| (stems /4 too, UFSM_AM_STEMS=7: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
+| + xnet GN finalisation as a block per group (byte-identical) and the /4 decoder block (block2) on MX-fp4, 88 -> 96 (UFSM_AM_MID=3) | 21.4 | 139-5 -0.0010, 139-2 +0.0014, HOLD +0.0018, C2 +0.0036, C10 -0.0013, C20 -0.0021, C23 -0.0010 |
+| + conv-stem /4 stage on MX-fp8 (UFSM_AM_STEMS=7, UFSM_AM_STEMS8=4; **default**) | 22.2 | 139-5 -0.0011, 139-2 +0.0015, HOLD +0.0020, C2 +0.0037, C10 -0.0010, C20 -0.0021, C23 0 |
+| (stems /4 on MX-fp4 instead, UFSM_AM_STEMS=7 alone: 18.1 without the later steps, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
+
+**Step 2 summary** (C10 576^3, desk card 1 RTX PRO 6000, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
+the venv matched the port within 0.0001):
+
+| from -> to | Mvox/s | x venv | F2 range |
+|---|---|---|---|
+| venv bf16 (run_pred.py) | 1.7 | 1 | (reference = port) |
+| fp16 C port | 7.8 | 4.6 | 0 |
+| + device blend | 10.4 | 6.1 | 0 |
+| + MX-fp4 full-res tail, stem /1 on MX (race fixed) | 14.75 | 8.7 | -0.0023..+0.0023 |
+| + MXFP8 ViT linears | 16.5 | 9.7 | -0.0019..+0.0022 |
+| + stem /2 on MX, up0 / skip0 fused | 19.4 | 11.4 | -0.0012..+0.0031 |
+| + decoder /2 and /4 blocks on MX, GN finalise | 21.4 | 12.6 | -0.0021..+0.0036 |
+| + stem /4 on MX-fp8 (**final default**) | 22.2 | 13.1 | -0.0021..+0.0037 |
+
+topoloss's Python bf16 batch 8 ran 4.25 on the same card. **Where the rest goes** (nsys, 39.5 ms of kernels per 128^3 window):
+
+| part | ms | share |
+|---|---|---|
+| MX conv kernels (full-res block0 / refine, stem, decoder blocks) | 9.9 | 25 % |
+| MX glue: input build, GN + residual out, LN, head (memory-bound passes over 2M voxels x 32-96 ch) | 8.0 | 20 % |
+| fp16 xnet convs left: stride-2 stem conv1s, /8 stage, bottom / tokens, transposed convs | 6.9 | 18 % |
+| ViT linears: MXFP8 GEMMs 4.3, activation quantisers 1.5, fp32 residual adds 0.6 | 6.6 | 17 % |
+| attention (k_flash48, fp16 accumulation; the fp8 core is no faster) | 5.6 | 14 % |
+| ViT norms, RoPE, rest | 2.4 | 6 % |
+
+Further gains would need a new attention kernel (~58 TFLOP/s now), the MX glue folded into the conv epilogues / prologues (the trainer
+kernels' GN epilogue only gives statistics), or the stride-2 / transposed convs on MX. Each is worth a few percent; none is cheap.
 
 How the MX steps work:
 - **The MX path:** the trainer's level-0 kernels via nn_conv3d_fwd_x on MX storage, with the GN statistics in the epilogue and GN + SiLU

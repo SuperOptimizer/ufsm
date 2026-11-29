@@ -82,6 +82,7 @@ int dv_embed_dim(const dv_net *n);          /* 480 */
 int dv_dense_dims(const dv_net *n, int *nd, int *ni);   /* 64, 32 */
 int dv_patch(const dv_net *n);              /* 8 */
 void dv_set_mx(int bits);
+void dv_set_mx8_stages(int mask);          /* of those, the stages on MX-fp8 (bit s; default 0) */
 void dv_set_mx_stages(int mask);           /* the stem stages dv_set_mx covers (bit s: stage s; default 1, the full-resolution stage) */                  /* 4 / 8: the 32 -> 32 full-resolution conv-stem blocks on MX-fp4 / MX-fp8 (needs nn_init; atlas-mini), 0 xnet fp16 */
 int dv_train_tile(const dv_net *n);         /* the training global crop (192) */
 /* one tile: u8 [T][T][T] on the device, normalised y = (min(x, hi) - center) / scale. Keeps the patch tokens ((T/8)^3 x 480, fp16,

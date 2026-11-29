@@ -250,10 +250,13 @@ static xt cln_fwd(const cln *c, xt x, const xt *res, int relu) {
 static int g_dv_mx, g_dv_mxm = 1;   /* mgpu: single-device (atlas-mini) */
 void dv_set_mx(int bits) { g_dv_mx = bits; }
 void dv_set_mx_stages(int mask) { g_dv_mxm = mask; }
+static int g_dv_mx8m;   /* stages on MX-fp8 instead (dv_set_mx8_stages) */
+void dv_set_mx8_stages(int mask) { g_dv_mx8m = mask; }
 void am_h16_to_mx(int bits, const void *x, size_t S, int C, void *y);
 void am_ln_mx(int bits, const void *yq, size_t S, int C, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16);
 static xt bblock_fwd_mx(const bblock *B, xt x, int lid) {
-    const int bits = g_dv_mx, C = B->c2.c.co;
+    const int bits = (g_dv_mx8m >> B->stage & 1) ? 8 : g_dv_mx, C = B->c2.c.co;
+    if (bits == 8 && g_dv_mx == 4) { nn_set_layer_prec(lid, 2); nn_set_layer_prec(lid + 1, 2); }
     xt r = x, h = {0}, pooled = {0};
     if (B->has_sk) {   /* (fp16: the pooled 1x1 skip and the strided conv1, as bblock_fwd) */
         xt src = x;

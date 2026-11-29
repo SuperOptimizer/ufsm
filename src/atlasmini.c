@@ -192,7 +192,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
                 fprintf(stderr, "atlas-mini: decoder %s on MX-fp%d, %d -> %d channels (UFSM_AM_MID)\n", bn, n->lp, Cr, Cp);
             }
             const char *se = getenv("UFSM_AM_STEM"); const int sb = se ? atoi(se) : n->lp;   /* the conv stem's full-res blocks: the same format unless set */
-            dv_set_mx(sb); { const char *m = getenv("UFSM_AM_STEMS"); dv_set_mx_stages(m ? atoi(m) : 3); }   /* (stages /1 + /2 gated 11-28; 7 put C2 at +0.0050) */
+            dv_set_mx(sb); { const char *m = getenv("UFSM_AM_STEMS"); dv_set_mx_stages(m ? atoi(m) : 7); } { const char *m = getenv("UFSM_AM_STEMS8"); dv_set_mx8_stages(m ? atoi(m) : 4); }   /* (all three stages, the /4 one on MX-fp8: fp4 there put C2 at +0.0050) */
             if (sb) fprintf(stderr, "atlas-mini: conv-stem blocks on MX-fp%d (UFSM_AM_STEM, stages mask UFSM_AM_STEMS)\n", sb);
             fprintf(stderr, "atlas-mini: full-resolution decoder tail on MX-fp%d storage (UFSM_AM_LP)\n", n->lp);
         }
