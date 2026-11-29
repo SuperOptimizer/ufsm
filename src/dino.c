@@ -104,6 +104,7 @@ int cmd_dino_halves(int argc, char **argv) {
 #include <signal.h>
 #include "dino_pts.h"
 #include "meshcodes.h"
+#include "dn_dk.h"
 [[gnu::weak]] z3 *mesh_codes_open(const char *, const char *, const char *, int, z3 *, int);   /* (weak: binaries without meshcodes.o: "meshes" fails to open) */
 
 enum { DN_MAXSRC = 512, DN_MAXBOX = 256, DN_SLOTS = 64, DN_MAXW = 16 };   /* (slots / workers: at most; --slots / --workers) */
@@ -2545,13 +2546,17 @@ static double dn_erf_block(unet *u, void *hs, int P, int CO, const int64_t (*blk
     }
     free(h); return 0;
 }
-static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P) {
-    const float delta = (float)atof(getenv("UFSM_DN_ERF")); const int gnf = ufsm_env_on("UFSM_ERF_GNFROZEN"), B = getenv("UFSM_DN_ERF_B") ? atoi(getenv("UFSM_DN_ERF_B")) : 16, CO = cfg->cout;
+static void dn_erf_probe_x(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P, int ret, int step);
+static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P) { dn_erf_probe_x(u, cfg, Dd, hs, x, ctd, P, 0, 0); }
+/* ret: return instead of exit (dino-train --erf-every N: the trained net's reach during training, GN frozen, live weights, delta 1, B = P / 16;
+   lines "dn-erf step S: ..."); the caller re-arms the head callback */
+static void dn_erf_probe_x(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P, int ret, int step) {
+    const float delta = ret ? 1.f : (float)atof(getenv("UFSM_DN_ERF")); const int gnf = ret || ufsm_env_on("UFSM_ERF_GNFROZEN"), B = ret ? P / 16 : getenv("UFSM_DN_ERF_B") ? atoi(getenv("UFSM_DN_ERF_B")) : 16, CO = cfg->cout;
     if (!hs) { fprintf(stderr, "UFSM_DN_ERF: needs --head-slab\n"); exit(2); }
     if (B < 1 || B > P / 4 || P % B) { fprintf(stderr, "UFSM_DN_ERF_B: 1 .. P / 4, dividing P\n"); exit(2); }
     hs = nn_malloc((size_t)CO * B * P * P * 2);   /* (B planes: the trainer's slab buffer holds --head-slab planes only; B 48 > 16 overran it, pod 11-29) */
     if (!hs) { fprintf(stderr, "UFSM_DN_ERF: no room for %d head planes\n", B); exit(2); }
-    if (ufsm_env_on("UFSM_DN_ERF_EMA")) unet_use_ema(u, 1);
+    if (!ret && ufsm_env_on("UFSM_DN_ERF_EMA")) unet_use_ema(u, 1);
     unet_set_head_cb(u, nullptr, nullptr);
     const dn_src *S = &Dd->src[0]; const int64_t *bx = S->box[0]; int64_t o[3];
     for (int d = 0; d < 3; d++) { o[d] = bx[d] + bx[3 + d] / 2 - P / 2; if (o[d] < 0) o[d] = 0; if (o[d] + P > S->shape[d]) o[d] = S->shape[d] - P; }
@@ -2583,6 +2588,8 @@ static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, fl
             gnf ? ", GroupNorm frozen" : "", (long long)o[0], (long long)o[1], (long long)o[2], S->name);
     fprintf(stderr, "dn-erf: centre perturbed: self %.3e, corners mean %.3e min %.3e -> corner / centre mean %.3f min %.3f\n", r[0][0], cmean, cmin, cmean / r[0][0], cmin / r[0][0]);
     fprintf(stderr, "dn-erf: corner perturbed: self %.3e, centre %.3e, far corner %.3e -> centre / corner %.3f, far corner / corner %.3f\n", r[1][1], r[1][0], r[1][8], r[1][0] / r[1][1], r[1][8] / r[1][1]);
+    if (ret) { fprintf(stderr, "dn-erf step %d: corner / centre %.3f (min %.3f), centre / corner %.3f\n", step, cmean / r[0][0], cmin / r[0][0], r[1][0] / r[1][1]);
+        unet_gn_freeze(u, nullptr); free(base); free(gns); nn_free(hs); return; }
     free(base); free(gns); exit(0);
 }
 int cmd_dino_train(int argc, char **argv) {
@@ -2729,7 +2736,19 @@ int cmd_dino_train(int argc, char **argv) {
     if (cfg.attn_blocks) fprintf(stderr, "dino-train: attention stage: %d blocks at the bottleneck (%d tokens per window + %d registers), pe %s\n", cfg.attn_blocks,
                                  (P >> (cfg.nlev - 1)) * (P >> (cfg.nlev - 1)) * (P >> (cfg.nlev - 1)), cfg.attn_reg, cfg.attn_pe == 0 ? "peg" : cfg.attn_pe == 1 ? "rope" : "none");
     const shape5 xs = {1, cfg.cin, P, P, P};
-    double t_last = dn_now(), sums[13] = {0}; int nsum = 0; uint64_t arng = seed * 1000003 + 17;
+    double t_last = dn_now(), sums[16] = {0}; int nsum = 0; uint64_t arng = seed * 1000003 + 17;
+    /* base model v0 (2026-11-29): --dk W the relative-winding pair head (src/dn_dk.c), --hard-k K hard negatives up to |dk| K, --erf-every N */
+    const float wdk = (float)opt_atof("--dk", opt(argc, argv, "--dk", "0")), dklr = (float)opt_atof("--dk-lr", opt(argc, argv, "--dk-lr", "1e-3"));
+    const float dkdmax = (float)opt_atof("--dk-dmax", opt(argc, argv, "--dk-dmax", "0")) > 0 ? (float)opt_atof("--dk-dmax", opt(argc, argv, "--dk-dmax", "0")) : 0.7f * P;
+    const int dknp = opt_atoi("--dk-pairs", opt(argc, argv, "--dk-pairs", "4096")), erf_every = opt_atoi("--erf-every", opt(argc, argv, "--erf-every", "0"));
+    dn_supcon_set_hard_k(opt_atoi("--hard-k", opt(argc, argv, "--hard-k", "1")));
+    dn_dk DK = {0}; float *dk_e = nullptr, *dk_g = nullptr, *d_dkg = nullptr; int *dk_code = nullptr, *dk_xyz = nullptr, *dk_pi = nullptr, *dk_pj = nullptr; uint64_t dk_rs = seed * 77 + 5;
+    if (wdk > 0) {
+        if (ED > DK_MAXD || dk_init(&DK, ED, opt_atoi("--dk-hidden", opt(argc, argv, "--dk-hidden", "64")), seed) || DK.H > DK_MAXH) { fprintf(stderr, "dino-train --dk: D %d / hidden <= %d\n", ED, DK_MAXH); return 2; }
+        dk_e = malloc((size_t)NG * ED * 4); dk_g = malloc((size_t)NG * ED * 4); d_dkg = nn_malloc((size_t)NG * ED * 4); dk_code = malloc((size_t)NG * 4); dk_xyz = malloc((size_t)NG * 12);
+        dk_pi = malloc((size_t)dknp * 4); dk_pj = malloc((size_t)dknp * 4);
+        fprintf(stderr, "dino-train: --dk %g: pair head %d -> %d -> %d classes, pairs %d within %.0f voxels, lr %g\n", wdk, 2 * ED, DK.H, DK_C, dknp, dkdmax, dklr);
+    }
     const char *stopf_name = "STOP"; char stopf[1200]; snprintf(stopf, sizeof stopf, "%s/%s", outd, stopf_name);
     float *hout = malloc(64 * 4);
     double t_loop = dn_now(), t_meas0 = 0;
@@ -2750,6 +2769,7 @@ int cmd_dino_train(int argc, char **argv) {
         if (S->nssl) nn_h2d(d_sidx, S->sidx, (size_t)S->nssl * 4);
         const int ngt = S->ngt, nssl = S->nssl;
         if (axis_in) nn_h2d(d_ayx, S->ayx, (size_t)P * 8);
+        if (wdk > 0 && S->ngt) { memcpy(dk_code, S->gcode, (size_t)S->ngt * 4); memcpy(dk_xyz, S->gxyz, (size_t)S->ngt * 12); }
         ring_put(R, S);   /* (its host buffers are copied) */
         const uint8_t *cs = step & 1 ? ctb : cta, *ctt = step & 1 ? cta : ctb;   /* student / teacher views alternate */
         const float ga1 = 1.f + gj * (2.f * (float)rng_u(&arng) - 1.f), gb1 = gj * (2.f * (float)rng_u(&arng) - 1.f);
@@ -2785,6 +2805,13 @@ int cmd_dino_train(int argc, char **argv) {
             dn_supcon(es_g, d_gcode, d_gxyz, ngt, et_g, d_gcode, d_gxyz, use_teacher ? ngt : 0, ED, tau, hw, hr, ga_g, outs, scr_sc);
             if (wgt != 1.f) dn_axpby(ga_g, ga_g, (size_t)ngt * ED, wgt, 0.f);
             if (wvar > 0) dn_varreg(es_g, ngt, ED, vgam, wvar, ga_g, outs + 12);   /* anti-collapse: per-dimension spread */
+            if (wdk > 0) {   /* the pair head on the host: embeddings down, d loss / d e up into ga */
+                nn_d2h(dk_e, es_g, (size_t)ngt * ED * 4); memset(dk_g, 0, (size_t)ngt * ED * 4);
+                const int m = dk_pairs(dk_code, dk_xyz, ngt, dkdmax, dknp, &dk_rs, dk_pi, dk_pj); double acc = 0;
+                const double L = dk_loss_grad(&DK, dk_e, dk_code, dk_pi, dk_pj, m, wdk * wgt, dk_g, &acc);
+                if (m > 0) { dk_adam(&DK, dklr); nn_h2d(d_dkg, dk_g, (size_t)ngt * ED * 4); dn_axpby(ga_g, d_dkg, (size_t)ngt * ED, 1.f, 1.f);
+                    sums[13] += wdk * wgt > 0 ? L / (wdk * wgt) : 0; sums[14] += acc; sums[15] += 1; }
+            }
             if (HZ) { HS.e1 = es_g; HS.g1 = ga_g; HS.n1 = ns_g; HS.i1 = d_gidx; HS.ngt = ngt; }
             else dn_scatter_grad(es_g, ga_g, ns_g, d_gidx, ngt, ED, p3, 1.f, gl);
             dn_emb_std(es_g, ngt, ED, outs + 8);
@@ -2816,13 +2843,18 @@ int cmd_dino_train(int argc, char **argv) {
         if (!isfinite(hout[0]) || !isfinite(hout[4]) || !isfinite(gn)) { fprintf(stderr, "dino-train: non-finite loss / gradient at step %d\n", step); return 1; }
         if (step % log_every == 0) {
             const double now = dn_now(), dt = (now - t_last) / nsum;
-            char line[512];
+            char line[768];
             snprintf(line, sizeof line, "step %d gt %.4f var %.4f pos %.3f neg %.3f anchors %.0f | ssl %.4f H(mean) %.2f H %.2f | std gt %.4f ssl %.4f | gnorm %.3f | lr %.2e | %.0f ms/step %.1f Mvox/s",
                      step, sums[0] / nsum, sums[12] / nsum, sums[1] / nsum, sums[2] / nsum, sums[3] / nsum, sums[4] / nsum, sums[5] / nsum, sums[6] / nsum, sums[7] / nsum, sums[8] / nsum,
                      sums[9] / nsum, lr0 * sched, dt * 1e3, (double)p3 / dt / 1e6);
+            if (sums[15] > 0) { const size_t l = strlen(line); snprintf(line + l, sizeof line - l, " | dk %.4f acc %.3f", sums[13] / sums[15], sums[14] / sums[15]); }
             fprintf(stderr, "%s\n", line); if (lf) { fprintf(lf, "%s\n", line); fflush(lf); }
             memset(sums, 0, sizeof sums); nsum = 0; t_last = dn_now();
             if (access(stopf, F_OK) == 0) { fprintf(stderr, "dino-train: STOP file\n"); g_dn_stop = 1; }
+        }
+        if (erf_every > 0 && HZ && step % erf_every == 0) {   /* the trained net's reach (live weights, GN frozen, delta 1, B = P / 16): lines "dn-erf step S" */
+            dn_erf_probe_x(u, &cfg, Dd, hsl, x, cta, P, 1, step); unet_set_head_cb(u, dn_head_cb, &HS);
+            if (lf) { fprintf(lf, "erf step %d\n", step); fflush(lf); } t_last = dn_now();
         }
         if (step % save_every == 0 || step == steps || g_dn_stop) {
             char cp[1200], ex[256]; snprintf(cp, sizeof cp, "%s/step%06d.ckpt", outd, step);
@@ -3112,7 +3144,7 @@ int cmd_dino_pfeats(int argc, char **argv) {
     const double ps = opt_atof("--pt-scale", opt(argc, argv, "--pt-scale", "1")); const int K = opt_atoi("--pool", opt(argc, argv, "--pool", "1"));
     const int T = opt_atoi("--tile", opt(argc, argv, "--tile", "128")), h = opt_atoi("--halo", opt(argc, argv, "--halo", "32")), P = T + 2 * K + 2 * h;
     const int nthreads = ufsm_threads(opt_atoi("--threads", opt(argc, argv, "--threads", "0")), 8);
-    if (K < 1 || T < 8 || P % 32) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 32\n", P); return 2; }
+    if (K < 1 || T < 8 || P % 16) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 16 (and of the net's 2^(levels - 1))\n", P); return 2; }
     FILE *f = fopen(pp, "rb"); if (!f) { fprintf(stderr, "dino-pfeats: cannot read %s\n", pp); return 1; }
     fseek(f, 0, SEEK_END); const long nb = ftell(f); fseek(f, 0, SEEK_SET); const long n = nb / 12; float *pt = malloc((size_t)n * 12 + 12);
     if (fread(pt, 12, (size_t)n, f) != (size_t)n) { fclose(f); fprintf(stderr, "dino-pfeats: short read %s\n", pp); return 1; }
@@ -3121,6 +3153,7 @@ int cmd_dino_pfeats(int argc, char **argv) {
     dn_precision(0); dn_precision_after_init(0);
     unet_cfg cfg; int step = 0;
     if (unet_peek(argv[2], &cfg, &step)) { fprintf(stderr, "dino-pfeats: cannot read %s\n", argv[2]); return 1; }
+    if (P % (1 << (cfg.nlev - 1))) { fprintf(stderr, "dino-pfeats: the window %d is not a multiple of 2^(levels - 1) = %d\n", P, 1 << (cfg.nlev - 1)); return 2; }
     unet *u = unet_create(&cfg); if (unet_load(u, argv[2]) < 0) return 1;
     if (cfg.cout <= 16) unet_set_fp16_logits(u, 1);
     if (strcmp(opt(argc, argv, "--mem", "lean"), "default")) { unet_set_chunk_up(2); unet_set_recompute(1); unet_set_grad_mx8(1); unet_set_lean(2); unet_set_share_enc_a1(1); }   /* (dino-train --mem lean's storage) */
