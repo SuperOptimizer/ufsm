@@ -4,6 +4,7 @@
 #  1. a .prebuilt dir (a hand build) is skipped and left byte-for-byte;  2. a sha whose lock another process holds is skipped and untouched;
 #  3. a lock-less dir with a fresh build.log is skipped;  4. a plain request builds (.built);  5. a failing build writes build.failed and one
 #  BUILD FAILED line, and drain keeps the ticket queued with one "kept queued" note (not "dropped").  CPU only, ~2 s.
+command -v git > /dev/null || { echo "SKIP: test_gpuslot_prep: no git (the hostfs pod image)"; exit 77; }
 set -u
 H=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); G=$H/scripts/test/gpuslot.sh
 D=$(mktemp -d "${TMPDIR:-/tmp}/test_gpuslot_prep_XXXXXX"); R=$D/suite

@@ -26,7 +26,7 @@ for s in $SITES; do
     flock $L env UFSM_FIT_THREADS=$THREADS nice -n 5 $UF fit $w/f$k $GF --out $w/fit$k --codes $QR $QK --score-pairs 1 --dir 1 --uw-repair 8 > $w/fit$k.log 2>&1 && touch $w/fit$k.done; done
   until [ -s $FD/$S.fib ]; do sleep 60; done   # (the slab fits run while the fibres are traced)
   for v in $VARIANTS; do
-    grep -qP "^$S\t$v\t" $OUT && continue
+    grep -q "^$S"$'\t'"$v"$'\t'"" $OUT && continue
     G="--join-fib-arc 1.2 --join-fib-gap 0.3"
     case $v in base) J="";; fibonly) J="--chain-w 0 --fibers $FD/$S.fib --join-fib 1";; gaponly) J="--chain-w 0 --fibers $FD/$S.fib --join-fib 1 $G";;
       gap*) J="--fibers $FD/$S.fib --join-fib ${v#gap} $G";; *) J="--fibers $FD/$S.fib --join-fib ${v#fib}";; esac
