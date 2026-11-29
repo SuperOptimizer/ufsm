@@ -128,6 +128,7 @@ test_pairacc                                   |              |     1 | ./$B/tes
 test_wbench_stats                              |              |     2 | bash tests/test_wbench_stats.sh $B/ufsm
 test_gnwstats                                  |              |     2 | bash tests/test_gnwstats.sh $B/ufsm
 test_ckid                                      |              |     1 | bash tests/test_ckid.sh
+test_hostfs_make                               |              |    30 | bash tests/test_hostfs_make.sh
 test_implicit_decl                             |              |     6 | bash tests/test_implicit_decl.sh
 test_gpuslot_prep                              |              |     2 | bash tests/test_gpuslot_prep.sh
 test_run_suite                                 |              |    17 | bash tests/test_run_suite.sh
