@@ -5997,11 +5997,15 @@ int unet_init_from(unet *u, const char *path) { return unet_init_from_map(u, pat
    head_rows[co] (weights and bias), -1 = keep the fresh row. E.g. a verso warm start {0, 0, 1, 2, ...}: recto copied into the
    new verso channel 1, the old rows 1.. shifted up by one. */
 /* the stem when the inputs grew (e.g. train --cond: 4 -> 7): the donor's weights for its inputs, zero for the new ones, so the net
-   computes the donor's function whatever the new inputs hold */
+   computes the donor's function whatever the new inputs hold. Only the donor's columns are inherited (--init-lr-mult): the new input
+   columns are fresh and train at the full rate. (Was the whole stem: the 11-28 mini-input A/B's aux columns then grew at 0.3 x 3e-5 and
+   ended at |W| 0.030 vs the CT columns' 60.8 after 80 updates, an A/B that never tested its input. With Muon, whose matrices are
+   inherited only as a whole, the stem is now a fresh matrix: --muon-stem-adamw 1 splits it per element.) */
 static int copy_conv_in(unet *u, const unet *o, const convp *a, const convp *b) {
     if (a->cin < b->cin || a->cout != b->cout || a->k != b->k || a->stride != b->stride) return 0;
     const size_t k3 = (size_t)a->k * a->k * a->k, ra = (size_t)a->cin * k3, rb = (size_t)b->cin * k3;
-    inh_add(u, a->w, (size_t)a->cout * ra); inh_add(u, a->b, (size_t)a->cout);
+    for (int co = 0; co < a->cout; co++) inh_add(u, a->w + co * ra, rb);
+    inh_add(u, a->b, (size_t)a->cout);
     for (int e = 0; e < 2; e++) {
         float *dst = e ? u->ema : u->p; const float *sp = e ? o->ema : o->p;
         nn_zero(dst + a->w, (size_t)a->cout * ra * 4);
