@@ -455,8 +455,21 @@ reader3 on the same binary (rv4-r3):
 | pu-bhand | .8462 | -.0370 ± .0102 (1/8) | .7813 | -.0243 ± .0079 (8/28) |
 
 - None wins on both clean scrolls, so the unroll default ink stays reader3.
-- Rows: clean/picks2.tsv (tags rv4-*). Drivers: /vesuvius/ufsm/inksdk/r4/{go.sh, table.sh}. The dev-set rows (99 crops) come in a
-  later addendum.
+- Rows: clean/picks2.tsv (tags rv4-*). Drivers: /vesuvius/ufsm/inksdk/r4/{go.sh, table.sh}.
+
+**Dev set (99 crops, 2d mode on v2/ct; dev AUC = the mean of the 0139 / 0172 / 0343 / small group means).** Paired against reader3 on
+the same binary (rv4-r3-2d, equal to reader3S):
+
+| model | dev AUC | vs reader3 |
+|---|---|---|
+| reader3 | .8667 | |
+| reader4 | .8506 | -.0161 ± .0151 (0343 -.061, 0172 -.032, small +.037) |
+| pu-deconly-soup50 | .8640 | -.0027 ± .0033 |
+| pu-bhand | .8236 | -.0431 ± .0088 |
+
+- The dev set agrees with the clean sets: no candidate beats reader3.
+- deconly-soup50 is the closest one (n.s. on the dev set), and it loses on 0841 and 1447.
+- Rows: dev/dev.tsv (tags rv4-*-2d).
 
 **0841 reader3 maps changed between binaries (930f6f44 → master): explained, by design.**
 - The 1447 maps were byte-identical to the 11-25 reader3-ctx-m8-ll baseline. All 8 0841 maps differed (max |d| 23-43 LSB).
