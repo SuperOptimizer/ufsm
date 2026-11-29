@@ -213,6 +213,19 @@ static float rampw(int i) { const float d = fminf(i + 0.5f, AM_W - i - 0.5f); re
 /* the whole tiling over a host u8 volume [Z][Y][X] (each side >= 128); emits each finished plane z (uint8 probability, Y X) through
    put(ctx, z, plane) in increasing z. Accumulates in a ring of 256 planes (a window spans 128, consecutive starts differ by <= 96). */
 typedef int (*am_put)(void *ctx, int z, const uint8_t *plane);
+void am_gather(const uint8_t *vol, int Y, int X, int z0, int y0, int x0, uint8_t *tile);   /* src/nn_atlasmini.cu */
+void am_blend(float *acc, int ring, int Y, int X, int z0, int y0, int x0, const float *band);
+void am_finish(float *plane, float wz, const float *wy, const float *wx, int Y, int X, uint8_t *out);
+void am_zero(void *p, size_t bytes);
+void am_d2d(void *dst, const void *src, size_t bytes);
+/* standardise() of the window at (z0, y0, x0) of the host volume, from its histogram */
+static void win_stats_at(const uint8_t *vol, int Y, int X, int z0, int y0, int x0, float *mean, float *sd, int *any) {
+    uint64_t h[256] = {0};
+    for (int z = 0; z < AM_W; z++) for (int y = 0; y < AM_W; y++) { const uint8_t *r = vol + ((size_t)(z0 + z) * Y + y0 + y) * X + x0; for (int x = 0; x < AM_W; x++) h[r[x]]++; }
+    const double nv = (double)AM_W * AM_W * AM_W; double s = 0, q = 0; for (int v = 0; v < 256; v++) { s += (double)v * h[v]; q += (double)v * v * h[v]; }
+    const double m = s / nv, var = (q - nv * m * m) / (nv - 1);
+    *mean = (float)m; *sd = (float)fmax(sqrt(fmax(var, 0)), 1.0); *any = h[0] != (uint64_t)nv;
+}
 static int am_volume(am_net *n, const uint8_t *vol, int Z, int Y, int X, am_put put, void *ctx, int *nrun, int *nskip) {
     int sz[256], sy[256], sx[256]; if (Z < AM_W || Y < AM_W || X < AM_W || Z > 96 * 250 || Y > 96 * 250 || X > 96 * 250) { fprintf(stderr, "atlas-mini: volume %dx%dx%d (each side 128..24000)\n", Z, Y, X); return -1; }
     const int nz = nstarts(Z, sz), ny = nstarts(Y, sy), nx = nstarts(X, sx);
@@ -220,40 +233,33 @@ static int am_volume(am_net *n, const uint8_t *vol, int Z, int Y, int X, am_put 
     for (int i = 0; i < nz; i++) for (int k = 0; k < AM_W; k++) wz[sz[i] + k] += rampw(k);
     for (int i = 0; i < ny; i++) for (int k = 0; k < AM_W; k++) wy[sy[i] + k] += rampw(k);
     for (int i = 0; i < nx; i++) for (int k = 0; k < AM_W; k++) wx[sx[i] + k] += rampw(k);
+    /* device: the CT region (a sliding window of RING z planes from zbase), the accumulator ring, a window, its logits, one output plane */
     enum { RING = 256 }; const size_t P = (size_t)Y * X, nv = (size_t)AM_W * AM_W * AM_W;
-    float *acc = calloc(RING * P, 4), *band = malloc(nv * 4), *bd = xmalloc_dev(nv * 4), rw[AM_W];
-    uint8_t *tile = malloc(nv), *ud = xmalloc_dev(nv), *plane = malloc(P);
-    for (int k = 0; k < AM_W; k++) rw[k] = rampw(k);
-    int rc = acc && band && tile && plane ? 0 : -1, zdone = 0;
+    uint8_t *vd = xmalloc_dev(RING * P), *ud = xmalloc_dev(nv), *od = xmalloc_dev(P), *plane = malloc(P);
+    float *acc = xmalloc_dev(RING * P * 4), *bd = xmalloc_dev(nv * 4), *wyd = xdev_floats(wy, (size_t)Y), *wxd = xdev_floats(wx, (size_t)X);
+    am_zero(acc, RING * P * 4);
+    int rc = plane ? 0 : -1, zdone = 0, zup = 0, zbase = 0;
     for (int iz = 0; iz < nz && !rc; iz++) {
+        if (sz[iz] + AM_W - zbase > RING) {   /* slide: planes [sz, zup) to the front (shift > 128 >= their count: no overlap) */
+            am_d2d(vd, vd + (size_t)(sz[iz] - zbase) * P, (size_t)(zup - sz[iz]) * P); zbase = sz[iz]; }
+        for (; zup < sz[iz] + AM_W; zup++) xh2d(vd + (size_t)(zup - zbase) * P, vol + (size_t)zup * P, P);
         for (int iy = 0; iy < ny && !rc; iy++) for (int ix = 0; ix < nx && !rc; ix++) {
             const int z0 = sz[iz], y0 = sy[iy], x0 = sx[ix];
-            for (int z = 0; z < AM_W; z++) for (int y = 0; y < AM_W; y++) memcpy(tile + ((size_t)z * AM_W + y) * AM_W, vol + ((size_t)(z0 + z) * Y + y0 + y) * X + x0, AM_W);
-            float mean, sd; int any; win_stats(tile, nv, &mean, &sd, &any);
+            float mean, sd; int any; win_stats_at(vol, Y, X, z0, y0, x0, &mean, &sd, &any);
             if (!any) { (*nskip)++; continue; }   /* p = 0: adds nothing to the weighted sum */
-            xh2d(ud, tile, nv);
+            am_gather(vd + (size_t)(z0 - zbase) * P, Y, X, 0, y0, x0, ud);
             if ((rc = am_forward(n, ud, AM_W, mean, sd, bd, nullptr))) break;
-            xd2h(band, bd, nv * 4); (*nrun)++;
-            for (int z = 0; z < AM_W; z++) {
-                float *ap = acc + (size_t)((z0 + z) % RING) * P;
-                for (int y = 0; y < AM_W; y++) {
-                    const float wzy = rw[z] * rw[y]; float *a = ap + (size_t)(y0 + y) * X + x0; const float *b = band + ((size_t)z * AM_W + y) * AM_W;
-                    for (int x = 0; x < AM_W; x++) a[x] += wzy * rw[x] / (1.f + expf(-b[x]));
-                }
-            }
+            am_blend(acc, RING, Y, X, z0, y0, x0, bd); (*nrun)++;
         }
         const int zfin = iz + 1 < nz ? sz[iz + 1] : Z;   /* planes below the next start are final */
         for (; zdone < zfin && !rc; zdone++) {
-            float *ap = acc + (size_t)(zdone % RING) * P;
-            for (int y = 0; y < Y; y++) for (int x = 0; x < X; x++) {
-                const float p = ap[(size_t)y * X + x] / (wz[zdone] * wy[y] * wx[x]);
-                plane[(size_t)y * X + x] = (uint8_t)lrintf(fminf(fmaxf(p, 0.f), 1.f) * 255.f);
-            }
-            memset(ap, 0, P * 4);
+            am_finish(acc + (size_t)(zdone % RING) * P, wz[zdone], wyd, wxd, Y, X, od);
+            xd2h(plane, od, P);
             rc = put(ctx, zdone, plane);
         }
     }
-    free(wz); free(wy); free(wx); free(acc); free(band); free(tile); free(plane); xfree_dev(bd); xfree_dev(ud);
+    if (!rc) rc = xnet_check("atlas-mini blend");
+    free(wz); free(wy); free(wx); free(plane); xfree_dev(vd); xfree_dev(ud); xfree_dev(od); xfree_dev(acc); xfree_dev(bd); xfree_dev(wyd); xfree_dev(wxd);
     return rc;
 }
 

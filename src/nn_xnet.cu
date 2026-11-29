@@ -2017,8 +2017,21 @@ extern "C" xt xresize(xt x, int d, int h, int w) {
     k_resize<<<nb, 256, 0, g_st>>>((const __half *)x.p, (__half *)y.p, x.n, x.d, x.h, x.w, d, h, w, x.c);
     return y;
 }
+/* channel concat, 8 channels (16 bytes) a thread: cudaMemcpy2DAsync with 64-byte rows took 10 % of atlas-mini's GPU time (2026-11-28) */
+__global__ void k_concat8(const uint4 *a, int ca8, const uint4 *b, int cb8, uint4 *y, size_t rows) {
+    const int cy8 = ca8 + cb8; const size_t total = rows * cy8;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / cy8; const int c = (int)(i % cy8);
+        y[i] = c < ca8 ? a[r * ca8 + c] : b[r * cb8 + c - ca8];
+    }
+}
 extern "C" xt xconcat(xt a, xt b) {
     xt y = xt_new(a.n, a.d, a.h, a.w, a.c + b.c); const size_t rows = (size_t)a.n * a.d * a.h * a.w;
+    if (a.c % 8 == 0 && b.c % 8 == 0) {
+        unsigned nb = nblk(rows * (y.c / 8), 256); if (nb > 65535 * 8) nb = 65535 * 8;
+        k_concat8<<<nb, 256, 0, g_st>>>((const uint4 *)a.p, a.c / 8, (const uint4 *)b.p, b.c / 8, (uint4 *)y.p, rows);
+        return y;
+    }
     cudaMemcpy2DAsync(y.p, (size_t)y.c * 2, a.p, (size_t)a.c * 2, (size_t)a.c * 2, rows, cudaMemcpyDeviceToDevice, g_st);
     cudaMemcpy2DAsync((char *)y.p + (size_t)a.c * 2, (size_t)y.c * 2, b.p, (size_t)b.c * 2, (size_t)b.c * 2, rows, cudaMemcpyDeviceToDevice, g_st);
     return y;
