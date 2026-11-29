@@ -83,6 +83,21 @@ int main(void) {
         printf("narrower level 0 + head rows: %d / %d tensors, %zu / %zu of %zu parameters inherited%s\n", na, nb, ia, ib, unet_nparams(a), ok ? "" : "  FAIL");
         bad += !ok; unet_free(a); unet_free(b);
     }
+    {   /* more inputs than the donor (copy_conv_in, train --aux-input / --cond from a plain net): only the donor's stem columns are
+           inherited, so the grown net inherits exactly what a same-input net does, and an AdamW step at mult 0 moves the new columns
+           (2026-11-29: the whole stem was inherited; the mini-input A/B's aux columns stayed at ~0) */
+        unet_cfg c1 = cu; c1.cin = 1;
+        char p3[] = "/tmp/ufsm_test_initlr3_XXXXXX"; { int fd = mkstemp(p3); if (fd >= 0) close(fd); }
+        unet *dn = unet_create(&c1); unet_init(dn, 7); if (unet_save(dn, p3, 0, nullptr)) { printf("cannot save\n"); return 1; }
+        unet *a = unet_create(&c1); unet_init(a, 5); unet *b = unet_create(&cu); unet_init(b, 5);
+        const int na = unet_init_from(a, p3), nb = unet_init_from(b, p3);
+        const size_t ia = unet_inherited(a), ib = unet_inherited(b);
+        const int ok = na > 0 && na == nb && ia == ib;
+        printf("grown stem (cin 1 -> 2): %d / %d tensors, %zu / %zu inherited%s\n", na, nb, ia, ib, ok ? "" : "  FAIL");
+        bad += !ok;
+        bad += check(b, x, xs, nl, 0, 0.f, "grown stem, AdamW step");
+        unet_free(a); unet_free(b); unet_free(dn); unlink(p3);
+    }
     unlink(path);
     printf(bad ? "FAILED\n" : "ok\n");
     return bad != 0;

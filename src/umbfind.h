@@ -45,5 +45,44 @@ int umb_ct_points(const float *img, int H, int W, int s, double thr, double sig_
 int umb_zfit(const double *z, const double *y, const double *x, int n, const double *qz, int nq, double half_width, int iters,
              double *oy, double *ox, int *nfall);
 
+/* ---- the collapsed core of a flattened scroll (2026-11-28, PHerc1299): a segment instead of a point ----
+   In a crushed section the innermost wrap collapses to a slit and the windings become stadium-shaped rings around it: on the flat
+   sides every normal is perpendicular to the slit, on the caps radial from the slit's ends. umb_segment fits that model with villa's
+   objective, the radial direction of a point taken from its NEAREST POINT ON THE SEGMENT instead of from one centre: maximise
+   sum cos^2(angle(p - q(p), n)) / max(near, |p - q(p)|) over the centre c, the direction theta and the half length L (L = 0 is
+   umb_estimate's point model). Start: c0 (the point estimate), theta along the section's major axis (perpendicular to where the
+   normals crowd), L from 0 and from a quarter / half of the section's extent along it; coordinate hill climb (c in 8 neighbours,
+   theta, L), steps halving to step_min; both ends kept inside the section's 5th..95th percentile box along / across the major
+   axis; weight floor max(near, the section's half extent along it) (DESIGN 11-28). seg = {cy, cx, theta, L} (level-0; theta: the segment direction atan2(dy, dx) in [0, pi)). */
+int umb_segment(const umb_pt *p, int n, const umb_cfg *c, uint64_t seed, const double c0[2], double seg[4], double *score);
+
+/* stadium coordinates of (y, x) around the core segment a -> b (level-0 (y, x) each): *d the distance to the segment, *s the position on
+   the stadium ring through (y, x) as a fraction of its perimeter 2 |b - a| + 2 pi d, in [0, 1), counter-clockwise in (x, y) (the
+   sense in which theta = atan2(y - cy, x - cx) grows, so dir keeps its meaning, tests/test_dir_convention.c): 0 at b + d u
+   (u = (b - a) / |b - a|), a quarter cap, the left side (n = u rotated +90 deg) from b to a, a's half cap, the right side back,
+   b's last quarter. a == b: d = r and s = theta / 2 pi (the point axis exactly). Continuous in (y, x) off the segment. */
+void umb_stadium(const double a[2], const double b[2], double y, double x, double *d, double *s);
+/* the same around a core polyline v[0..nv) (umb_core_poly_at): d the distance to the polyline, s with |b - a| replaced by its length and
+   the along position by the arc length to the nearest point (the side at a vertex from the mean of its two edges). nv = 2 is
+   umb_stadium exactly; nv = 1 or a zero-length polyline is the point axis. Meant for count-field / sheet-following coordinates
+   around mildly bent cores: inside a sharp bend, at distances beyond the bend's edge lengths, the two caps meet and s jumps. */
+void umb_stadium_poly(const double (*v)[2], int nv, double y, double x, double *d, double *s);
+
+/* umbilicus json files (control_points z, y, x, optional "core": [[y, x], ...] per point, level-0): load (sorted by z), the point and
+   the core at z, linear between control points (vertex by vertex) and clamped at the ends. The cores are resampled to one vertex
+   count nv (the largest in the file; a point without a core gets nv copies of itself). */
+typedef struct { int n, nv; double *z, *y, *x, *cv; int has_core; } umb_axis;   /* cv: n x nv x (y, x) */
+int umb_axis_load(umb_axis *ax, const char *path);   /* 0 on success */
+void umb_axis_free(umb_axis *ax);
+void umb_axis_at(const umb_axis *ax, double z, double *y, double *x);
+void umb_core_at(const umb_axis *ax, double z, double a[2], double b[2]);   /* the core's first and last vertex */
+void umb_core_poly_at(const umb_axis *ax, double z, double (*v)[2]);       /* all nv vertices */
+
+/* the core as a midline (flattened sections bend: 1299 z 8448 is L-shaped, and sign-free normals cannot place a long segment across
+   the stack): K stations along the segment seg (umb_segment), each moved across to the middle of the section's points there (the
+   2nd..98th percentile across the major axis, points within half a station spacing along it; a station with < 20 points keeps the
+   segment's line). out: K (y, x) level-0. A flattened roll has as many layers on both sides of its collapsed core. */
+void umb_midline(const umb_pt *p, int n, const double seg[4], int K, double (*out)[2]);
+
 int cmd_umbilicus(int argc, char **argv);   /* ufsm umbilicus */
 int cmd_axis_diff(int argc, char **argv);   /* ufsm axis-diff */

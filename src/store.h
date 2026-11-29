@@ -32,6 +32,11 @@ uint8_t *store_read_all_v(store *s, const char *key, size_t *len, char *val, siz
 uint8_t *store_get_url(store *s, const char *url, size_t *len, char **link_next);
 
 long store_last_status(void);
+
+/* GET key whole into f (HTTP only; retries restart the file): bytes written, -2 missing, -1 failed. For responses without a size */
+int64_t store_stream(store *s, const char *key, FILE *f);
+/* ufsm get URL OUT (src/get.c): one object over this HTTP path (or a local path) into a file */
+int cmd_get(int argc, char **argv);
 /* Pace requests on this store to at most rps per second (token bucket shared by all threads); 0 = unlimited.
    HuggingFace roots default to 14/s (their limit is 5000 per 5 minutes). 429 responses sleep until the window resets. */
 void store_set_rate(store *s, double rps);   /* HTTP status of this thread's last request (-1 = transport failure) */

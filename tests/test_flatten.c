@@ -88,6 +88,32 @@ static void run(const char *name, surf_fn f, int holes, int developable) {
     flat_mesh_free(&m); free(X); free(Y); free(Z);
 }
 
+/* flatten --all-components (2026-11-28, PHerc1299: wrap grids split at the theta cut, the largest piece held 34 %): a cylinder grid with
+   an invalid column band at w / 3 is two pieces (1 / 3 and 2 / 3). Default: only the larger one; all_components: both, every valid
+   vertex, each piece isometric (sigma ~1, no flips), and the pieces do not overlap in uv (each keeps its grid-map place). */
+static void run_pieces(void) {
+    const int w = 121, h = 101, g0 = w / 3, g1 = w / 3 + 2; const size_t n = (size_t)w * h;
+    float *X = malloc(n * 4), *Y = malloc(n * 4), *Z = malloc(n * 4); make(cyl, w, h, X, Y, Z, 0);
+    for (int r = 0; r < h; r++) for (int c = g0; c <= g1; c++) { const size_t i = (size_t)r * w + c; X[i] = Y[i] = Z[i] = -1; }
+    const int nl = g0 * h, nr = (w - 1 - g1) * h;
+    for (int all = 0; all < 2; all++) {
+        flat_opts o = flat_opts_default(); o.min_verts = 800; o.nthreads = 4; o.iters = 60; o.cg_iters = 400; o.tol = 1e-9; o.gpu = g_gpu; o.all_components = all;
+        flat_mesh m; flat_stats b, a;
+        CHECK(!flat_grid(X, Y, Z, w, h, 1.0, &o, &m, &b, &a), "pieces all %d: flat_grid failed", all);
+        printf("pieces all %d: %d vertices (pieces %d + %d)\n", all, m.nv, nl, nr);
+        CHECK(m.nv == (all ? nl + nr : nr), "pieces all %d: %d vertices, want %d", all, m.nv, all ? nl + nr : nr);
+        CHECK(a.flips == 0 && a.aniso_p99 < 1.02 && fabs(a.area_ratio - 1) < 0.002, "pieces all %d: not isometric (flips %lld aniso p99 %.4f area %.5f)", all, a.flips, a.aniso_p99, a.area_ratio);
+        if (all) {   /* the pieces' uv boxes are disjoint */
+            double lo[2][2] = {{1e30, 1e30}, {1e30, 1e30}}, hi[2][2] = {{-1e30, -1e30}, {-1e30, -1e30}};
+            for (int v = 0; v < m.nv; v++) { const int p = m.gi[v] % w > g1; for (int k = 0; k < 2; k++) { lo[p][k] = fmin(lo[p][k], m.uv[2 * v + k]); hi[p][k] = fmax(hi[p][k], m.uv[2 * v + k]); } }
+            const int ov = lo[0][0] < hi[1][0] && lo[1][0] < hi[0][0] && lo[0][1] < hi[1][1] && lo[1][1] < hi[0][1];
+            CHECK(!ov, "pieces: uv boxes overlap (u %.1f..%.1f vs %.1f..%.1f)", lo[0][0], hi[0][0], lo[1][0], hi[1][0]);
+        }
+        flat_mesh_free(&m);
+    }
+    free(X); free(Y); free(Z);
+}
+
 #ifdef FLAT_GPU
 int flat_slim_gpu(const double *g, const double *A, const int *tri, int nt, const int *vo, const int *vl, int nv, double *x,
                   int iters, int cg_iters, double tol, int verbose, const char *tag, int dev, double *Eout);
@@ -145,6 +171,7 @@ int main(void) {
     run("cone", cone, 0, 1);
     run("cylinder-holes", cyl, 1, 1);
     run("sphere-cap", sph, 0, 0);
+    run_pieces();
     { /* largest rectangle against brute force on random masks */
         unsigned st = 12345;
         for (int rep = 0; rep < 200; rep++) {

@@ -689,6 +689,54 @@ uint8_t *store_get_url(store *s, const char *url, size_t *len, char **link_next)
     return k.buf;
 }
 
+/* a whole-object GET streamed into a file (ufsm get when the size is unknown: a chunked or close-delimited response, e.g. GitHub's
+   archive tarballs, 2026-11-29). Each retry truncates the file and starts over (no ranges: such servers don't take them) */
+typedef struct { FILE *f; int64_t n; int bad; } fsink;
+static size_t on_file(char *ptr, size_t sz, size_t nm, void *ud) {
+    fsink *k = ud; const size_t n = sz * nm;
+    if (fwrite(ptr, 1, n, k->f) != n) { k->bad = 1; return 0; }
+    k->n += (int64_t)n; return n;
+}
+int64_t store_stream(store *s, const char *key, FILE *f) {
+    if (s->local) return -1;
+    char *url = join(s, key);
+    if (!url) return -1;
+    long code = -1; fsink k = {.f = f};
+    const double t0 = mono();
+    for (int attempt = 0, ta = 0;; attempt++) {
+        pace(s);
+        CURL *c = fresh_handle(s);
+        if (!c) break;
+        if (fflush(f) || ftruncate(fileno(f), 0) || fseeko(f, 0, SEEK_SET)) { code = -1; break; }
+        k.n = 0; k.bad = 0; tl_reset = 0; tl_rl = 0;
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, timeout_ms(-1));
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_file);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &k);
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, on_ratelimit_hdr);
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, nullptr);
+        inflight_acquire();
+        CURLcode rc = curl_easy_perform(c);
+        inflight_release();
+        code = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        account(c, rc, code, tl_rl);
+        if (rc == CURLE_OK) { if (html_body(c, key)) code = -1; break; }
+        if (k.bad) { code = -1; break; }   /* (the file, not the network) */
+        if (code == 429 || code == 503) { throttle(s, code, attempt, tl_reset); if (!retry_ok(t0, ta)) break; continue; }
+        if (code >= 400 && code < 500) break;
+        if (code < 500) ta++;
+        if (!retry_ok(t0, ta)) { code = -1; break; }
+        code = -1;
+        atomic_fetch_add(&st_retries, 1);
+        usleep((useconds_t)(backoff_s(attempt) * 1e6));
+    }
+    free(url);
+    tl_code = code;
+    if (code == 404) return -2;
+    return code == 200 && fflush(f) == 0 ? k.n : -1;
+}
+
 /* ---- public ---- */
 
 int64_t store_size(store *s, const char *key) { return s->local ? local_size(s, key) : http_size(s, key); }

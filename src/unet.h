@@ -124,8 +124,11 @@ typedef struct {
     int cond_ch;           /* K > 0 (train --cond-fields, 2026-11-27): a latent-grid net (half_res 3 with the cell transform) reads K conditioning channels
                               (another model's fit fields, nn_cond_mx) as a second 32-channel MX input block: cin = C + 3 + 32. The stem's new input columns
                               start at zero (init-from's copy_conv_in), so the donor's function is unchanged. Header key "cond_ch" only when on */
+    int aux_lat;           /* 1 (train --aux-input 1 with --lat 4, 2026-11-28, the mini-input A/B): a latent-grid net with the cell transform reads the
+                              sources' aux plane as the second 32-channel MX input block (nn_auxlat_mx / _h16: the plane's 64 values per cell on the CT's
+                              transform rows): cin = C + 3 + 32, not with cond_ch. New stem columns start at zero (init-from). Header key "aux_lat" only when on */
 } unet_cfg;
-static inline int unet_cond_cin(const unet_cfg *c) { return c->cond_ch > 0 ? 32 : 0; }   /* the input channels of the conditioning block */
+static inline int unet_cond_cin(const unet_cfg *c) { return c->cond_ch > 0 || c->aux_lat ? 32 : 0; }   /* the input channels of the second block (conditioning or aux) */
 /* the sub-cell head's layout (lat_guide 64): the channels with sub-cell rows, their first row (sbase + 64 k), -1 for a channel without */
 static inline int unet_lat_nsub(const unet_cfg *c) { return c->lat_guide != 64 ? 0 : c->lat_nsub ? c->lat_nsub : 2; }
 static inline int unet_lat_subch(const unet_cfg *c, int k) { return c->lat_nsub ? c->lat_sub[k] : k; }

@@ -121,6 +121,7 @@ typedef struct {
     void *ev_up[2], *ev_done[2]; /* upload into buffer i finished; the compute that last used buffer i finished */
     void *ev_lab[2];             /* lab_early: buffer i's label planes built (the head slabs wait for it; the forward only for ev_up) */
     size_t hs_lg_bytes; int lsc_tried, tails;
+    nn_aug_keep xk; void *xsl; int xsl_on, xsl_raw; void *xsl_at, *xchk;   /* (xchk: UFSM_LAT_XSLAB=check, the whole channel as uploaded) */   /* g_xslab: the window's kept scanned bytes, the slab's CT planes, on, the batch scratch the input went into */
     int lchunk;                  /* lab_early under --split z: the label warp in chunks through hs_lg (nn_lw_sink), no second plane allocated */
     uint8_t *lsc;                /* lab_early: the second label-warp scratch plane (the first: hs_lg, idle from the gradient pass to the next statistics pass) */
     batch *pending;              /* host batch whose upload into buffer (cur ^ 1) is in flight */
@@ -157,7 +158,7 @@ typedef struct {
     uint8_t *bandb[2], *band;    /* task band_affinity: band per voxel (double-buffered like t / m), current */
     uint8_t *sideb[2], *sdb, *sidet, *sidem, *sidew; float *sscratch, sout[5]; double side_loss;   /* --side: SIDE_* / PHASE_* labels, loss target / mask / weight */
     float *aff_fin, aff_out[48]; double aff_loss;
-    uint8_t *pmb[2], *pm, *nt, *nm, *nw; float *iscratch, *nscratch, iout[3], nout[15]; double ink_loss, norm_loss, norm_raw;
+    uint8_t *pmb[2], *pm, *nt, *nm, *nw; float *iscratch, *nscratch, iout[3], nout[15]; double ink_loss, norm_loss, norm_raw; double *puacc; float *pucoef; void *pulg; size_t pulg_n; double pu_loss, pu_clamp, pu_act;   /* --ink-loss brier-nnpu: the window's sums, coefficients, a logit copy, the fetched loss / clamp / active flag */
     double *dvacc, dv_h[4], dv_loss; void *dvaf;   /* --density-nll: the window's sums (nn_dvar_stats), their host copy, the weighted loss; the mean factors of a slab (--density-nll-mean) */
     float *cnt_acc, *cnt_seg, *cnt_out, cnt_h[21]; unsigned *cnt_nv; uint64_t cnt_step; double count_loss;   /* --count-lambda */   /* task unwrap: papyrus mask (ink loss), normal / density targets, mask, weights; scratch and parts of the ink and normal losses */
     uint8_t *w4b[2], *wcb[2], *w4, *wc; double *w4ds; float *w4fin, w4h[8]; double w4_loss;   /* --task unwrap2: winding mod 4 and its component per voxel (double-buffered), loss sums, scratch, host parts */
@@ -213,7 +214,7 @@ static int g_lat_padup;   /* UFSM_LAT_PAD_UP=1: the head slabs upsample / adjoin
    scratch2's heads, ~28 % of lat_up4_k / lat_adj_xy_k / lat_adj_z_k, ~1.9 % of the P 768 step; fuse-20261114) */
 #define LUPN (g_lat && g_pad_ch >= 0 && LUPC == g_cout && !g_lat_padup ? g_pad_ch : LUPC)
 #define LGFC (g_lat_guide == 64 ? LBASE : LNC)   /* the outputs whose gradient is summed in fp32 (the sub-cell outputs' goes straight into the 16-bit copy: -4 B per output and cell) */   /* the interpolated outputs (the sub-cell head's 128 others are read per voxel) */
-#define LGUIDE(dir) do { if (g_lat_guide == 8) nn_lat_guide4(d->x, D, H, W, z0, nz, d->hs_lg, 24, g_side_ch, 2, dir); else nn_lat_guide(d->x, D, H, W, z0, nz, d->hs_lg, g_cout, g_side_ch, dir); } while (0)   /* the latent-grid network's outputs */
+#define LGUIDE(dir) do { if (g_lat_guide == 8) nn_lat_guide4(xv, D, H, W, z0, nz, d->hs_lg, 24, g_side_ch, 2, dir); else nn_lat_guide(xv, D, H, W, z0, nz, d->hs_lg, g_cout, g_side_ch, dir); } while (0)   /* the latent-grid network's outputs */
 static float g_lat_dp;   /* --lat-direct-p (sample.h lat_direct_p): direct windows' trunk input from their stored latvol cells (lat_hook) */
 static float g_lat_jit;   /* --lat-step-jitter J: each training window quantised with step x 2^(J u), u uniform in [-1, 1] (a latent store's step in window-normalised units varies with the window's sd) */
 static int g_lat_c, g_lat_have; static float g_lat_step, g_lat_bas[29 * 64], g_lat_gain[29];   /* --lat-basis FILE [--lat-c 29 --lat-step 0.25]: the learned cell channels (latfit.h) */
@@ -221,6 +222,9 @@ static int g_lcheck;    /* UFSM_LAT_STREAM=check: the device planes as well, eve
 static int g_lat_fuse;  /* the streamed head's gradient pass fused per loss group (nn_lat_fuse_grad: upsample + guide + BCE gradient + transposed upsample per
                            coarse cell, no fp16 slab for those channels): the normal / density group always, the side pair of the guided head (lat_guide 5);
                            the winding mod 4 channels and the other heads' side channels keep the slab chain. UFSM_LAT_FUSE=0 off */
+static int g_xslab;   /* mgpu: config. UFSM_LAT_XSLAB=1 (--lat streamed head, --gpu-aug, one GPU): the full-resolution CT channel lives in the level-0 gradient
+                         buffer from its upload to the forward's input conversion only; the head slabs write their planes again from the kept scanned bytes
+                         (nn_aug_rewrite, the same bytes): 1 B per voxel (the kept bytes) instead of a 2-byte channel buffer of its own */
 static int g_lat_hs;    /* --lat: the head streamed with the slabs (no whole cell logits, no whole coarse gradient): head_slab_pass runs the network's head on the
                            cell planes a slab reads (unet_head_fwd_z, both passes) and, in the backward's head callback, hands each slab's finished
                            planes of the coarse gradient to unet_head_bwd_z from a rolling buffer. Every head; UFSM_LAT_HEAD_STREAM=0 off */
@@ -367,6 +371,7 @@ static int g_mil, g_mil_mode = 1, g_mil_stride = 2, g_mil_max = 65536; static fl
    voxel target's unknowns), BCE of the pooled ink logit along the normal over +-R window voxels at step (tau 0: max; > 0: tau log mean exp), the mean
    over the window's rays x L x the source's ink weight; at most --ink-mil-max rays a window (the device buffers; the backward's sort ~300 B per sample) */
 static int g_ink_air;   /* --ink-air S (--ink-head, needs the --rv papyrus plane): unlabelled air voxels on the S-voxel window lattice -> ink 0 targets (nn_ink_air) */
+static int g_inkpu; static float g_inkpu_bce; static nn_inkpu_cfg g_pucfg;   /* mgpu: config. --ink-loss brier-nnpu (nn_inkpu.cu, DESIGN 2026-11-28): the PU loss on the ink head's voxels + --ink-pu-bce W x the BCE */
 static int g_inkneg_R, g_inkneg_from, g_inkneg_on; static float g_inkneg_thr;   /* mgpu: config (g_inkneg_on: set by the main loop before each step's GPU threads, as g_ptrunc_on). --ink-neg-guard R / --ink-neg-gate T [--ink-neg-from STEP]: unlabelled-is-unknown for the ink negatives (nn_ink_neg), training passes from STEP */
 static float g_ink_smooth;   /* --ink-smooth EPS (--ink-head): label smoothing of the ink BCE target, t (1 - eps) + eps / 2 (villa: 0.1) */
 static int g_unwrap, g_norm_ch, g_norm_s = 4; static float g_ink_lambda = 1.f, g_ink_dice = 0.f, g_norm_lambda = 1.f, g_dens_lambda = 1.f, g_dens_scale = 32.f;   /* --density-lambda: the density channel's BCE weight (default --normal-lambda) */
@@ -1021,6 +1026,16 @@ static void ct_upload(const batch *b, void *x, void *rad, int B, int P, int asyn
     if (async) nn_h2d_copy_stream(x, bx(b), (size_t)B * g_xs * p3 * xbytes()); else nn_h2d(x, bx(b), (size_t)B * g_xs * p3 * xbytes());
     if (g_gpu_in) { if (async) nn_h2d_copy_stream(rad, b->rad, rad_bytes(B)); else nn_h2d(rad, b->rad, rad_bytes(B)); }
 }
+/* g_xslab: the batch scratch the input goes into (lean 2: the head of [head | tail] in gout[0], else gout[0]); ct_upload through it keeps the
+   window's scanned bytes for the slabs (nn_aug_keep) and stops on a moved buffer (a rebuild) or a host-built input (no source bytes to keep) */
+static void *xsl_scratch(gpu_state *d) { const size_t n = (size_t)g_Pz * d->hs_P * d->hs_P * 2; return unet_lean_nob(d->u) ? unet_batch_scratch(d->u, n, 0) : unet_grad_scratch(d->u, n); }
+static void ct_upload_d(gpu_state *d, const batch *b, void *x, void *rad, int B, int P, int async) {
+    if (d->xsl_on && (xsl_scratch(d) != d->xsl_at || x != d->xsl_at)) { fprintf(stderr, "UFSM_LAT_XSLAB: the level-0 gradient buffer moved (a network rebuild)\n"); exit(1); }
+    d->xsl_raw = !b->ct8;   /* (a host-built input, validation's: no bytes to keep; its slabs read the whole channel, which no backward overwrites) */
+    nn_aug_keep_set(d->xsl_on ? &d->xk : nullptr); ct_upload(b, x, rad, B, P, async); nn_aug_keep_set(nullptr);
+    if (d->xsl_on && b->ct8 && !strcmp(getenv("UFSM_LAT_XSLAB"), "check")) {   /* (tests: the whole channel as uploaded, for the slabs' comparison) */
+        const size_t n = (size_t)g_Pz * P * P * 2; if (!d->xchk) d->xchk = nn_malloc(n); nn_sync(); nn_d2d(d->xchk, x, n); nn_sync(); }
+}
 /* diagnostic UFSM_DUMP_WIN=PREFIX (with UFSM_SYNC_UPLOAD=1 and --gpu-input 0, cubes): the first UFSM_DUMP_N (8) host windows as
    PREFIX-NN.jpg, rows z-mid / y-mid / x-mid, columns CT channel | phase hue over the CT (a host ink plane instead: the ink target, red =
    ink, blue tint = known no ink) | winding mod 4 hue over the CT (unknown: CT only) */
@@ -1147,7 +1162,7 @@ static void upload(gpu_state *d, const batch *b, int B, int P) {
     nn_ptick("loader wait + host");   /* (UFSM_PTICK with UFSM_SYNC_UPLOAD=1: the upload's phases) */
     if (g_lstream) { if (b->ct8) nn_h2d(d->rad, b->rad, rad_bytes(B)); lab_stream(d, b, d->cur, d->rad, B, P, 0); }   /* (before the input: its buffer is the scratch) */
     nn_ptick("label upload + warp + d2h");
-    ct_upload(b, d->x, d->rad, B, P, 0); if (g_lat_dp > 0) lat_take(d, b, d->cur, B, 0); ssl2_upload(d, b, d->cur, P, 0);
+    ct_upload_d(d, b, d->x, d->rad, B, P, 0); if (g_lat_dp > 0) lat_take(d, b, d->cur, B, 0); ssl2_upload(d, b, d->cur, P, 0);
     nn_ptick("CT upload + gpu-aug");
     if (g_tm_unused) {}
     else if (g_pack) { lab_upload(0, b, d->m, lw_pm(b) ? d->pm : nullptr, b->tm, b->pm, d->rad, B, P, 0); if (!g_pkf) nn_unpack_tm(d->t, d->m, B, p3, 0); }   /* (--pack-targets excludes --heads; the
@@ -1182,12 +1197,14 @@ static void upload_async(gpu_state *d, const batch *b, int i, int B, int P) {
     size_t p3 = (size_t)g_Pz * P * P;
     if (d->upsplit) {   /* the head now, after the backward's last read of X2 and the records; the tail with upload_tail */
         nn_stream_wait(1, unet_l0_3buf_head_free(d->u));
-        ct_upload(b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
+        ct_upload_d(d, b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
         d->tail_due = b;
         return;
     }
     if (d->hsplit) {   /* the derived-target planes now (read last by this step's head slabs, ev_hs); input and packed targets with upload_tail */
         nn_stream_wait(1, d->ev_hs);
+        if (d->xsl_on && !b->ct8) {   /* (g_xslab: this label stream would write into the level-0 gradient buffer during the backward: stop before it) */
+            fprintf(stderr, "UFSM_LAT_XSLAB: a training window without its source bytes (a host-built input): run without UFSM_LAT_XSLAB\n"); exit(1); }
         if (!b->ct8 && g_lstream) lab_stream(d, b, i, nullptr, B, P, 1);   /* (--lat: the input buffer is free once the forward has pooled it) */
         if (!b->ct8 && (!g_lstream || g_lcheck)) {   /* (--gpu-aug batches: the label warps read the radial records, which go with the input in the tail) */
             if (g_side) nn_h2d_copy_stream(d->sideb[i], b->side, (size_t)B * p3);
@@ -1216,7 +1233,7 @@ static void upload_async(gpu_state *d, const batch *b, int i, int B, int P) {
             if (d->side <= 0) fprintf(stderr, "label warp: %s (UFSM_LAB_EARLY=0 off)\n", d->lchunk ? "after the input, under the forward (--split z: in chunks through hs_lg)" : "at the step boundary");
         }
         if (g_lstream) { if (b->ct8) nn_h2d_copy_stream(d->radb[i], b->rad, rad_bytes(B)); if (!lab_early(d)) lab_stream(d, b, i, d->radb[i], B, P, 1); }
-        ct_upload(b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
+        ct_upload_d(d, b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
         if (g_tm_unused) {}
         else if (g_pack) { lab_upload(0, b, d->mb[i], lw_pm(b) ? d->pmb[i] : nullptr, b->tm, b->pm, d->radb[i], B, P, 1); if (!g_pkf) nn_unpack_tm(d->tb[i], d->mb[i], B, p3, 1); }   /* (copy stream) */
         else {
@@ -1263,7 +1280,7 @@ static void upload_tail(gpu_state *d, int B, int P) {
     if (d->hsplit) {   /* the input (inside gout[0]: the stem's weight gradient read it until the step's end); --gpu-aug batches: then their
                           label planes, warped on the device with the radial records just uploaded (upload_async left them) */
         if (g_lstream && b->ct8) { nn_h2d_copy_stream(d->radb[i], b->rad, rad_bytes(B)); if (!lab_early(d)) lab_stream(d, b, i, d->radb[i], B, P, 1); }
-        ct_upload(b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
+        ct_upload_d(d, b, d->xb[i], d->radb[i], B, P, 1); if (g_lat_dp > 0) lat_take(d, b, i, B, 1); ssl2_upload(d, b, i, P, 1);
         if (b->ct8 && (!g_lstream || g_lcheck)) {
             if (g_side && !g_single) lab_upload(1, b, d->sideb[i], nullptr, b->side, nullptr, d->radb[i], B, P, 1);
             if (pm_used() && !lw_pm(b)) nn_h2d_copy_stream(d->pmb[i], b->pm, (size_t)B * p3);
@@ -1297,6 +1314,7 @@ static void diagnose_nan(gpu_state *d, int B, int P, int step, const char *out) 
     int cb = d->cur ^ 1;
     size_t xbytes_ = nx * xbytes();
     void *hx = malloc(xbytes_); nn_d2h(hx, d->xb[cb], xbytes_);
+    if (d->xsl_on) { memset(hx, 0, xbytes_); fprintf(stderr, "nan diagnosis: the input is not kept (UFSM_LAT_XSLAB: its buffer is the level-0 gradient's): shown as 0\n"); }
     uint8_t *ht = malloc((size_t)B * g_tc * p3), *hm = malloc((size_t)B * p3), *hw = malloc((size_t)B * g_tc);
     if (g_tm_unused) { memset(ht, 0, (size_t)B * g_tc * p3); memset(hm, 0, (size_t)B * p3); }   /* (unwrap2: no target / mask on the device) */
     else { nn_d2h(ht, d->tb[cb], (size_t)B * g_tc * p3); nn_d2h(hm, d->mb[cb], (size_t)B * p3); } nn_d2h(hw, d->wb[cb], (size_t)B * g_tc);
@@ -1509,7 +1527,7 @@ static int g_hgs_on = -1;   /* mgpu: env */
 static int hgs_choose(gpu_state *d, int nmil) {
     if (g_hgs_on < 0) g_hgs_on = !getenv("UFSM_HGSCALE") || ufsm_env_on("UFSM_HGSCALE");
     if (!g_hgs_on || !d->hs_train || !d->hgsd || !nn_get_loss_grad_h16() || !g_unwrap2 || !g_side || (g_lat && !g_lat_hs) || g_pg_lambda > 0 || g_topo_lambda > 0 || g_fibn
-        || g_single || unet_l0_3buf(d->u)) return 0;   /* (--single: no side / normal / winding fins to bound; three level-0 buffers: the head's backward is
+        || g_single || g_inkpu || unet_l0_3buf(d->u)) return 0;   /* (--single: no side / normal / winding fins to bound; three level-0 buffers: the head's backward is
                                                      unet's whole GN-recomputing one, which does not divide a plane scale out) */
     const int si = d->srcb[d->cur];
     float pw, rw; int u7; nn_loss_cfg_get(&pw, &rw, &u7);
@@ -1632,6 +1650,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
     const int hz = hsg > 0 && pass && d->hs_train && g_lat_hs && (d->hsz_pass++ % hsg) == 0;
     if (hz) nn_zero(d->hsz, 15 * sizeof(unsigned long long));
     if (!pass && nmil) { nn_zero(d->milacc, (size_t)nmil * d->mil_k * sizeof(float)); nn_zero(d->milloss, sizeof(double)); }
+    if (!pass && g_inkpu) nn_zero(d->puacc, 7 * sizeof(double));   /* --ink-loss brier-nnpu: the window's class sums */
     const int dgt = dgap_thr(d->um);   /* --density-min-gap-um: this window's dropped density codes (0: none) */
     if (!pass && g_dvn) nn_zero(d->dvacc, 4 * sizeof(double));
     if (!pass && g_topo_lambda > 0) { nn_zero(d->topo_ds, 8 * sizeof(double)); d->topo_off = d->hs_train ? (d->topo_win++ * 2654435761u) >> 7 : 0u; }   /* (a training window's lattice offset, the same in both passes; validation: 0) */
@@ -1666,6 +1685,17 @@ static void head_slab_pass(gpu_state *d, int pass) {
            The shared op state (SR counter) passes with the turn, so the SR draws differ from UFSM_SPLIT_YIELD=0 but stay deterministic. */
         { static int yon = -1; if (yon < 0) yon = !getenv("UFSM_SPLIT_YIELD") || ufsm_env_on("UFSM_SPLIT_YIELD"); if (z0 && yon && split_side() >= 0) split_yield(); }
         const size_t ns = (size_t)nz * hw, vb = (size_t)z0 * hw;
+        const void *xv = d->x;   /* the CT channel as this slab's kernels read it (indexed by window voxel) */
+        if (d->xsl_on && d->xsl_raw && d->hs_train) { fprintf(stderr, "UFSM_LAT_XSLAB: a training window without its source bytes (a host-built input): run without UFSM_LAT_XSLAB\n"); exit(1); }
+        if (d->xsl_on && !d->xsl_raw) { const int za = z0 > 0 ? z0 - 1 : 0, zb = z1 < D ? z1 + 1 : D;   /* (g_xslab: its planes and the stencils' one-plane halo, written again) */
+                         nn_aug_rewrite(&d->xk, d->rad, za, zb - za, d->xsl); xv = (const char *)d->xsl - (size_t)za * hw * 2;
+                         if (d->xchk) {   /* UFSM_LAT_XSLAB=check: the rewritten planes against the uploaded channel, byte for byte */
+                             static thread_local long tot, bad;   /* mgpu: debug (per thread) */
+                             const size_t nb = (size_t)(zb - za) * hw * 2; uint8_t *ha = malloc(nb), *hb = malloc(nb); nn_sync();
+                             nn_d2h(ha, d->xsl, nb); nn_d2h(hb, (const char *)d->xchk + (size_t)za * hw * 2, nb);
+                             for (size_t j = 0; j < nb; j++) bad += ha[j] != hb[j];
+                             tot += (long)nb; free(ha); free(hb);
+                             if (z1 == D) fprintf(stderr, "lat xslab check: pass %d, %ld of %ld slab bytes differ so far\n", pass, bad, tot); } }
 #define LGC(c) ((char *)d->hs_lg + (size_t)(c) * ns * 2)
         const uint8_t *sdb = d->sdb, *w4 = d->w4, *wc = d->wc, *apl[AUX_N]; for (int j = 0; j < AUX_N; j++) apl[j] = d->aux[j];
         uint8_t *tcp[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};   /* this slab's block of the cache: sidet, sidem, rvt, rvm, nt, nm */
@@ -1760,7 +1790,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
                     char fn_[1100]; snprintf(fn_, sizeof fn_, "%s%s", getenv("UFSM_LGC_DUMP"), d->side == 0 ? ".s0" : d->side == 1 ? ".s1" : ""); FILE *f = fopen(fn_, z0 ? "ab" : "wb");
                     if (f) { const int32_t q2[2] = {qa, qb}; fwrite(q2, 4, 2, f); fwrite(hb, 1, nb, f); fclose(f); } free(hb); if (z1 == D) dn_[d->side + 1]++; }
             }
-            if (fsu) fsd = !nn_fstem_up_fwd(d->x, D, H, W, z0, nz, unet_live_params(d->u) + unet_fstem_off(d->u), d->fs_drop ? 0 : g_fstem, g_fs_n, g_fs_ch, d->hs_lg, ns, d->lgc, qa, qb - qa, g_side_ch, LBASE);
+            if (fsu) fsd = !nn_fstem_up_fwd(xv, D, H, W, z0, nz, unet_live_params(d->u) + unet_fstem_off(d->u), d->fs_drop ? 0 : g_fstem, g_fs_n, g_fs_ch, d->hs_lg, ns, d->lgc, qa, qb - qa, g_side_ch, LBASE);
             if (fsd) {}
             else if (fuse) for (int r = 0; r < 2; r++) { if (fr[r][1] > fr[r][0]) nn_lat_up_slab_c((const char *)d->lgc + (size_t)fr[r][0] * (qb - qa) * (H / 4) * (W / 4) * 2, 1, fr[r][1] - fr[r][0], D / 4, H / 4, W / 4, z0, nz, LGC(fr[r][0]), qa, qb - qa); }
             else nn_lat_up_slab_c(d->lgc, 1, LUPN, D / 4, H / 4, W / 4, z0, nz, d->hs_lg, qa, qb - qa);
@@ -1784,7 +1814,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
         if (g_lat_nsub > 2) { if (g_lat_hs) lat_sub_extra(0, d->lgc, 1, D / 4, H / 4, W / 4, z0, nz, d->hs_lg, ns, nullptr, qa, qb - qa);
                               else lat_sub_extra(0, d->lg, unet_logits_h16(d->u), D / 4, H / 4, W / 4, z0, nz, d->hs_lg, ns, nullptr, 0, 0); }
         if (g_lat_hs) { FT("  u guide / shuffle"); PT("upsample"); }
-        if (!fsd && g_fstem && !d->fs_drop && nn_fstem_fwd(d->x, D, H, W, z0, nz, unet_live_params(d->u) + unet_fstem_off(d->u), g_fstem, g_fs_n, g_fs_ch, d->hs_lg, ns)) { fprintf(stderr, "--fstem: slab shape\n"); abort(); }
+        if (!fsd && g_fstem && !d->fs_drop && nn_fstem_fwd(xv, D, H, W, z0, nz, unet_live_params(d->u) + unet_fstem_off(d->u), g_fstem, g_fs_n, g_fs_ch, d->hs_lg, ns)) { fprintf(stderr, "--fstem: slab shape\n"); abort(); }
         if (g_fstem) FT("  u fine stem fwd");
         if (!pass && !d->hs_train && getenv("UFSM_PARITY_DUMP")) parity_dump_slab(d, z0, nz, D, H, W);   /* (diagnostic: the parity audit's validation logits) */
         const shape5 one = {1, 1, nz, H, W}, two = {1, 2, nz, H, W}, seven = {1, 7, nz, H, W};
@@ -1846,14 +1876,14 @@ static void head_slab_pass(gpu_state *d, int pass) {
                 nn_loss_stats_acc(LGC(1), d->t + l3 + vb, d->pm + vb, d->w + 1, one, d->hs_ds + 5);
             } else if (!g_single) nn_wind4_stats(LGC(g_w4_ch), LGC(g_w4_ch + 1), w4 + vb, wc + vb, d->sidem, ns, d->w4ds);
             FT("  s wind4 stats");
-            if (g_ink2) { nn_ink_targets_smooth(ink + vb, ns, d->inkt, d->inkm, g_ink_smooth); if (g_ink_air && pap) nn_ink_air(pap + vb, ns, z0 + mil_zoff(d), H, W, g_ink_air, g_ink_smooth, d->inkt, d->inkm); if (g_inkneg_on && d->hs_train) nn_ink_neg(ink, vb, ns, D, H, W, g_inkneg_R, LGC(g_ink2_ch), g_inkneg_thr, d->inkm, 0); hs_clip(d, pass, d->inkm, z0, z1, hw); if (src_surf_only(si)) nn_zero(d->inkm, ns); nn_loss_stats_acc_e(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, d->hs_ds + 5, d->hs_ent + HE_INK); }
+            if (g_ink2) { nn_ink_targets_smooth(ink + vb, ns, d->inkt, d->inkm, g_ink_smooth); if (g_ink_air && pap) nn_ink_air(pap + vb, ns, z0 + mil_zoff(d), H, W, g_ink_air, g_ink_smooth, d->inkt, d->inkm); if (g_inkneg_on && d->hs_train) nn_ink_neg(ink, vb, ns, D, H, W, g_inkneg_R, LGC(g_ink2_ch), g_inkneg_thr, d->inkm, 0); hs_clip(d, pass, d->inkm, z0, z1, hw); if (src_surf_only(si)) nn_zero(d->inkm, ns); nn_loss_stats_acc_e(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, d->hs_ds + 5, d->hs_ent + HE_INK); if (g_inkpu) nn_inkpu_stats(LGC(g_ink2_ch), ink + vb, d->inkm, ns, g_pucfg.ylo, g_pucfg.yhi, d->puacc); }
             int mz0, mnz; size_t mbo;
             if (nmil && mil_clip(d, 0, z0, nz, hw, &mz0, &mnz, &mbo) && ink_mil_fwd_slab(LGC(g_ink2_ch) + mbo, 0, mz0, mnz, MD, H, W, mrays, nmil, g_mil_R, g_mil_step, d->milacc, nullptr)) { fprintf(stderr, "ink mil: fwd_slab failed\n"); exit(1); }   /* (the logits: fp16) */   /* --ink-head (the recto / ink v1 slots are free) */
             if (mck) { _Float16 *h = malloc(ns * 2); nn_sync(); nn_d2h(h, LGC(g_ink2_ch), ns * 2); for (size_t q = 0; q < ns; q++) mlg[vb + q] = (float)h[q]; free(h); nn_d2h(mink + vb, ink + vb, ns); }   /* (+ the ink target plane the loss reads) */
             if (g_fibh) { FIBH_TARGETS(); FIBH_LOSS(0); }   /* --fib-head: the H / V masks (sums 74, 79), the direction (84) */
             float pw0 = 1.f, rw0 = 0.f; int u70 = -1; if (fuse) nn_loss_cfg_get(&pw0, &rw0, &u70);
             if (g_single) ;   /* (the ink head's statistics above only) */
-            else if (fside) { nn_lat_fuse_stats(d->lgc, 1, qa, qb - qa, D / 4, H / 4, W / 4, z0, nz, g_side_ch, 2, 1, g_cout, d->x, st, sm, d->sidew, pw0, -1, d->hs_ds + 10, light); nn_ent_acc(st, sm, 2, ns, d->hs_ent + HE_SIDE); }
+            else if (fside) { nn_lat_fuse_stats(d->lgc, 1, qa, qb - qa, D / 4, H / 4, W / 4, z0, nz, g_side_ch, 2, 1, g_cout, xv, st, sm, d->sidew, pw0, -1, d->hs_ds + 10, light); nn_ent_acc(st, sm, 2, ns, d->hs_ent + HE_SIDE); }
             else {
                 nn_loss_stats_acc_e(LGC(g_side_ch), st, sm, d->sidew, two, d->hs_ds + 10, d->hs_ent + HE_SIDE);
                 if (g_side == 2 && g_rv != 1) nn_pair_angerr(LGC(g_side_ch), LGC(g_side_ch + 1), st, sm, ns, d->hs_ent + HE_ANG);   /* the phase pair's angle error (log) */
@@ -1884,6 +1914,17 @@ static void head_slab_pass(gpu_state *d, int pass) {
             hs_clip(d, pass, d->inkm, z0, z1, hw);
             if (src_surf_only(si)) nn_zero(d->inkm, ns);   /* (a surf_only source: the teacher pixels train the surface head only; no known ink voxel) */
             const float iw = g_ink_lambda * (si >= 0 && g_S && si < g_S->n ? (float)g_S->src[si].ink_weight : 1.f) * src_head_w(si, SH_INK);
+            if (g_inkpu) {   /* --ink-loss brier-nnpu: W x the BCE (+ dice) and the PU gradient, from the logits before the BCE overwrites them */
+                if (!nn_get_loss_grad_h16()) { fprintf(stderr, "--ink-loss brier-nnpu: needs the 16-bit loss gradients of the head slabs\n"); exit(1); }
+                const int bf = !nn_get_f16(); const float mul = iw * nn_get_grad_scale();
+                if (g_inkpu_bce > 0) {
+                    if (d->pulg_n < ns * 2) { nn_free(d->pulg); d->pulg = nn_malloc_try(ns * 2); d->pulg_n = d->pulg ? ns * 2 : 0;
+                        if (!d->pulg) { fprintf(stderr, "--ink-loss brier-nnpu: no device memory for the slab's logit copy (%zu bytes)\n", ns * 2); exit(1); } }
+                    nn_d2d_async(d->pulg, LGC(g_ink2_ch), ns * 2);
+                    nn_loss_grad_only_s(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, g_ink_dice, LGC(g_ink2_ch), d->iscratch, iw * g_inkpu_bce);
+                    nn_inkpu_grad(d->pulg, bf, ink + vb, d->inkm, ns, d->pucoef, g_pucfg.ylo, g_pucfg.yhi, mul, 1, LGC(g_ink2_ch));
+                } else nn_inkpu_grad(LGC(g_ink2_ch), bf, ink + vb, d->inkm, ns, d->pucoef, g_pucfg.ylo, g_pucfg.yhi, mul, 0, LGC(g_ink2_ch));   /* (in place) */
+            } else
             nn_loss_grad_only_s(LGC(g_ink2_ch), d->inkt, d->inkm, d->inkw, one, g_ink_dice, LGC(g_ink2_ch), d->iscratch, iw);   /* (--ink-dice: + w x the soft dice of the window's known voxels; x iw in the kernel) */
             uint16_t *mgb = mck && nn_get_loss_grad_h16() ? malloc(ns * 2) : nullptr; if (mgb) { nn_sync(); nn_d2h(mgb, LGC(g_ink2_ch), ns * 2); }
             int mz0, mnz; size_t mbo;
@@ -1944,7 +1985,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
             if (z0 == 0) nn_zero(d->latg, (size_t)LGFC * qc * pl * 4);
             if (g_fstem && !d->fs_drop) {   /* (before the adjoints reuse the planes; g_lsplit: the owned planes only, the weights' sums add across the GPUs) */
                 int a = 0, b = D; hs_keep(d, 0, &a, &b); a = a > z0 ? a : z0; b = b < z1 ? b : z1;
-                if (b > a) nn_fstem_bwd(d->x, D, H, W, a, b - a, unet_live_params(d->u) + unet_fstem_off(d->u), g_fstem, g_fs_n, g_fs_ch, (const char *)d->hs_lg + (size_t)(a - z0) * hw * 2, ns, unet_grad_ptr(d->u) + unet_fstem_off(d->u));
+                if (b > a) nn_fstem_bwd(xv, D, H, W, a, b - a, unet_live_params(d->u) + unet_fstem_off(d->u), g_fstem, g_fs_n, g_fs_ch, (const char *)d->hs_lg + (size_t)(a - z0) * hw * 2, ns, unet_grad_ptr(d->u) + unet_fstem_off(d->u));
             }
             if (g_fstem) FT("  a fine stem bwd");
             if (g_lat_guide == 64) { nn_lat_shuffle_adj_c((char *)d->hs_lg + (size_t)g_side_ch * ns * 2, D / 4, H / 4, W / 4, LBASE, 2, z0, nz, d->latgl, q0, qc);
@@ -1954,7 +1995,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
             if (fuse) {   /* the fused groups straight from the cell logits (before the slab adjoint takes the normal targets as its scratch) */
                 float pw, rw; int u7; nn_loss_cfg_get(&pw, &rw, &u7);
                 const float ls = lside, ln[7] = {lnorm, lnorm, lnorm, lnorm, lnorm, lnorm, ldens};
-                if (fside) nn_lat_fuse_grad(d->lgc, 1, qa, qb - qa, D / 4, H / 4, W / 4, z0, nz, g_side_ch, 2, 1, g_cout, d->x, st, sm, d->sidew, d->sscratch, pw, rw, -1, &ls, d->fpart, d->latg, q0, qc, light ? d->hs_ds + 10 : nullptr);
+                if (fside) nn_lat_fuse_grad(d->lgc, 1, qa, qb - qa, D / 4, H / 4, W / 4, z0, nz, g_side_ch, 2, 1, g_cout, xv, st, sm, d->sidew, d->sscratch, pw, rw, -1, &ls, d->fpart, d->latg, q0, qc, light ? d->hs_ds + 10 : nullptr);
                 FT("  f fused side");
                 nn_lat_fuse_grad(d->lgc, 1, qa, qb - qa, D / 4, H / 4, W / 4, z0, nz, g_norm_ch, 7, 0, -1, nullptr, d->nt, d->nm, d->nw, d->nscratch, pw, rw, u7, ln, d->fpart, d->latg, q0, qc, light ? d->hs_ds + 20 : nullptr);
                 FT("  f fused normal");
@@ -2021,6 +2062,7 @@ static void head_slab_pass(gpu_state *d, int pass) {
         if (!g_single) { nn_loss_stats_fin_w(d->hs_ds + 10, d->sidew, w2, d->sscratch, WWS(WW_SIDE));
                          nn_loss_stats_fin_w(d->hs_ds + 20, d->nw, w7, d->nscratch, WWS(WW_NORM)); }
 #undef WWS
+        if (g_inkpu) nn_inkpu_fin(d->puacc, &g_pucfg, d->pucoef);   /* --ink-loss brier-nnpu: the window's PU coefficients and loss (device) */
         d->hgs_on = ssl_skip ? 0 : hgs_choose(d, nmil);   /* (after every finalisation it reads, the window weights included: the bound reads the weighted fins; before the MIL fin, which bakes the scale into its accumulator) */
         if (nmil) {   /* the MIL loss: the mean over the window's rays x lambda x the source's ink weight; the gradient in the 16-bit storage's scale (training) */
             const float iw = g_mil_lambda * (si >= 0 && g_S && si < g_S->n ? (float)g_S->src[si].ink_weight : 1.f) * src_head_w(si, SH_INK) / nmil
@@ -2540,6 +2582,7 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         if (d->ssl_win) ssl_teacher(d, ls, P);   /* --ssl, an unlabelled window: the teacher's targets, the student's masked input */
         int ld = 0; if (g_lat_dp > 0 && train) for (int s = 0; s < B && s < 8; s++) ld |= d->latd[d->cur][s].on;   /* --lat-direct-p: the direct windows' rows from their cells */
         if (ld) unet_set_input_hook(d->u, lat_hook, d);
+        if (d->xsl_on) { unet_build(d->u, ls, 1); if (xsl_scratch(d) != d->xsl_at || d->x != d->xsl_at) { fprintf(stderr, "UFSM_LAT_XSLAB: the level-0 gradient buffer moved under the input (a network rebuild)\n"); exit(1); } }
         lg = unet_forward_x(d->u, d->x, ls, train, g_xfmt != 0);
         if (ld) unet_set_input_hook(d->u, nullptr, nullptr);
         nn_ptick("trunk forward");
@@ -2844,6 +2887,7 @@ static double fetch_loss(gpu_state *d, int B, int P, float dice_w, float *out) {
         } else {
             d->iout[0] = d->iout[1] = d->iout[2] = 0; nn_d2h(d->w4h, d->w4fin, 8 * sizeof(float));
             if (g_ink2) { nn_loss_fetch(d->iscratch, (shape5){1, 1, 1, 1, 1}, d->iout); d->ink_loss = g_ink_lambda * (d->iout[0] + g_ink_dice * d->iout[1]); }
+            if (g_inkpu) { float c[8]; nn_d2h(c, d->pucoef, sizeof c); d->pu_loss = c[4]; d->pu_clamp = c[5]; d->pu_act = c[7]; }   /* --ink-loss brier-nnpu (logged; not in the step loss) */
             d->mil_loss = d->mil_raw = 0;
             if (d->mil_n) { double s = 0; nn_d2h(&s, d->milloss, sizeof s); float hs = 1.f; if (d->mil_hs) nn_d2h(&hs, d->hgsd + 2, sizeof hs);
                 d->mil_loss = s / (d->mil_gs * hs); d->mil_raw = s / (d->mil_den * hs); }   /* --ink-mil */   /* (--ink-head: the logged loss at lambda, not the source weight) */
@@ -3110,7 +3154,7 @@ int cmd_train(int argc, char **argv) {
         fprintf(stderr, "usage: ufsm train <sources.json> --out DIR [--P 512] [--B 1] [--steps 20000] [--lr 1e-3] [--warmup 500 (steps; one step = one window per GPU) | --warmup-updates N (optimizer updates: N x accum steps)] [--wd 0.01]\n"
                         "       [--dice 0.5] [--ema 0.999] [--ema-per update|window] [--widths 16,32,64,80] [--down-norm 1] [--gpus 0,1] [--workers 12 (new runs with --gpu-aug 2: 3)] [--gpu-aug 0|1|2 (new runs: 2)] [--sampler-slots N] [--seed 0] [--det 1] [--resume CKPT] [--finetune 1] [--fp4 0|1|2 (default 2)] [--mem auto|auto16|default|wide] [--opt adamw|muon|anvil] [--muon-lr 0.02] [--muon-beta 0.95] [--anvil-lr 0.023] [--anvil-wd 2.25] [--sched cos|wsd] [--cooldown 0.2]\n"
                         "       [--rv 1 [--rv-iso 64] [--rv-verso-w 1]]\n"
-                        "       [--val-batches 8] [--val-P N (validation windows of N^3 whatever P: the same voxels across window sizes)] [--log-every 20] [--val-every 500] [--ckpt-every 1000] [--clip 5] [--stop-at-update 1 (a signal inside an --accum update stops at its end)] [--gns-skip-echo 1] [--levels 0.5,0.25,0.15,0.1] [--fp32] [--f16 1] [--gscale 1024] [--gscale-grow 0 (N: x2 after N clean steps)] [--gscale-max 65536] [--prec 1|2|3|4] [--input-prec 0|4|8] [--policy enc0=1,dec0.c1=fp16:fp16:fp8,...] [--qat 2|3] [--wq 8|4] [--sparse24 STEP] [--sparse24-mode 1|2|3] [--sparse24-levels 0,1,...] [--sparse24-ramp N] [--sparse24-hard 0|1] [--srste 2e-4] [--pos-weight 1] [--tol 0..2] [--sr 1]\n"
+                        "       [--val-batches 8] [--val-P N (validation windows of N^3 whatever P: the same voxels across window sizes)] [--log-every 20] [--val-every 500 (0: only at the end)] [--ckpt-every 1000 (0: only at the end / a stop)] [--clip 5] [--stop-at-update 1 (a signal inside an --accum update stops at its end)] [--gns-skip-echo 1] [--levels 0.5,0.25,0.15,0.1] [--fp32] [--f16 1] [--gscale 1024] [--gscale-grow 0 (N: x2 after N clean steps)] [--gscale-max 65536] [--prec 1|2|3|4] [--input-prec 0|4|8] [--policy enc0=1,dec0.c1=fp16:fp16:fp8,...] [--qat 2|3] [--wq 8|4] [--sparse24 STEP] [--sparse24-mode 1|2|3] [--sparse24-levels 0,1,...] [--sparse24-ramp N] [--sparse24-hard 0|1] [--srste 2e-4] [--pos-weight 1] [--tol 0..2] [--sr 1]\n"
                         "       [--seconds S] [--warmup-seconds S (default 5%% of time budget)] (time-based schedule and final checkpoint)\n"
                         "       [--schedule-seconds S --schedule-elapsed S]   wall-time LR horizon across finite-cover evaluation pauses\n"
                         "       [--cover PLAN.json] [--cover-extend-from OLD_PLAN.json] [--cover-next-pass 1] [--stop-at STEP] [--ct-aug 0|1] [--symmetry-p 1] [--axis-jitter 0] [--limit-seconds 0]\n"
@@ -3186,6 +3230,8 @@ int cmd_train(int argc, char **argv) {
        "  opt step S: upd/w L0 .. deep .. attn .. head .. adamw .."; 0 = off). One extra read of the weights on those steps. */
     const int opt_stats = opt_atoi("--opt-stats", opt(argc, argv, "--opt-stats", "-1")) < 0 ? log_every : opt_atoi("--opt-stats", opt(argc, argv, "--opt-stats", "-1")); int ost_pending = 0, ost_armed = 0;
     int val_every = opt_atoi("--val-every", opt(argc, argv, "--val-every", "500")), ckpt_every = opt_atoi("--ckpt-every", opt(argc, argv, "--ckpt-every", "1000"));
+    if (log_every < 1) { fprintf(stderr, "train: --log-every %d: must be >= 1\n", log_every); return 2; }   /* (step % log_every) */
+    if (P < 1 || B < 1) { fprintf(stderr, "train: --P %d --B %d: both must be >= 1\n", P, B); return 2; }   /* (row / P, workers / B) */
     /* the checkpoint ring and snapshots (src/ckring.c, ops audit #10): reflinks of each last.ckpt, the newest --ckpt-ring kept */
     ck_cfg ckc = {opt_atoi("--ckpt-ring", opt(argc, argv, "--ckpt-ring", "4")), opt_atoi("--ckpt-ring-copy", opt(argc, argv, "--ckpt-ring-copy", "0")), opt_atoi("--snap-every", opt(argc, argv, "--snap-every", "0")),
                         opt_atoi("--snap-keep-every", opt(argc, argv, "--snap-keep-every", "5000")), opt_atoi("--snap-keep-last", opt(argc, argv, "--snap-keep-last", "5"))};
@@ -3259,6 +3305,21 @@ int cmd_train(int argc, char **argv) {
             }
         }
         g_ink_lambda = (float)atof(opt(argc,argv,"--ink-lambda","1")); g_ink_dice = (float)atof(opt(argc,argv,"--ink-dice","0"));
+        {   const char *il = opt(argc, argv, "--ink-loss", "bce");
+            g_inkpu = !strcmp(il, "brier-nnpu");
+            if (!g_inkpu && strcmp(il, "bce")) { fprintf(stderr, "--ink-loss bce | brier-nnpu\n"); return 2; }
+            g_pucfg = (nn_inkpu_cfg){.alpha = (float)atof(opt(argc,argv,"--ink-pu-alpha","7")), .rho = (float)atof(opt(argc,argv,"--ink-pu-rho","0.96")),
+                .ylo = (float)atof(opt(argc,argv,"--ink-pu-ylo","0.25")), .yhi = (float)atof(opt(argc,argv,"--ink-pu-yhi","0.82")),
+                .w_blank = (float)atof(opt(argc,argv,"--ink-pu-wblank","0.1666667")), .min_pos = (float)atof(opt(argc,argv,"--ink-pu-min-pos","30")),
+                .min_u = (float)atof(opt(argc,argv,"--ink-pu-min-u","50")), .cap_u = 0.55f, .cap_tot = 0.65f};   /* (ScribblePU's defaults; caps fixed as theirs) */
+            g_inkpu_bce = (float)atof(opt(argc,argv,"--ink-pu-bce","0"));
+            if (g_inkpu && (!g_unwrap2 || !g_ink2 || strcmp(opt(argc,argv,"--split","0"),"0") || !(g_pucfg.alpha > 0) || !(g_pucfg.rho > 0) || !(g_pucfg.ylo >= 0 && g_pucfg.ylo < g_pucfg.yhi && g_pucfg.yhi <= 1)
+                            || !(g_pucfg.w_blank >= 0 && g_pucfg.w_blank < 1) || !(g_inkpu_bce >= 0))) {
+                fprintf(stderr, "--ink-loss brier-nnpu: with --task unwrap2 --ink-head 1, no --split; --ink-pu-alpha > 0, --ink-pu-rho > 0, 0 <= --ink-pu-ylo < --ink-pu-yhi <= 1, 0 <= --ink-pu-wblank < 1, --ink-pu-bce >= 0\n"); return 2; }
+            if (!g_inkpu && (opt(argc,argv,"--ink-pu-alpha",nullptr) || opt(argc,argv,"--ink-pu-bce",nullptr))) { fprintf(stderr, "--ink-pu-*: only with --ink-loss brier-nnpu\n"); return 2; }
+            if (g_inkpu) fprintf(stderr, "ink loss: brier-nnpu (alpha %g rho %g, y_lo %g y_hi %g, w_blank %g; P = labels >= 127, U = the other known voxels, blank = the --ink-air lattice) + %g x BCE\n",
+                                 g_pucfg.alpha, g_pucfg.rho, g_pucfg.ylo, g_pucfg.yhi, g_pucfg.w_blank, g_inkpu_bce);
+        }
         g_inkneg_R = atoi(opt(argc,argv,"--ink-neg-guard","0")); g_inkneg_thr = (float)atof(opt(argc,argv,"--ink-neg-gate","0")); g_inkneg_from = atoi(opt(argc,argv,"--ink-neg-from","0"));
         if (g_inkneg_R < 0 || g_inkneg_R > 8 || !(g_inkneg_thr >= 0 && g_inkneg_thr < 1) || g_inkneg_from < 0 || ((g_inkneg_R || g_inkneg_thr > 0) && (!g_unwrap2 || !g_ink2))) {
             fprintf(stderr, "--ink-neg-guard R (0..8 voxels), --ink-neg-gate T (0: off, else 0 < T < 1), --ink-neg-from STEP >= 0: with --task unwrap2 --ink-head 1\n"); return 2; }
@@ -3918,7 +3979,7 @@ int cmd_train(int argc, char **argv) {
             if (g_ssl_proto && g_ssl != 16 && g_ssl != 32) { fprintf(stderr, "--ssl-proto: --ssl 16 or 32 (dn_dino's widths)\n"); return 2; }
             if (g_ssl_proto && (g_ssl_proto < 2 || g_ssl_proto > 65536 || !(g_ssl_pts > 0) || !(g_ssl_ptt > 0) || !(g_ssl_pcm >= 0 && g_ssl_pcm < 1) || !(g_ssl_plr > 0) || !(g_ssl_pema >= 0 && g_ssl_pema < 1))) {
                 fprintf(stderr, "--ssl-proto K (2..65536), --ssl-proto-ts / -tt > 0, --ssl-proto-center / -ema in [0, 1), --ssl-proto-lr > 0\n"); return 2; }
-            if (g_ssl_bv % cv || P % g_ssl_bv || g_Pz % g_ssl_bv) { fprintf(stderr, "--ssl-block %d: a multiple of the level-%d cell (%d voxels) dividing P and Pz\n", g_ssl_bv, g_ssl_lev, cv); return 2; }
+            if (g_ssl_bv < 1 || g_ssl_bv % cv || P % g_ssl_bv || g_Pz % g_ssl_bv) { fprintf(stderr, "--ssl-block %d: a multiple of the level-%d cell (%d voxels) dividing P and Pz\n", g_ssl_bv, g_ssl_lev, cv); return 2; }
             if (cfg.l0_norm == 2) { fprintf(stderr, "--ssl: not with --l0-norm ema (the teacher forward would update the running statistics)\n"); return 2; }
             g_ssl_gamma = (float)opt_atof("--ssl-gamma", opt(argc, argv, "--ssl-gamma", "0")); if (!(g_ssl_gamma > 0)) g_ssl_gamma = 1.f / sqrtf((float)g_ssl);
             cfg.emb_lev = g_ssl_lev; cfg.emb_ch = g_ssl;
@@ -3968,8 +4029,14 @@ int cmd_train(int argc, char **argv) {
     {   /* --aux-input 1: a fifth input channel from each source's aux volume (src/sources.h; e.g. the papyrus void fraction pooled
            from 2.4 um, which keeps the packed gaps a 9.6 um CT averages away); the checkpoint's cin decides on resume */
         g_xc = opt_atoi("--aux-input", opt(argc, argv, "--aux-input", "0")) ? 5 : g_cond ? 7 : 4;
-        if (resume) { unet_cfg pc; int st; if (!unet_peek(resume, &pc, &st) && !pc.half_res) g_xc = pc.cin == 5 || pc.cin == 7 ? pc.cin : 4; }
-        if (g_xc == 5) {
+        if (resume) { unet_cfg pc; int st; if (!unet_peek(resume, &pc, &st) && !pc.half_res) g_xc = pc.cin == 5 || pc.cin == 7 ? pc.cin : 4;
+                      else if (!unet_peek(resume, &pc, &st) && pc.half_res == 3) g_xc = pc.aux_lat ? 5 : 4; }
+        if (g_xc == 5 && g_lat) {   /* (2026-11-28, the mini-input A/B) a latent net: the aux plane as the second 32-channel input block (unet_cfg.aux_lat,
+                                       nn_auxlat_mx: the plane's 4^3 values per cell on the CT's cell transform), from the --gpu-input aux boxes */
+            if (g_lat_c + 3 != 32 || g_cnd || g_lsplit || split) { fprintf(stderr, "--aux-input with --lat 4: a 32-input latent net (--lat-basis, --lat-c 29), not with --cond-fields or --split\n"); return 2; }
+            cfg.aux_lat = 1; cfg.cin += unet_cond_cin(&cfg);
+            fprintf(stderr, "inputs: latent cells (%d), the sources' \"aux\" plane as input block 2 (%d inputs)\n", g_lat_c + 3, cfg.cin);
+        } else if (g_xc == 5) {
             if (g_half || split || g_sheet || g_cond) { fprintf(stderr, "--aux-input: not with --half-res, --split, --cond or winding geometry\n"); return 2; }
             cfg.cin = 5; fprintf(stderr, "inputs: CT, radial (3), aux (sources' \"aux\" volumes)\n");
         }
@@ -4291,7 +4358,7 @@ int cmd_train(int argc, char **argv) {
            radial pass. Needs the 16-bit -> MX input conversion, whole windows, the plain 4 inputs and write_x samples; --gpu-input 0 or
            UFSM_DUMP_BATCH (it shows the 4 channels): the host-built 4 channels as before */
         const int want = opt_atoi("--gpu-input", opt(argc, argv, "--gpu-input", "1"));
-        g_gpu_want = want && g_xfmt && unet_act_mx() && (!split || g_lsplit) && (!g_half || g_pkf) && (g_xc == 4 || (g_xc == 5 && sc.aux_nc > 0 && !split && !g_half && !g_lat)) && sample_gpu_input_ok(&sc) && !getenv("UFSM_DUMP_BATCH");
+        g_gpu_want = want && g_xfmt && unet_act_mx() && (!split || g_lsplit) && (!g_half || g_pkf) && (g_xc == 4 || (g_xc == 5 && sc.aux_nc > 0 && !split && !g_half && (!g_lat || cfg.aux_lat))) && sample_gpu_input_ok(&sc) && !getenv("UFSM_DUMP_BATCH");
         if (g_lat && !g_gpu_want) { fprintf(stderr, "--lat 4: needs the device-built input (--gpu-input 1, MX activations, 16-bit batches)\n"); return 2; }
         g_gpu_asked = opt_atoi("--gpu-input", opt(argc, argv, "--gpu-input", "0"));   /* (an explicit request: say when it cannot apply) */
         g_gpu_aug_asked = opt(argc, argv, "--gpu-aug", nullptr) != nullptr;
@@ -4831,6 +4898,11 @@ int cmd_train(int argc, char **argv) {
         }
         g_lat_hs = g_lat && g_head_slab && g_hs_z % 4 == 0 && g_hs_z >= 8 && g_hs_z < g_Pz && !ufsm_env_on("UFSM_LAT_CHECK") && (!getenv("UFSM_LAT_HEAD_STREAM") || ufsm_env_on("UFSM_LAT_HEAD_STREAM"));
         if (g_lsplit && !g_lat_hs) { fprintf(stderr, "--lat 4 --split z: the streamed latent head (UFSM_LAT_HEAD_STREAM on, no UFSM_LAT_CHECK)\n"); return 2; }
+        if (ufsm_env_on("UFSM_LAT_XSLAB")) {
+            g_xslab = g_lat_hs && g_gpu_aug_want && B == 1 && !split && !g_lsplit && !g_ssl && !(g_lat_dp > 0) && g_lat_guide != 5 && !g_lat_dec && !g_restore && !getenv("UFSM_ERF") && !getenv("UFSM_DUMP_DEV");
+            fprintf(stderr, "%slatent grid: UFSM_LAT_XSLAB: %s\n", g_xslab ? "" : "DEFAULTED: ", g_xslab ? "the CT channel in the level-0 gradient buffer until the input conversion, written again per head slab from the kept bytes"
+                    : "off (needs the streamed head, --gpu-aug, B 1, one GPU, no --ssl / --lat-direct-p / --lat-guide 5 / --lat-dec / UFSM_ERF / UFSM_DUMP_DEV)");
+        }
         g_lat_fuse = g_lat_hs && g_unwrap2 && g_side_ch == 0 && g_norm_ch == 2 && g_w4_ch == 9 && !(g_pg_lambda > 0) && !(g_ptrunc_tau > 0) && !g_fibn && nn_get_loss_grad_h16() && nn_get_f16()   /* (--fib-normal-lambda: the unfused chain; --ink-head fused too since fuse-20261114: the ink channel is outside the group) */
                     
                      && (!getenv("UFSM_LAT_FUSE") || ufsm_env_on("UFSM_LAT_FUSE")) && !g_dvn && !(g_dgap_um > 0);   /* (--density-nll / --density-min-gap-um: the unfused chain, whose density plane they read) */
@@ -5027,7 +5099,9 @@ int cmd_train(int argc, char **argv) {
                    plane (+ the papyrus mask when pm_used), unwrap2's winding + component planes, the aux planes. Before: 4 + 4 + 2 per aux at any
                    lean, i.e. 2x the lean modes' planes and 2 B per voxel too many for the phase (P 704 single ink, lean: the ink plane 0.35 GB, not 0.70) */
                 need = grec + tb + tb / 14 + trainer + (nn_get_loss_tol() ? (size_t)B * p3 : 0) + (g_aff ? (size_t)2 * B * p3 : 0) + (g_fibdir > 0 ? (size_t)8 * B * p3 : 0) + (g_unwrap ? (g_head_slab ? (size_t)(g_single ? 0 : nbuf * (1 + pm_used())) * B * p3 + (size_t)g_hs_z * P * P * (g_single ? 2 * g_scout : 2 * g_cout + 11) + 4096 : (size_t)15 * B * p3) + (g_unwrap2 && !g_single ? (size_t)2 * nbuf * B * p3 : 0) + ((size_t)nbuf * g_naux * B * p3 + (size_t)(3 * (g_rv != 0) + 2 * (g_ink2 || (g_fibn && !g_rv)) + 12 * g_fibh) * g_hs_z * P * P) : 0) + (g_cond ? (size_t)7 * B * p3 : 0) + (g_pap_head ? (size_t)4 * B * p3 : 0) + (g_restore ? (size_t)B * p3 * (cand[c].lean ? 5 : 1) + restore_scratch_bytes(g_Pz, P, P, fminf(g_rr.sc_step[0], 4.f)) + 256 : 0) + ws_residual + (split ? (size_t)4 * B * 32 * P * P * 2 : 0) + (g_gpu_aug_want && (gin || g_lat) ? (g_lsplit ? nn_aug_device_bytes_z(P, g_gpu_aug_want >= 2 && !g_w4dev_want ? 2 * P : P, g_Pz, 16) : nn_aug_device_bytes(P) + (g_gpu_aug_want == 2 ? nn_label_warp_device_bytes(P) : 0)) : 0);   /* split: two slots of halo send / receive planes */   /* kernel workspaces: measured device growth / tracked ~1.07 + 0.3 GB, + 0.2 GB margin for other processes */
-                if (g_lat) need += (xin_sep ? 0 : xinb) + (g_tm_unused ? 0 : batb) + (g_lat_hs ? ((size_t)LNC * (LGFC < LNC ? 6 : 4) + (size_t)LGFC * 4) * (size_t)(g_hs_z / 4 + 2) * (P / 4) * (P / 4) + (g_lat_fuse ? nn_lat_fuse_part(7, P / 4, P / 4, g_hs_z) : 0) : ((size_t)LNC * 2 + (size_t)LGFC * 4) * (p3 / 64));   /* --lat: the full-resolution batch beside the cell-grid network, the coarse logit gradient (fp32 + 16-bit) */
+                const size_t g0lat = g_lat && cand[c].gmx ? nn_mx_bytes((shape5){B, cfg.widths[0], g_Pz / 4, P / 4, P / 4}, unet_grad_mx4() ? 4 : 8) : 0;
+                const size_t xinl = g_xslab && cand[c].lean >= 2 && xinb <= g0lat ? p3 + (size_t)(g_hs_z + 2) * P * P * 2 : xinb;   /* (g_xslab: the kept bytes + the slab's planes) */
+                if (g_lat) need += (xin_sep ? 0 : xinl) + (g_tm_unused ? 0 : batb) + (g_lat_hs ? ((size_t)LNC * (LGFC < LNC ? 6 : 4) + (size_t)LGFC * 4) * (size_t)(g_hs_z / 4 + 2) * (P / 4) * (P / 4) + (g_lat_fuse ? nn_lat_fuse_part(7, P / 4, P / 4, g_hs_z) : 0) : ((size_t)LNC * 2 + (size_t)LGFC * 4) * (p3 / 64));   /* --lat: the full-resolution batch beside the cell-grid network, the coarse logit gradient (fp32 + 16-bit) */
                 if (g_ssl) need += (size_t)g_ssl * g_ssl_S * 5 + (size_t)g_ssl_npts * (g_ssl * 8 + 8) + 4096 + (size_t)g_sslh.nslot * (g_Pz / 4) * (P / 4) * (P / 4)
                                    + (g_ssl_views == 2 ? 2 * ((size_t)g_Pz * P * P * 2 + g_ssl_S * 12 + 65536) : 0);   /* (+ --ssl-heads: a byte per head channel and cell) */
                   /* --ssl: int8 targets + the side head's fp32 gradient, the hinge's
@@ -5049,12 +5123,12 @@ int cmd_train(int argc, char **argv) {
                     const size_t v = (size_t)B * p3, aug = g_gpu_aug_want && (gin || g_lat) ? (g_lsplit ? nn_aug_device_bytes_z(P, g_gpu_aug_want >= 2 && !g_w4dev_want ? 2 * P : P, g_Pz, 16) : nn_aug_device_bytes(P) + (g_gpu_aug_want == 2 ? nn_label_warp_device_bytes(P) : 0)) : 0;
                     const size_t uwp = g_unwrap ? (size_t)(g_single ? 0 : nbuf * (1 + pm_used())) * v + (g_unwrap2 && !g_single ? (size_t)2 * nbuf * v : 0) + (size_t)nbuf * g_naux * v : 0;
                     const size_t uws = g_unwrap && g_head_slab ? (size_t)g_hs_z * P * P * (g_single ? 2 * g_scout : 2 * g_cout + 11) + (size_t)(3 * (g_rv != 0) + 2 * (g_ink2 || (g_fibn && !g_rv)) + 12 * g_fibh) * g_hs_z * P * P : 0;   /* (fibh: fht 2, fhm 2, fdt 7, fdm 1) */
-                    const size_t latb = g_lat ? (xin_sep ? 0 : xinb) + (g_tm_unused ? 0 : batb) : 0;
+                    const size_t latb = g_lat ? (xin_sep ? 0 : xinl) + (g_tm_unused ? 0 : batb) : 0;
                     const size_t lath = g_lat && g_lat_hs ? ((size_t)LNC * (LGFC < LNC ? 6 : 4) + (size_t)LGFC * 4) * (size_t)(g_hs_z / 4 + 2) * (P / 4) * (P / 4) + (g_lat_fuse ? nn_lat_fuse_part(7, P / 4, P / 4, g_hs_z) : 0) : 0;
                     const double listed = (double)uwp + uws + aug + latb + lath + (g_mil ? mil_bytes() : 0), task = (double)need - grec - tb - tb / 14 - trainer - ((size_t)550 << 20);
                     fprintf(stderr, "memory plan parts (mode %d, %.0f Mvox): label planes %.2f GB (%.1f B/vox; uint8 codes: phase / side, w4, comp, ink, %d aux) + head slabs %.2f + gpu-aug staging %.2f (%.1f B/vox, uint8 CT / labels)"
                             " + lat batch %.2f (input %s, targets / mask %s) + lat head slab %.2f; the label stream %s; +1/14 margin; task %.2f GB = these %.2f + other %.2f (the planner's other task terms, unlisted)\n",
-                            c, v / 1e6, uwp / 1e9, (double)uwp / v, g_naux, uws / 1e9, aug / 1e9, (double)aug / v, latb / 1e9, xin_sep ? "separate" : "in gout[0]", g_tm_unused ? "unused" : "on device", lath / 1e9,
+                            c, v / 1e6, uwp / 1e9, (double)uwp / v, g_naux, uws / 1e9, aug / 1e9, (double)aug / v, latb / 1e9, xin_sep ? "separate" : g_lat ? (xinl < xinb ? "kept bytes + slab planes (UFSM_LAT_XSLAB)" : "own buffer") : "in gout[0]", g_tm_unused ? "unused" : "on device", lath / 1e9,
                             g_lat && g_head_slab && B == 1 && (g_xs == 1 || g_gpu_want) && xbytes() == 2 && g_side ? "replaces the label planes by 2 slab sets" : "off", task / 1e9, listed / 1e9, (task - listed) / 1e9);
                 }
                 if (ufsm_env_on("UFSM_MEM_REPORT"))   /* the planner's terms of this mode */
@@ -5313,6 +5387,7 @@ int cmd_train(int argc, char **argv) {
             }
             d->nw = nn_malloc(7); static const uint8_t seven_w[7] = {1, 1, 1, 1, 1, 1, 1}; nn_h2d(d->nw, seven_w, 7);
             d->iscratch = nn_malloc(nn_loss_scratch((shape5){1, 1, g_Pz, P, P}) + 64);
+            if (g_inkpu) { d->puacc = nn_malloc(7 * sizeof(double)); d->pucoef = nn_malloc(8 * sizeof(float)); }   /* --ink-loss brier-nnpu: the window's sums, coefficients */
             if (g_mil) {   /* --ink-mil: the rays of both buffers, the per-sample accumulator, the loss (the backward's sort buffers: inkmil's own, in mil_bytes) */
                 d->mil_k = ink_mil_samples(g_mil_R, g_mil_step);
                 d->milr[0] = nn_malloc((size_t)g_mil_max * sizeof(inkray)); d->milr[1] = nn_malloc((size_t)g_mil_max * sizeof(inkray));   /* (two buffers in every mode, lean too: see mil_take) */
@@ -5387,6 +5462,23 @@ int cmd_train(int argc, char **argv) {
         d->hsplit = lean && g_head_slab && !d->upsplit && !split && !g_restore && d->side < 0 && !g_aff && !g_cond && !g_pap_head && !g_distill && !g_heads
                     && (!getenv("UFSM_HSPLIT") || ufsm_env_on("UFSM_HSPLIT"));
         if (d->hsplit) { d->ev_hs = nn_event_create(); nn_event_record(d->ev_hs, 0); if (g == 0) fprintf(stderr, "batch upload: target planes during the backward, input and packed targets after the loss fetch\n"); }
+        if (g_xslab) {   /* UFSM_LAT_XSLAB: the input's own buffer goes; it lives in the level-0 gradient buffer, dead from the backward's end (the
+                            input goes up after it, upload_tail) to the forward's input conversion; the head slabs write their planes again */
+            void *xs_ = nullptr;
+            if (lean && d->hsplit && d->side < 0 && g_xs == 1 && xbytes() == 2 && g_gpu_aug) {   /* (the own buffer freed before the build: the plan counted it out;
+                                                                                                   no device augmentation: every window host-built, nothing to keep) */
+                nn_free(d->xb[0]); d->xb[0] = d->xb[1] = nullptr;
+                unet_build(d->u, (shape5){B, cfg.cin, g_Pz / 4, P / 4, P / 4}, 1); xs_ = xsl_scratch(d);
+                if (!xs_) { d->xb[0] = d->xb[1] = nn_malloc(p3 * 2); d->x = d->xb[d->cur]; }
+            }
+            if (xs_) {
+                d->xb[0] = d->xb[1] = (float *)xs_; d->x = d->xb[d->cur]; d->xsl_at = xs_;
+                d->xk = (nn_aug_keep){nn_malloc(p3), nn_malloc(nn_aug_keep_rec_bytes()), (float *)nn_malloc(4 * sizeof(float)), nullptr, P};
+                d->xsl = nn_malloc((size_t)(g_hs_z + 2) * P * P * 2); d->xsl_on = 1;
+            }
+            if (g == 0) fprintf(stderr, "%slatent grid: UFSM_LAT_XSLAB: %s\n", xs_ ? "" : "DEFAULTED: ", xs_ ? "the CT channel in the level-0 gradient buffer, the kept bytes + the slab planes beside it"
+                                : "the CT channel keeps its own buffer (needs --gpu-aug in effect, lean 2 with the split upload, and a level-0 gradient buffer of 2 B per voxel)");
+        }
         const char *e = nn_check(); if (e) { fprintf(stderr, "GPU %d: %s\n", d->dev, e); return 1; }
     }
     nn_init(G[0].dev);
@@ -5902,7 +5994,7 @@ int cmd_train(int argc, char **argv) {
     double acc_siden = 0, acc_normn = 0, acc_w4n = 0;   /* windows that carry side / phase, normal, wind4 labels (their loss > 0): the logged means are over them, as ink / fib */
     double acc_fh[2] = {0}, acc_fhn = 0;   /* --fib-head: mask / direction bce sums, windows with known fibre labels */
     double acc_kl[8] = {0}, acc_kln[8] = {0};   /* head slabs: the KL (bce - the targets' entropy) of phase / side, rv, normal, wind4, ink, fibre, fibre direction; [7] the phase angle error */
-    double *viks = nullptr; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
+    double *viks = nullptr; double acc_pu = 0, acc_pun = 0, acc_puc = 0; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
     train_unread_flags(argc, argv);
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */
@@ -6319,6 +6411,7 @@ int cmd_train(int argc, char **argv) {
         if (step_ok) {
         if (g_unwrap) { acc_ink += G[0].iout[0]; if (G[0].norm_raw > 0) { acc_norm += G[0].norm_raw; acc_normn += 1; } }   /* (labels present: the unweighted loss, also under --norm-lambda 0) */
         if (g_mil && G[0].mil_n) { acc_mil += G[0].mil_raw; acc_miln += 1; acc_milr += G[0].mil_n; }
+        if (g_inkpu && G[0].pu_act > 0) { acc_pu += G[0].pu_loss; acc_pun += 1; acc_puc += G[0].pu_clamp; }
         isf_resolve(&G[0]);
         if (G[0].isf_on) { acc_isfw += 1; acc_isff += G[0].isf_frac; acc_isfb += G[0].isf_bms; acc_isfs += G[0].isf_stp; if (G[0].isf_l >= 0 && G[0].isf_teach) { acc_isft += G[0].isf_l; acc_isftn += 1; }   /* (S3: the teacher windows' BCE apart from the human ones') */
             else { if (G[0].isf_l >= 0) { acc_isf += G[0].isf_l; acc_isfn += 1; } if (G[0].isf_auc >= 0) { acc_isfa += G[0].isf_auc; acc_isfan += 1; } } G[0].isf_l = G[0].isf_auc = -1; G[0].isf_frac = 0; }
@@ -6351,7 +6444,7 @@ int cmd_train(int argc, char **argv) {
             char vstr[128] = ",,";
             double rv_n[RF_N] = {0}, rv_e[RF_N] = {0}, rv_b[RF_N] = {0}, rv_l = 0;   /* restore validation: per family voxels, error^2, input error^2 */
             if (g_rpairs) { free(g_rpv); g_rpv = calloc((size_t)S->n * RP_NST, sizeof *g_rpv); }
-            if (step % val_every == 0 || step == steps || g_stop) {
+            if ((val_every > 0 && step % val_every == 0) || step == steps || g_stop) {   /* --val-every 0: only at the end */
                 g_ptrunc_on = 0;   /* (validation: the plain phase loss) */
                 g_inkneg_on = 0;   /* (validation: every labelled negative) */
                 const int nv = split ? 2 : 1;   /* split: validation windows are split too */
@@ -6563,6 +6656,7 @@ int cmd_train(int argc, char **argv) {
                                                                      acc_topn > 0 ? acc_tope / acc_topn : 0.0, acc_topn > 0 ? acc_topd / acc_topn : 0.0, 100.0 * acc_topn / nok); acc_topo = acc_tope = acc_topd = acc_topn = 0; }
             if (g_fibn) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " fibn %.4f (%.0f%% of windows, %.0f vox)", acc_fibn > 0 ? acc_fib / acc_fibn : 0.0, 100.0 * acc_fibn / nok, acc_fibn > 0 ? acc_fibv / acc_fibn : 0.0); }
             if (g_ink2) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink bce %.4f (%.0f%% of windows)", acc_inkn > 0 ? acc_ink / acc_inkn : 0.0, 100.0 * acc_inkn / nok); }
+            if (g_inkpu) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink pu %.4f (%.0f%% of windows active, %.0f%% clamped)", acc_pun > 0 ? acc_pu / acc_pun : 0.0, 100.0 * acc_pun / nok, acc_pun > 0 ? 100.0 * acc_puc / acc_pun : 0.0); acc_pu = acc_pun = acc_puc = 0; }
             if (g_mil) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink mil %.4f (%.0f%% of windows, %.0f rays)", acc_miln > 0 ? acc_mil / acc_miln : 0.0, 100.0 * acc_miln / nok, acc_miln > 0 ? acc_milr / acc_miln : 0.0); acc_mil = acc_miln = acc_milr = 0; }
             if (g_isf) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " ink surf %.4f auc %.3f (%.0f%% of windows, patch %.0f%% unmasked, build %.0f ms)", acc_isfn > 0 ? acc_isf / acc_isfn : 0.0,
                                                           acc_isfan > 0 ? acc_isfa / acc_isfan : 0.0, acc_isfw > 0 ? 100.0 * acc_isfn / acc_isfw : 0.0, acc_isfw > 0 ? 100.0 * acc_isff / acc_isfw : 0.0,
@@ -6704,7 +6798,7 @@ int cmd_train(int argc, char **argv) {
             nn_ptick_report(log_every);
             acc_fh[0] = acc_fh[1] = acc_fhn = 0; acc_inkn = 0; acc_fib = acc_fibv = acc_fibn = 0; acc_emb = acc_embc = 0; acc_ssl = acc_sslv = acc_ssls = acc_sslc = acc_ssln = acc_sslm = 0; for (int k = 0; k < 4; k++) acc_pr[k] = 0; for (int h = 0; h < SSLH_MAX; h++) acc_sslh[h] = acc_sslhg[h] = 0; acc_ds = 0; acc_loss = acc_bce = acc_dice = acc_g = acc_vbce = acc_vdice = acc_side = acc_ink = acc_norm = acc_cond = acc_ck = acc_cr = acc_pap = acc_cnt = acc_cnr = acc_w4 = acc_w4w = acc_w4a = acc_pg = acc_rv = 0; acc_siden = acc_normn = acc_w4n = 0; nacc = 0; nskl = 0; tlog = now(); wait = 0; gate = 0; acc_active = 0;
         }
-        if (step % ckpt_every == 0 || step == steps || g_stop) {
+        if ((ckpt_every > 0 && step % ckpt_every == 0) || step == steps || g_stop) {   /* --ckpt-every 0: only at the end / a stop (was a division by 0: SIGFPE after step 1, 11-28) */
             nn_init(G[0].dev);
             char cp[1400]; snprintf(cp, sizeof cp, "%s/last.ckpt", out);
             if (g_uw) uw_extra(checkpoint_extra, sizeof checkpoint_extra, runtime_extra);
@@ -6724,7 +6818,7 @@ int cmd_train(int argc, char **argv) {
     { char cp[1400]; snprintf(cp, sizeof cp, "%s/last.ckpt", out); if (g_uw) uw_extra(checkpoint_extra, sizeof checkpoint_extra, runtime_extra);
       if (gns_on) gns_extra(checkpoint_extra, sizeof checkpoint_extra, &gns, acc_auto, accum, acc_anchor, upd_base); trainstate_extra(checkpoint_extra, sizeof checkpoint_extra, accum, acc_anchor, upd_base, nn_get_grad_scale()); if (unet_save(G[0].u, cp, committed_step, checkpoint_extra)) return 1;
       if (G[0].isf_on) { char ip[1500]; snprintf(ip, sizeof ip, "%s.isf", cp); if (isf_save(&G[0].isf, ip, committed_step)) return 1; } if (ssl_proto_save(&G[0], cp)) return 1;
-      if (committed_step % ckpt_every) ck_after_save(&ckc, out, committed_step); }
+      if (ckpt_every <= 0 || committed_step % ckpt_every) ck_after_save(&ckc, out, committed_step); }
     if (plan) fprintf(stderr, "cover progress %llu/%llu committed tiles\n", (unsigned long long)coverage.cursor, (unsigned long long)coverage.count);
     uint64_t prod, rej; sampler_stats(sp, &prod, &rej);
     uint64_t why[4]; sampler_reject_reasons(sp, why);

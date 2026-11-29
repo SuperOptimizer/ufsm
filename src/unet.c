@@ -2919,6 +2919,7 @@ const float *unet_forward_x(unet *u, const void *xv, shape5 xs, int train, int x
         if (u->rad && u->cfg.half_res == 2) nn_input_rad_pack(x, xs, u->rad, u->xin);   /* --half-res pack: x is the full-resolution CT channel */
         else if (u->rad && u->cfg.half_res == 3 && u->lat_C) { nn_input_latc(x, xs, u->rad, u->lat_bas, u->lat_gain, u->lat_C, u->lat_run_step > 0.f ? u->lat_run_step : u->lat_step, u->xin);
                                                                         if (u->cfg.cond_ch) nn_cond_mx(u->xin, xs, u->cond_d, u->cfg.cond_ch, u->cond_g[0], u->cond_g[1], u->cond_g[2]);
+                                                                        if (u->cfg.aux_lat) nn_auxlat_mx(x, xs, u->rad, u->rad_aux, u->lat_bas, u->lat_gain, u->lat_C, u->xin);
                                                                         if (u->in_hook) u->in_hook(u->in_hook_ctx, u->xin, xs, x, u->rad, u->lat_gain, u->lat_C); nn_ptick("input pool"); }   /* --lat-basis: the learned cell channels */
         else if (u->rad && u->cfg.half_res == 3) { nn_input_lat(x, xs, u->rad, u->xin); nn_ptick("input pool"); }   /* train --lat 4: the 4^3 cell means, x the full-resolution CT channel */
         else if (u->rad && u->l0rx) { u->l0x_ct = x; for (int k = 0; k < 16; k++) u->l0x_held[k] = -1; }   /* (stage S4: per slab in the stream, l0x_need) */
@@ -5598,6 +5599,7 @@ int unet_save(const unet *u, const char *path, int step, const char *extra) {
       if (any) { fputs(",\"enc_blocks\":[", f); for (int i = 0; i < u->cfg.nlev; i++) fprintf(f, "%s%d", i ? "," : "", u->cfg.enc_blocks[i]); fputc(']', f); } }
     if (u->cfg.half_res) fprintf(f, ",\"half_res\":%d", u->cfg.half_res);
     if (u->cfg.cond_ch) fprintf(f, ",\"cond_ch\":%d", u->cfg.cond_ch);   /* (only when on: older readers see the old header) */
+    if (u->cfg.aux_lat) fprintf(f, ",\"aux_lat\":%d", u->cfg.aux_lat);
     if (u->cfg.lat_guide) fprintf(f, ",\"lat_guide\":%d", u->cfg.lat_guide);
     if (u->cfg.lat_nsub) { fputs(",\"lat_sub\":[", f); for (int k = 0; k < u->cfg.lat_nsub; k++) fprintf(f, "%s%d", k ? "," : "", u->cfg.lat_sub[k]); fputc(']', f); }   /* (only when set: older readers see the old header) */
     if (u->lat_C) {   /* the cell transform: rows of 64 weights, the gains, the step */
@@ -5729,6 +5731,7 @@ static int read_header(FILE *f, unet_cfg *cfg, int *step, size_t *np) {
     cfg->emb_ch = (p = strstr(line, "\"emb_ch\":")) ? atoi(p + 9) : 0;
     cfg->film = (p = strstr(line, "\"film\":")) ? atoi(p + 7) : 0;
     cfg->cond_ch = (p = strstr(line, "\"cond_ch\":")) ? atoi(p + 10) : 0;
+    cfg->aux_lat = (p = strstr(line, "\"aux_lat\":")) ? atoi(p + 10) : 0;
     cfg->lat_dec = cfg->lat_dec_raw = cfg->lat_dec_ng = cfg->lat_dec_wq = 0; if ((p = strstr(line, "\"lat_dec\":["))) sscanf(p + 11, "%d,%d,%d,%d", &cfg->lat_dec, &cfg->lat_dec_raw, &cfg->lat_dec_ng, &cfg->lat_dec_wq);
     cfg->fstem = cfg->fstem_out = 0; if ((p = strstr(line, "\"fstem\":["))) { cfg->fstem = atoi(p + 9); const char *q = strchr(p + 9, ','); cfg->fstem_out = q ? atoi(q + 1) : 0; }
     if ((p = strstr(line, "\"attn_blocks\":"))) cfg->attn_blocks = atoi(p + 14);
@@ -5994,11 +5997,15 @@ int unet_init_from(unet *u, const char *path) { return unet_init_from_map(u, pat
    head_rows[co] (weights and bias), -1 = keep the fresh row. E.g. a verso warm start {0, 0, 1, 2, ...}: recto copied into the
    new verso channel 1, the old rows 1.. shifted up by one. */
 /* the stem when the inputs grew (e.g. train --cond: 4 -> 7): the donor's weights for its inputs, zero for the new ones, so the net
-   computes the donor's function whatever the new inputs hold */
+   computes the donor's function whatever the new inputs hold. Only the donor's columns are inherited (--init-lr-mult): the new input
+   columns are fresh and train at the full rate. (Was the whole stem: the 11-28 mini-input A/B's aux columns then grew at 0.3 x 3e-5 and
+   ended at |W| 0.030 vs the CT columns' 60.8 after 80 updates, an A/B that never tested its input. With Muon, whose matrices are
+   inherited only as a whole, the stem is now a fresh matrix: --muon-stem-adamw 1 splits it per element.) */
 static int copy_conv_in(unet *u, const unet *o, const convp *a, const convp *b) {
     if (a->cin < b->cin || a->cout != b->cout || a->k != b->k || a->stride != b->stride) return 0;
     const size_t k3 = (size_t)a->k * a->k * a->k, ra = (size_t)a->cin * k3, rb = (size_t)b->cin * k3;
-    inh_add(u, a->w, (size_t)a->cout * ra); inh_add(u, a->b, (size_t)a->cout);
+    for (int co = 0; co < a->cout; co++) inh_add(u, a->w + co * ra, rb);
+    inh_add(u, a->b, (size_t)a->cout);
     for (int e = 0; e < 2; e++) {
         float *dst = e ? u->ema : u->p; const float *sp = e ? o->ema : o->p;
         nn_zero(dst + a->w, (size_t)a->cout * ra * 4);

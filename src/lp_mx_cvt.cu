@@ -158,6 +158,7 @@ __device__ __forceinline__ void rad_full4(const TI *ct, const uint8_t *recs, siz
 #pragma unroll
             for (int d = 0; d < 3; d++) r[1 + d] = rnd16<TI>(__fdiv_rn(tr[d], norm));
         }
+        if (h[6] & 4) for (int d = 0; d < 3; d++) r[1 + d] = -r[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
         for (int k = 0; k < 4; k++) r4[k] = r[k];
         return;
     }
@@ -170,6 +171,7 @@ __device__ __forceinline__ void rad_full4(const TI *ct, const uint8_t *recs, siz
     }
 #pragma unroll
     for (int d = 0; d < 3; d++) r[1 + d] = rnd16<TI>(__fmul_rn((pf >> (8 + d)) & 1 ? -1.f : 1.f, comp[(pf >> (2 * d)) & 3]));   /* sign x component (signed zeros as the host) */
+    if (h[6] & 4) for (int d = 0; d < 3; d++) r[1 + d] = -r[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
     for (int k = 0; k < 4; k++) r4[k] = r[k];
 }
 /* train --aux-input with --gpu-input (nn.h nn_input_rad_aux, 2026-11-25 the cascade input): the fifth channel at source-frame position u
@@ -309,6 +311,73 @@ extern "C" void lp_cond_h16(const void *cd, int N, int K, int d, int h, int w, i
     cond_h16_k<<<nblk_(n, 256), 256>>>((const int8_t *)cd, N, K, d, h, w, gd, gh, gw, (__half *)y, Ct);
     LPCK();
 }
+/* train --aux-input with --lat 4 (unet_cfg.aux_lat, 2026-11-28, the mini-input A/B): the second 32-channel MX block of a 64-channel latent
+   input from the aux plane (e.g. atlas-mini-h's recto probability on the CT's grid): per cell its 64 aux values (aux_byte at rad_full4's
+   source-frame position, the warp included: the same transform as the CT; byte / 127.5 - 1 rounded to the 16-bit type) on the rows of the
+   cell transform bas (the CT's), times gain[c], no quantiser step; channels C .. 31 zero; without boxes (aux nullptr) the whole block 0.
+   auxlat_h16_k: the same values into channels 32 .. 63 of predict's fp16 cell window from the window's aux bytes (identity frame: the byte
+   itself). One projection (auxlat_proj, explicit rn intrinsics) for both, so train and predict agree bit for bit. */
+__device__ __forceinline__ void auxlat_proj(const float *v64, const float *bas, const float *gain, int C, float *r) {
+    for (int c = 0; c < C; c++) {
+        float s = 0.f;
+        for (int k = 0; k < 64; k++) s = __fmaf_rn(bas[c * 64 + k], v64[k], s);
+        r[c] = __half2float(__float2half_rn(__fmul_rn(s, gain[c])));
+    }
+}
+__device__ __forceinline__ float auxlat_val(int b) { return __half2float(__float2half_rn(__fsub_rn(__fdiv_rn((float)b, 127.5f), 1.f))); }
+template <int B, typename TI>
+__global__ void auxlat_mx_k(const TI *ct, const uint8_t *recs, size_t rec_bytes, int N, int d, int p, const uint8_t *aux, const float *bas, const float *gain, int C, uint8_t *y, int Ct) {
+    const size_t cv = (size_t)d * p * p, i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)N * cv) return;
+    const int n = (int)(i / cv); const size_t v = i % cv;
+    const int z = (int)(v / ((size_t)p * p)), yy = (int)((v / p) % p), xx = (int)(v % p), D = 4 * d, P = 4 * p;
+    float r[32];
+#pragma unroll
+    for (int k = 0; k < 32; k++) r[k] = 0.f;
+    if (aux) {
+        float v64[64];
+        for (int k = 0; k < 64; k++) {
+            const int fz = 4 * z + (k >> 4), fy = 4 * yy + (k >> 2 & 3), fx = 4 * xx + (k & 3);
+            float r4[4], u[3] = {0.f, 0.f, 0.f};
+            rad_full4<TI>(ct, recs, rec_bytes, N, D, P, n, fz, fy, fx, (((size_t)n * D + fz) * P + fy) * P + fx, r4, u);
+            v64[k] = auxlat_val(aux_byte(aux, n, u));
+        }
+        auxlat_proj(v64, bas, gain, C, r);
+    }
+    mx_store_row_b<B>(y, mx_sc<B>(y, N, Ct, cv), ((size_t)n * mx_nb(Ct) + 1) * cv + v, 32, r);
+}
+__global__ void auxlat_h16_k(const uint8_t *a8, int N, int d, int h, int w, const float *bas, const float *gain, int C, __half *y, int Ct) {
+    const size_t cv = (size_t)d * h * w, i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)N * cv) return;
+    const int n = (int)(i / cv); const size_t v = i % cv;
+    const int z = (int)(v / ((size_t)h * w)), yy = (int)((v / w) % h), xx = (int)(v % w), H = 4 * h, Wd = 4 * w;
+    float r[32];
+#pragma unroll
+    for (int k = 0; k < 32; k++) r[k] = 0.f;
+    if (a8) {
+        float v64[64];
+        for (int k = 0; k < 64; k++) {
+            const int fz = 4 * z + (k >> 4), fy = 4 * yy + (k >> 2 & 3), fx = 4 * xx + (k & 3);
+            v64[k] = auxlat_val(a8[(((size_t)n * 4 * d + fz) * H + fy) * Wd + fx]);
+        }
+        auxlat_proj(v64, bas, gain, C, r);
+    }
+    for (int k = 0; k < 32; k++) y[((size_t)n * Ct + 32 + k) * cv + v] = __float2half_rn(r[k]);
+}
+extern "C" void lp_auxlat_mx(const void *ct16, int dt, const void *rec, size_t rec_bytes, int N, int d, int p, const void *aux, const float *bas, const float *gain, int C, void *y, int bits, int Ct) {
+    const size_t n = (size_t)N * d * p * p;
+    const uint8_t *rr = (const uint8_t *)rec, *ax = (const uint8_t *)aux; uint8_t *yy = (uint8_t *)y;
+#define IAL(B, T) auxlat_mx_k<B, T><<<nblk_(n, 128), 128>>>((const T *)ct16, rr, rec_bytes, N, d, p, ax, bas, gain, C, yy, Ct)
+    if (bits == 4) { if (dt == 2) IAL(4, __half); else IAL(4, bf16); }
+    else { if (dt == 2) IAL(8, __half); else IAL(8, bf16); }
+#undef IAL
+    LPCK();
+}
+extern "C" void lp_auxlat_h16(const void *a8, int N, int d, int h, int w, const float *bas, const float *gain, int C, void *y, int Ct) {
+    const size_t n = (size_t)N * d * h * w;
+    auxlat_h16_k<<<nblk_(n, 128), 128>>>((const uint8_t *)a8, N, d, h, w, bas, gain, C, (__half *)y, Ct);
+    LPCK();
+}
 /* train --lat-direct-p: input_latc_k's row for the cells [cz0, cz0 + ncz) of window n with its C coefficient channels from stored latvol
    cells (int8 [ncz][p][p][stride]: bytes 0-1 the mean index, then the axes; nn_latvol_decode's layout) instead of the quantised transform of
    the CT channel: the mean (index x sraw - 8 mean) x isd, the axes index x sraw x isd (predict's lat_input_q_k), times gain[c]; the 3 radial
@@ -358,6 +427,7 @@ template <typename TI> __device__ __forceinline__ void rad_voxel(const TI *ct, c
     r4[0] = ldx(ct, i);
 #pragma unroll
     for (int d = 0; d < 3; d++) r4[1 + d] = rnd16<TI>(__fmul_rn((pf >> (8 + d)) & 1 ? -1.f : 1.f, comp[(pf >> (2 * d)) & 3]));
+    if (h[6] & 4) for (int d = 0; d < 3; d++) r4[1 + d] = -r4[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
 }
 template <int B, typename TI>
 __global__ void input_rad_pack_k(const TI *ct, const uint8_t *recs, size_t rec_bytes, int N, int d, int p, uint8_t *y) {

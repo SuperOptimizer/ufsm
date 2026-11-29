@@ -1000,6 +1000,14 @@ static void write_x(const uint8_t *ctu, int D, int P, const int64_t o[3], float 
     free(a);
 }
 /* --gpu-input: the radial record of a write_x window (nn.h NN_RAD_REC: header, then the axis centre per source z) */
+/* a "radial_sign": -1 source (2026-11-28, atlas verso twins): the window's direction input reversed. --gpu-input: header word 6 bit 2 (the
+   device negates the three radial channels after their 16-bit rounding, rad_full4); host-built: channels 1..3 negated in place (16-bit:
+   the sign bit, = negating before the rounding: round to nearest is symmetric; signed zeros as the device). test_gpu_input checks both. */
+void sample_radial_negate(void *rec, float *X, uint16_t *H, size_t p3) {
+    if (rec) { int32_t w; memcpy(&w, (char *)rec + 6 * sizeof w, sizeof w); w |= 4; memcpy((char *)rec + 6 * sizeof w, &w, sizeof w); return; }
+    if (H) for (size_t k = p3; k < 4 * p3; k++) H[k] ^= 0x8000u;
+    else if (X) for (size_t k = p3; k < 4 * p3; k++) X[k] = -X[k];
+}
 static void rad_record(void *rec, const int64_t o[3], int D, int P, int hasax, sym y, const float *cyz, const float *cxz, const spatial_aug *a) {
     const int warped = a && a->active;   /* write_spatial windows (cubes): the warp follows the axis centres (nn.h NN_RAD_REC) */
     int32_t h[8] = {(int32_t)o[1], (int32_t)o[2], D, P, hasax != 0,
@@ -3756,6 +3764,7 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
     else write_x(ctu, Pz, P, o, (float)mean, (float)(1.0 / sd), hax, cyz, cxz, y, c->augment != 0, ia, ib, isg, r, nrow, c->xfmt, X, H,
                  app, noise_state, noise_state ? noise_state + P : nullptr, c->gpu_input);   /* the CT appearance plan in the row-vectorised writer (cubes) */
     if (c->gpu_input) rad_record((char *)b->rad + (size_t)i * NN_RAD_REC(Pz), o, Pz, P, hax, y, cyz, cxz, &spatial);   /* the radial channels: on the device */
+    if (s->radial_sign < 0) sample_radial_negate(c->gpu_input ? (char *)b->rad + (size_t)i * NN_RAD_REC(Pz) : nullptr, c->gpu_input ? nullptr : X, c->gpu_input ? nullptr : H, p3);
     if (c->axis_rec > 0) axis_record(b->axr + (size_t)i * SAMPLE_AXR(Pz > P ? Pz : P), o, Pz, P, hax, y, cyz, cxz, &spatial, c->axis_rec);
     free(params); tp_put(tmscr, p3);
     if (c->aux && c->gpu_input) {   /* the fifth channel on the device (nn_input_rad_aux): this window's coarse box, the CT's symmetry / warp there */

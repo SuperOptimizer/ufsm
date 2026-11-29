@@ -57,7 +57,8 @@
 #   INKPX (extra ink predict args, e.g. "--channel ink" for a v2 universal checkpoint as INKCK),
 #   INKSEAM (the predict ink pass: 2 = --seamless 2, the default since 11-27; 4 / 8; 0 = one --feather INKF pass),
 #   CTROOT / CTKEY (replace the table's CT root / key), ZCACHE_GB (auto) / ZCACHE_ADMIT (0.6): the decoded-CT cache of the render stages,
-#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), STRIPARGS / ZR / BOX (override scrolls.tsv).
+#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), FLATALL (0; 1: per-wrap flatten keeps every connected piece, not the largest: flattened /
+#   folded scrolls whose wrap grids split, PHerc1299 kept 34 % without it), STRIPARGS / ZR / BOX (override scrolls.tsv).
 set -u
 S=${1:?usage: unroll.sh SCROLL}
 H=$(cd "$(dirname "$0")" && pwd)
@@ -209,7 +210,7 @@ r3pre() {
 
 # the run's own copy of the scripts (bash reads scripts incrementally: editing the repo must not change a running driver)
 if [ "$DRY" != 1 ] && [ "${UNROLL_COPY:-0}" != 1 ]; then
-  mkdir -p $O/bin && cp $H/unroll.sh $H/fields_cat.sh $H/scrolls.tsv $H/spiral_dir.tsv $REPO/scripts/wbench/mkcrop.sh $REPO/scripts/strip/strip_run.sh $REPO/scripts/strip/strip_refill.sh $REPO/scripts/pod/latink.sh $H/r3ink.sh $O/bin/ || exit 1
+  mkdir -p $O/bin && cp $H/unroll.sh $H/fields_cat.sh $H/scrolls.tsv $H/spiral_dir.tsv $REPO/scripts/wbench/mkcrop.sh $REPO/scripts/strip/strip_run.sh $REPO/scripts/strip/strip_refill.sh $REPO/scripts/pod/latink.sh $H/r3ink.sh $H/auto_axis.sh $O/bin/ || exit 1   # (auto_axis.sh: missing until 11-28, every "auto"-axis scroll failed prep, 1299 u2)
   UNROLL_COPY=1 UNROLL_REPO=$REPO exec bash $O/bin/unroll.sh "$@"
 fi
 MKCROP=$H/mkcrop.sh; [ -e $MKCROP ] || MKCROP=$REPO/scripts/wbench/mkcrop.sh
@@ -281,7 +282,7 @@ mstart() {
   elif [ -n "${INKCMD:-}" ]; then mset inkcmd "$INKCMD"; mset ink_ck "${LATINK_CK:-the default of INKCMD}"; [ -n "${LATINK_CK:-}" ] && mset ink_ck_sha "$(fsha $LATINK_CK)"
   else mset ink_ck "$(readlink -f $INKCK)"; mset ink_ck_sha "$(fsha $INKCK)"; fi
   mset box "${BOX:-mask}"; mset zr "${ZR:--}"; mset stripargs_env "${STRIPARGS:-}"
-  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
+  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX FLATALL SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT SNAPPROB FWINLWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
 }
 mstage() {
   [ "$DRY" = 1 ] && return 0
@@ -754,12 +755,16 @@ check() {
   X $O/logs/unrollqa.log $U unroll-qa --fields $F --model $O/joined --ct $R $K/$LV --out $O/qa/unroll-qa --threads $TH --tiles ${UQTILES:-48} "${uqs[@]}" & uqp=$!
   [ "${DRIFT:-1}" = 1 ] && { X $O/logs/drift.log $U cf-demod $REF $F --step ${DRIFTSTEP:-8} --band 128 --cz 16 --threads $TH ${DRIFTMAX:+--drift-max $DRIFTMAX} & drp=$!; }
   ckill() { wait $uqp $drp 2> /dev/null; }   # (a failed wrap-check: let the side jobs end with the stage; a kill would reach only the X subshells, not ufsm)
-  X $O/logs/check.log $U wrap-check $O/joined $F --ct $R $K/$LV --ct-um $LUM --tsv $O/wrapcheck.tsv.tmp --threads $TH || { ckill; return 1; }
+  X $O/logs/check.log $U wrap-check $O/joined $F --ct $R $K/$LV --ct-um $LUM --tsv $O/wrapcheck.tsv.tmp --intervals $O/qa/intervals.tsv --threads $TH || { ckill; return 1; }
   [ -s $O/wrapcheck.tsv.tmp ] && [ $(awk -F'\t' 'NR > 1 && $NF != ""' $O/wrapcheck.tsv.tmp | wc -l) -gt 0 ] || { ckill; log "check: wrap-check wrote no verdicts"; return 1; }
   awk -F'\t' 'NR > 1 { n++; e += $3 } END { exit !(n > 0 && e / n < 0.999) }' $O/wrapcheck.tsv.tmp ||
     { ckill; log "check: wrap-check found no CT peaks (empty share ~1 on every wrap): wrong --ct-um $LUM or CT level $K/$LV?"; return 1; }
   mv $O/wrapcheck.tsv.tmp $O/wrapcheck.tsv
   log "check: $(grep -E '^wrap-check: verdicts' $O/logs/check.log | tail -1)"
+  # the layer-spacing QC (physics.md #2, DESIGN 2026-11-27): intervals with a fitted gap < SPACEMIN um (150) -> qa/spacing.tsv (flag column);
+  # on 1667 arm C the small gap predicts the GT-scored errors (interval AUC 0.89, patch 0.91; recall 0.83 at 4x the base rate). QC only.
+  X $O/logs/spacing.log $U wrap-spacing $O/qa/intervals.tsv --gap-min ${SPACEMIN:-150} --out $O/qa/spacing.tsv &&
+    log "check: $(grep -E '^wrap-spacing: flagged' $O/logs/spacing.log | tail -1)" || log "check: wrap-spacing failed (logs/spacing.log); QC only, continuing"
   wait $uqp || uqrc=1
   if [ $uqrc = 1 ]; then
     [ "${UQSTRICT:-0}" = 1 ] && { [ -n "$drp" ] && wait $drp 2> /dev/null; log "check: unroll-qa failed or a gate failed (UQSTRICT=1; logs/unrollqa.log)"; return 1; }
@@ -888,7 +893,10 @@ trim() {
 wrapsdir() { if [ "${SNAP:-1}" = 1 ] && { [ "$DRY" = 1 ] || [ -e $O/state/snap.done ]; }; then echo $O/wraps_snap; else echo $O/wraps; fi; }
 snap() {
   if [ "${SNAP:-1}" = 1 ]; then
-    local t=${SNAPT:-mix}
+    local t=${SNAPT:-mix} pa=
+    # SNAPT=mini (2026-11-28): the wraps onto atlas-mini-h's recto ridges, SNAPPROB="ROOT KEY UM" (a uint8 recto probability array in
+    # this scroll's frame; --prob-org via SNAPX), ridges off the fields' sheet phase dropped (wrap-snap --target prob, its overcount guard)
+    if [ "$t" = mini ]; then [ -n "${SNAPPROB:-}" ] || { log "snap: SNAPT=mini needs SNAPPROB=\"ROOT KEY UM\""; return 1; }; t=prob; pa="--prob $SNAPPROB"; fi
     [ "$DRY" = 1 ] || rm -rf $O/wraps_snap
     # (a run whose fields were already cleaned: the CT target)
     [ "$DRY" != 1 ] && [ "$t" != ct ] && [ ! -e $F/pc/zarr.json ] && { log "snap: no field planes in $F (cleaned): --target ct"; t=ct; }
@@ -899,7 +907,7 @@ snap() {
     # there (UFSM_GPU_DECODE, byte-identical to the CPU's; ~45% of wrap-snap's CPU time was the volcomp decode)
     local sg=${SNAPGPU-$(for g in $FITGPUS; do [ "$g" != "$INKGPU" ] && { echo $g; break; }; done)}
     X $O/logs/snap.log env ${sg:+UFSM_GPU_DECODE=1 UFSM_GPU_DECODE_DEV=$sg} $U wrap-snap $O/wraps $O/wraps_snap --target $t --axis $O/axis.json --axis-um $UM --ct $R $K/$LV --ct-um $LUM \
-      --fields $F --threads $TH $sel ${MASKMAX:+--masked-max $MASKMAX} ${SNAPX:-} || return 1
+      --fields $F --threads $TH $sel ${MASKMAX:+--masked-max $MASKMAX} $pa ${SNAPX:-} || return 1
     [ "$DRY" = 1 ] || log "snap: $(grep '^wrap-snap: solve' $O/logs/snap.log | tail -1)"
     # (the masked-CT / no-data alarm in progress.log is geoouter-20261114's wraps --fields line; wrap-snap keeps its WARNING print, MASKMAX
     # passes --masked-max: fail above that share of the wrap vertices on masked CT, off by default)
@@ -998,7 +1006,7 @@ pw_one() {   # pw_one WRAP GPU (a background subshell: the cache env stays in it
   if [ ! -e $O/flat/$w/x.tif ]; then
     nice -n 10 $U tifxyz-scale $WD $O/orig 1 --wraps $w > $L.scale.log 2>&1 || return 1
     rm -rf $O/flat/$w
-    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 > $L.flat.log 2>&1 || return 1
+    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 --all-components ${FLATALL:-0} > $L.flat.log 2>&1 || return 1
   fi
   nice -n 10 $U tifxyz-scale $O/flat $O/up 1 --wraps $w --flip-rows 1 > /dev/null 2>&1 || return 1
   r3geo_add $w   # (the early residual's watcher takes the wrap now, not after every render)
