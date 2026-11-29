@@ -13,7 +13,7 @@ echo "$o" | grep -qE 'A-B \+0\.1083 ' || { echo "FAIL paired difference"; f=1; }
 echo "$o" | grep -qE 'P\(A>B\) 1\.000' || { echo "FAIL P(A>B)"; f=1; }
 o=$($U wbench-stats $T/a.tsv --metric ids --set all --n 500); echo "$o" | grep -qE '^ids +n +7 ' || { echo "FAIL --set all"; f=1; }
 o=$($U wbench-stats $T/a.tsv $T/b.tsv --metric ids --n 500 --scroll s1 --tsv 1 | tail -1)
-echo "$o" | grep -qP '^ids\ts1\t3\t' || { echo "FAIL --scroll / --tsv: $o"; f=1; }
+echo "$o" | grep -q "^ids"$'\t'"s1"$'\t'"3"$'\t' || { echo "FAIL --scroll / --tsv: $o"; f=1; }
 # ckpt-avg: 2 parameters x (p, ema, m, v) + header; A all 1.0, B all 3.0 -> p, ema 2.0; m, v from B (3.0); header from B
 one='\x00\x00\x80\x3f'; three='\x00\x00\x40\x40'
 { printf 'UFSM{"nlev":1,"nparams":2,"step":10,"extra":{}}\n'; for i in 1 2 3 4 5 6 7 8; do printf "$one"; done; } > $T/a.ckpt

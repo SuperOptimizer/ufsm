@@ -82,8 +82,13 @@ NC=$(ncpu)
 
 # GPUs, most free memory first
 GFREE=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2> /dev/null | tr -d ' ' | sort -t, -k2,2nr)
+# no nvidia-smi (the glibc-free hostfs pod image): the GPUs from `ufsm sysinfo` ("gpu N: ..., 33.7 GB (33.1 GB free), ..."), MiB free
+if [ -z "$GFREE" ] && ! command -v nvidia-smi > /dev/null 2>&1 && [ -x "$BDIR/ufsm" ]; then
+  GFREE=$("$BDIR/ufsm" sysinfo 2> /dev/null | awk '/^gpu [0-9]+:/ { i = $2; sub(/:/, "", i); if (match($0, /\(([0-9.]+) GB free/)) {
+           f = substr($0, RSTART + 1, RLENGTH - 1); sub(/ GB free/, "", f); printf "%s,%d\n", i, f * 1e9 / 1048576 } }' | sort -t, -k2,2nr)
+fi
 if [ -z "$GPUS" ]; then
-  GPUS=$(echo "$GFREE" | cut -d, -f1 | paste -sd, -)
+  GPUS=$(echo "$GFREE" | cut -d, -f1 | tr '\n' , | sed 's/,*$//')
   [ -z "$GPUS" ] && GPUS=none
 fi
 [ "$GPUS" = none ] && GL=() || IFS=, read -ra GL <<< "$GPUS"
@@ -338,7 +343,7 @@ run_one() {
     # checkpoints on it) outlived a test killed for its time and spun on (2026-11-15 pod: an mcc-miscompiled train, 4 h at 200 % CPU,
     # orphaned, holding /root/mega.lock). Every process carrying this attempt's marker goes.
     if [ $rc != 0 ]; then
-      local lp; lp=$(grep -lzx "UFSM_SUITE_RUN=$mark" /proc/[0-9]*/environ 2> /dev/null | sed -E 's|/proc/([0-9]+)/environ|\1|')
+      local lp= ef; for ef in /proc/[0-9]*/environ; do tr '\0' '\n' < "$ef" 2> /dev/null | grep -qx "UFSM_SUITE_RUN=$mark" && { ef=${ef#/proc/}; lp="$lp ${ef%/environ}"; }; done   # (no grep -z: mbox)
       [ -n "$lp" ] && { kill -KILL $lp 2> /dev/null; echo "run_suite: killed what the test left running: $(echo $lp)" >> "$log.$a"; }
     fi
     read -r wall us sy rss < <(tail -n1 "$OUT/tmp/$n.time" 2> /dev/null); [[ ${wall:-x} =~ ^[0-9.]+$ ]] || { wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}'); us=0; sy=0; rss=0; }
@@ -356,7 +361,7 @@ run_one() {
   rm -f "$OUT/tmp/$n.pid"
   if [ -s "$OUT/tmp/$n.klog" ]; then   # a passing GPU test's kernel list replaces its old one (-J)
     local kt="$KLOGD/$n.$BASHPID"   # (not $BASHPID in the redirect: that expands in sort's forked child)
-    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
+    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && LC_ALL=C sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
     rm -f "$OUT/tmp/$n.klog"
   fi
   for fd in "${fds[@]}"; do exec {fd}>&-; done

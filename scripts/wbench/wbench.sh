@@ -148,7 +148,7 @@ pbatch() {   # PBATCH=1 (default): the fields of every box still to run, one pre
     for B in $BL; do
       IFS=$'\t' read -r nm s2 z y x nz ny nx lv_ note <<< "$(awk -F'\t' -v b=$B '$1 == b' $BT)"
       [ "${s2:-}" = $sc ] || continue
-      grep -qP "^$TAG\t$B\t" $RES && continue; [ -e $FD/$B/fields.json ] && continue
+      grep -q "^$TAG"$'\t'"$B"$'\t'"" $RES && continue; [ -e $FD/$B/fields.json ] && continue
       mkdir -p $O/$B; pbox $z $y $x $nz $ny $nx $O/$B/pred.log || continue
       rm -rf $FD/$B $FD/$B.tmp; echo "$b0,$b1,$b2,$b3,$b4,$b5 $FD/$B.tmp --fit-zarr $FD/$B" >> $bf; echo $B >> $bf.names; n=$((n + 1))
     done
@@ -203,7 +203,7 @@ for B in $BL; do
   ulk
   [ -n "${STOPAT:-}" ] && [ $(date +%s) -ge $STOPAT ] && { log "stop: the GPU window ends (STOPAT); $B and later boxes left for the next window"; break; }
   IFS=$'\t' read -r nm sc z y x nz ny nx lv note <<< "$(awk -F'\t' -v b=$B '$1 == b' $BT)"; [ -n "${nx:-}" ] || { log "no box $B"; nfail $B; continue; }
-  grep -qP "^$TAG\t$B\t" $RES && { log "$B done"; continue; }
+  grep -q "^$TAG"$'\t'"$B"$'\t'"" $RES && { log "$B done"; continue; }
   scroll $sc || { log "$B: unknown scroll $sc"; nfail $B; continue; }
   d=$O/$B; mkdir -p $d; f=$FD/$B
   lk; t0=$(date +%s)   # (pred_s without the GPU queue wait)
@@ -233,7 +233,7 @@ for B in $BL; do
   read -r cnb cno cnp <<< "$(g_cnt $d/cmp.log phase)"; read -r dnb dno dnp <<< "$(g_cnt $d/cmp.log density)"
   rm -rf $d/orc
   # the ceiling of this fitter config (label phase where known, this run's network planes elsewhere); cached per box
-  if ! grep -qP "^$B\t" $CEIL; then
+  if ! grep -q "^$B"$'\t'"" $CEIL; then
     RUN $U fields-oracle $f $PR $PK $d/swap --fill net --phase-scale $PF > $d/swap.log 2>&1 && fitsc $d/swap $d/fitswap $d/fitswap.log
     printf '%s\t%s\t%s\t%s\n' $B $(num $(g_ids $d/fitswap.log)) $(num $(g_pair $d/fitswap.log 1 1)) $FT >> $CEIL; rm -rf $d/swap $d/fitswap
   fi
@@ -256,7 +256,7 @@ if [ "$SLABS" = 1 ]; then
   [ -s $RR ] || printf 'tag\tsite\tslab\tr0_mm\tr1_mm\tvoxels\tm2\tm1\tzero\tp1\tp2\n' > $RR
   for s in $SITES; do
     ulk
-    S=site$s; grep -qP "^$TAG\t$S\t" $RS && { log "$S done"; continue; }
+    S=site$s; grep -q "^$TAG"$'\t'"$S"$'\t'"" $RS && { log "$S done"; continue; }
     d=$O/$S; mkdir -p $d; f=$FD/$S; t0=$(date +%s)
     if [ -n "$FIELDS" ]; then [ -e $f/fields.json ] || { log "$S: no fields $f"; nfail $S; continue; }
     elif [ ! -e $f/fields.json ]; then lk; predict $f $((2 * s)) 1024 512 320 7168 7680 $d/pred.log big || { log "$S predict failed"; nfail $S; continue; }; ulk; fi
