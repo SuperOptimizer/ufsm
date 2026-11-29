@@ -366,6 +366,16 @@ run_one() {
 }
 
 # scheduler: start longest-first while slots are free; GPU tests only while this suite has a GPU slot free (a CPU test goes instead)
+# no python3 here (the hostfs pod image): the tests that need it are SKIP "python3 missing", never run (they would fail, or pass
+# vacuously): a command that runs python3 or a .py, or a tests/*.sh it names that calls python3 (2026-11-29, image v3)
+declare -A NEEDPY
+if [ -n "${UFSM_SUITE_NO_PYTHON:-}" ] || ! command -v python3 > /dev/null 2>&1; then   # (UFSM_SUITE_NO_PYTHON=1: as if absent, for tests of this)
+  for n in "${QUEUE[@]}"; do
+    cm=${CMD[$n]}
+    if [[ $cm =~ (^|[^A-Za-z0-9_])python3?([^A-Za-z0-9_]|$) || $cm =~ \.py([^A-Za-z0-9_]|$) ]]; then NEEDPY[$n]=1; continue; fi
+    for w in $cm; do [[ $w == tests/*.sh || $w == */tests/*.sh ]] && [ -f "$H/tests/${w##*/}" ] && grep -q 'python3' "$H/tests/${w##*/}" && { NEEDPY[$n]=1; break; }; done
+  done
+fi
 declare -A PNAME PGPU; RUN=0; GBUSY=0; SOLO=0; DONE=0; TOT=${#QUEUE[@]}; T0=$(date +%s)
 finish() {
   local p=$1 n=${PNAME[$1]} r; r=$(cat "$OUT/res/$n" 2> /dev/null || echo "FAIL ? 0 0 0 0 - 1")
@@ -383,6 +393,8 @@ while [ ${#QUEUE[@]} -gt 0 ] || [ $RUN -gt 0 ]; do
   if [ $SOLO = 0 ] && [ $RUN -lt $J ]; then
     for i in "${!QUEUE[@]}"; do
       n=${QUEUE[$i]}
+      if [ -n "${NEEDPY[$n]+x}" ]; then echo "SKIP 0 0 0 0 0 - 0" > "$OUT/res/$n"; echo "SKIP: python3 missing (not run)" > "$OUT/logs/$n.log"
+        unset "QUEUE[$i]"; QUEUE=("${QUEUE[@]}"); DONE=$((DONE + 1)); printf '[%3d/%d] %-7s (%s)  %s\n' $DONE $TOT SKIP "python3 missing" "$n"; started=1; break; fi
       if isgpu "$n"; then
         nr=; [ $NG = 0 ] && nr="NOGPU no GPU (-g none / no nvidia-smi)"
         [ $NG = 1 ] && hastag "$n" gpu2 && ! hastag "$n" l2 && nr="NEED2 a gpu2 test without the l2 tag, one GPU here"
