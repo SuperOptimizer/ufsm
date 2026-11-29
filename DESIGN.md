@@ -6,6 +6,90 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
+
+Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
+constraints on the global count. `ufsm annot-import DB SCROLL FIELDS OUT` reads them and writes count-field's existing GT-anchor
+records in the fields' box-local native frame. The voxel size comes from each mark's volume name, x um / fields um.
+- `pairs.f32`: ray steps (dW +1), trace steps (dW 0), links (dk). Unsure marks get n 0.5.
+- `pins.f32`, opt-in (`--pins 1 --dir D --w-off O`): the annotator's absolute w. The two r3 rays both start at w 1, at radii
+  4.5 and 3.0 mm, so that w is a start label, not a global turn number.
+- `axisfix.txt`: the hand umbilicus points, for count-field `--axis-fix` (interpolated in z, tapered over 512 native voxels).
+
+`ufsm annot-check PAIRS MODEL [BASE]` gives each record's residual W(b) - W(a) + dir dtheta / 2 pi - dW. Given BASE, it also gives
+the share of a 32-voxel grid that moves by > 0.5 turn, binned by z distance from the marks. Tests: test_annotimport (records,
+frame, weights, pins, umbilicus offset). test_countfield: the band under-count is fixed by 24 imported hand rays (0.000 of
+sector cells off, vs > 0.3 without).
+
+PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone). Recipe: the u1 cf-ref plus `--dir -1`, CPU,
+6 threads, 10 min, 6.7 GB per solve. GT check: 5 ray spans whose ends lie on GT segments (codes 4.798, z 16682).
+
+| ref | hand steps met (\|res\| < 0.5) | mean res / step | GT spans met (mean \|res\|) | moved > 0.5 turn, \|dz\| <= 64 / 256 / 1024 / > 4096 |
+|---|---|---|---|---|
+| base | 22/38 | +0.38 | 5/5 (0.11) | - |
+| anchors w 10 | 22/38 | +0.37 | 5/5 (0.17) | 0.0011 / 0.0006 / 0.0003 / 0.0002 |
+| anchors w 100 | 25/38 | +0.34 | 3/5 (0.37) | 0.0064 / 0.0049 / 0.0031 / 0.0014 |
+| w 10 + axis-fix | 22/38 | +0.37 | 5/5 (0.17) | 0.123 / 0.110 / 0.062 / 0.0005 |
+
+- **The hand rays undercount.** Over the 5 GT spans the rays mark 27 turns where the GT has 34 (12 vs 9, 5 vs 3, 9 vs 7, 3 vs
+  2; one span has 6 vs 5). The base ref matches the GT on every span to within 0.18 turn. The tiles are level 1 (4.8 um), so
+  packed sheets merge on screen.
+- **Imposing the rays makes the ref worse.** At w 100 the ref meets more of the marks (25/38) but loses 2 of the 5 GT spans.
+  At w 10 the 38 rows barely move the solve.
+- **The axis-fix moves include a gauge change.** The hand umbilicus is 1.65 mm from umbilicus-full-resolution.json at that z.
+  Its "moves" near the marks are largely W re-measured around another axis (W carries -dir theta / 2 pi), not count changes.
+  The GT spans are unchanged.
+- **Far-z moves are solver noise.** The moves beyond 4096 voxels (0.0002-0.0014) come from CG convergence noise of the changed
+  system.
+- Gate before marks go into a ref: annotate at level 0, and run annot-check of the marks against the current ref. Steps with
+  \|res\| >= 0.5 go back to the annotator for review; they are not imposed. Traces and links carry no skip risk.
+
+PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
+count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
+
+## The collapsed core of a flattened scroll: ufsm umbilicus --core, stadium coordinates; PHerc1299 axis check (2026-11-28, branch axisfind2-20261128, axisfind)
+
+Lead 11-28: PHerc1299 u2 used the corpus axis.json (auto_axis.sh was missing from its bin copy), and in xs_z3072 that axis sits where
+the wraps' straight seam edge starts; the fragment's left half has no wraps.
+- (a) The corpus axis is the per-z CT centroid (ufsm umbilicus's own centroid column: 0.07 / 0.17 / 0.76 mm from it).
+  `ufsm umbilicus` (CT L3, uncrush 1.5) sits 5.6 / 7.0 / 7.7 mm (median / p90 / max) from it; with uncrush 0 the distance is 6.9 /
+  10.1 / 11.3 mm. On the slices (/vesuvius/ufsm/axisfind/p1299/xs_z*.jpg: white corpus, magenta vote, yellow core) the vote lands at
+  the lower end of the innermost fitted wraps (blue). Neither is right for a section this flat: 1299 at z 3072 is ~30 mm x 5 mm, and
+  at z 8448 it is L-shaped.
+- (b) The core as a curve. umb_segment fits villa's objective with each point's radial direction taken from its nearest point on a
+  segment (centre, direction, half length; L = 0 is the point model).
+  - Weight floor = the section's half extent: with 0.94 mm the inner wraps' poor normals stretched a round roll's segment to 2.7
+    pitches.
+  - Both ends kept inside the section's 5-95 % oriented box.
+  - Sign-free normals cannot place a long segment ACROSS a flat stack: on 1299 it hugged the outer edge. So umb_midline then moves 9
+    stations along it to the middle of the section's thickness. A flattened roll has as many layers on both sides of its core.
+  - The vertices are LOWESS-fitted along z, vertex by vertex.
+  - On 1299 the midline runs down the middle of the stack beside the innermost fitted wraps and follows the L bend at z 8448. Mean
+    core length 26 mm; its middle vertex is 1.6 / 4.2 / 5.0 mm from the corpus centroid.
+- Format (count-field / globwind): each control point may carry "core": [[y, x] x 9] (level-0), with y / x = its middle vertex
+  (old readers keep a point). vote_y / vote_x and the raw segment "seg" [cy, cx, theta, L] are also written. umb_axis_load /
+  umb_core_poly_at read it.
+- Stadium coordinates: umb_stadium (segment) and umb_stadium_poly (polyline) give d = the distance to the core and s = the position
+  on its ring as a fraction of the perimeter 2 len + 2 pi d. s runs counter-clockwise like theta, so dir keeps its meaning; a zero
+  length core gives exactly r and theta / 2 pi.
+  - Polyline along position: a soft minimum over the edges (tau 0.05 d + 1), because the nearest edge switches inside a bend.
+  - Limit: a sharp bend at d beyond its edge lengths lets the two caps meet (s jumps there).
+- `wrap-xsec --axis R,G,B:AXIS.json [--axis-scale F]` draws an axis point (ring + cross) and its core polyline on the slices.
+- test_umbfind: a stadium spiral (200-voxel core, 28.6 deg) gives centre 0.34 voxels off, length 200.8, direction 0.92 deg. Its
+  midline is <= 0.62 voxels from the true core, and a round roll's segment is 20.5 voxels (< 1 pitch). umb_stadium_poly equals
+  umb_stadium on a straight core and makes one turn per circuit around a 20 deg bend.
+
+Controls, distance from trusted axes in mm (median / p90 / max):
+
+| scroll | point vote | --core middle vertex | centroid |
+|---|---|---|---|
+| PHerc1667 (round, centred) | 1.04 / 2.29 / 3.15 | **0.60** / 1.38 / 6.39 | 0.87 / 2.16 / 4.65 |
+| PHercParis4 | **0.70** / 2.65 / 6.48 | 3.57 / 7.42 / 9.96 (spurious 15 mm core) | 3.75 / 6.65 / 10.61 |
+
+- --core stays opt-in for flattened sections. On a round scroll the mid-thickness midline degrades to a centroid-like point (P4).
+- Next (globwind / count-field): theta -> s and r -> d around the core for 1299. Re-run the 1299 fit with that, or with
+  the core's middle vertex as the point axis, and check whether the wraps fill the left half.
+
 ## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
 
 **Checkpoints (lead / user request).**

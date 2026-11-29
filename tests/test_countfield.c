@@ -10,6 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 
 int cmd_count_field(int argc, char **argv);
 int cmd_cf_demod(int argc, char **argv);
@@ -503,6 +504,55 @@ int main(void) {
         CHECK(err[0] < 0.05, "radial GT pairs (dU 2) should restore the sector (%.3f off)", err[0]);
         CHECK(err[1] < 0.05, "GT pins should restore the sector (%.3f off)", err[1]);
         CHECK(err[2] > 0.3, "wrong pairs (dU 1) should not (%.3f off)", err[2]);
+    }
+    {   /* annotator rays (ufsm annot-import, annotcf-20261128) on the band under-count: a db of hand rays from the umbilicus through the
+           sector, one point per sheet (W + 1 per point) in level-0 voxels of a 2.4 um volume (the fields are 9.6 um: x 4), imported as
+           --anchor-pairs; they should restore the sector beyond the band as the GT pairs do. --axis-fix with the umbilicus on the axis
+           moves nothing */
+        int cmd_annot_import(int argc, char **argv);
+        char in3[600], db[700], ad[700], o[700], q[800]; snprintf(in3, sizeof in3, "%s/in_band", dir); snprintf(db, sizeof db, "%s/annot_db", dir); snprintf(ad, sizeof ad, "%s/annot_out", dir);
+        mkdir(db, 0775); snprintf(q, sizeof q, "%s/marks", db); mkdir(q, 0775); snprintf(q, sizeof q, "%s/umbilicus", db); mkdir(q, 0775);
+        int nray = 0;
+        for (int zz = 2; zz < D * h; zz += 4) {
+            const double zl = (zz + 0.5) * 4;
+            snprintf(q, sizeof q, "%s/umbilicus/z%d.json", db, zz); FILE *fu = fopen(q, "w");
+            if (fu) { fprintf(fu, "{\"scroll\": \"S\", \"x\": %.2f, \"y\": %.2f, \"z\": %.2f}\n", cx0 * 4, cy0 * 4, zl); fclose(fu); }
+            for (double th = 0.3; th < 1.35; th += 0.15) {
+                snprintf(q, sizeof q, "%s/marks/r%d_%03d.json", db, zz, (int)lrint(th * 100)); FILE *fm = fopen(q, "w"); if (!fm) continue;
+                fprintf(fm, "{\"kind\": \"ray\", \"scroll\": \"S\", \"slice\": \"z%d\", \"volume\": \"S/volumes/x-2.4um-y.zarr\", \"z\": %.2f, \"w\": null, \"unsure\": false, "
+                            "\"origin\": [%.2f, %.2f], \"pts\": [", zz, zl, cx0 * 4, cy0 * 4);
+                int np = 0;
+                for (int k = 1; k < 12; k++) { const double r = p * (k + th / (2 * M_PI)); if (r < 12 * h || r > 42 * h) continue;
+                    fprintf(fm, "%s[%.2f, %.2f]", np++ ? ", " : "", (cx0 + r * cos(th)) * 4, (cy0 + r * sin(th)) * 4); }
+                fprintf(fm, "]}\n"); fclose(fm); nray++;
+            }
+        }
+        char *ai[] = {"ufsm", "annot-import", db, "S", in3, ad, nullptr};
+        CHECK(cmd_annot_import(6, ai) == 0, "annot-import (band) failed");
+        char pf[800], af[800]; snprintf(pf, sizeof pf, "%s/pairs.f32", ad); snprintf(af, sizeof af, "%s/axisfix.txt", ad);
+        double err = 1; snprintf(o, sizeof o, "%s/out_annot", dir);
+        char *av[] = {"ufsm", "count-field", in3, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--anchor-pairs", pf, "--anchor-w", "10",
+                      "--axis-fix", af, "--model", q, nullptr};
+        snprintf(q, sizeof q, "%s/out_annot_model", dir);
+        CHECK(cmd_count_field(24, av) == 0, "count-field (band, annotator rays) failed");
+        { int cmd_annot_check(int argc, char **argv); char *ac[] = {"ufsm", "annot-check", pf, q, nullptr}; CHECK(cmd_annot_check(4, ac) == 0, "annot-check failed"); }
+        snprintf(pth, sizeof pth, "%s/wc.f32", o); FILE *f3 = fopen(pth, "rb"); float *w3 = malloc(n * sizeof(float));
+        CHECK(f3 && fread(w3, sizeof(float), n, f3) == n, "no wc.f32 (annotator rays)"); if (f3) fclose(f3);
+        double gs = 0, gc = 0; int ne = 0, nb = 0;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const size_t i = ((size_t)3 * H + y) * W + x; const double py = (y + 0.5) * h, px = (x + 0.5) * h, r = hypot(py - cy0, px - cx0), th = atan2(py - cy0, px - cx0);
+            if (!(w3[i] == w3[i]) || r < 8 * h || r > 44 * h) continue;
+            if (th < -0.4 && th > -2.7) { gs += w3[i] - trueW(py, px); gc++; }
+        }
+        const double g0 = gc ? gs / gc : 0;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const size_t i = ((size_t)3 * H + y) * W + x; const double py = (y + 0.5) * h, px = (x + 0.5) * h, r = hypot(py - cy0, px - cx0), th = atan2(py - cy0, px - cx0);
+            if (!(w3[i] == w3[i]) || r < 30 * h || r > 40 * h || th < 0.4 || th > 1.2) continue;
+            ne++; nb += fabs(w3[i] - trueW(py, px) - g0) > 0.5;
+        }
+        err = ne ? (double)nb / ne : 1; free(w3);
+        printf("band under-count, annotator rays (%d rays via annot-import): W off by > 0.5 turn on %.3f of %d sector cells beyond the band\n", nray, err, ne);
+        CHECK(err < 0.05, "annotator rays should restore the sector (%.3f off)", err);
     }
     {   /* a masked outer sector (geo-outer 2026-11-14: a zeroed CT under a tight SAM mask): r > MR cells and th in (0.2, 1.4) carry no
            data (material 0). Same-sheet arcs (every sheet, r 20..44 cells, th -0.6..2.2) run from the data into it. W has no data there

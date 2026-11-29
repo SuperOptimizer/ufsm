@@ -77,6 +77,8 @@ int cmd_sheet_score(int argc, char **argv);   /* src/sheetscore.c */
 int cmd_phase_coh(int argc, char **argv);   /* src/phasecoh.c */
 int cmd_patch_solve(int argc, char **argv);   /* src/patchsolve.c */
 int cmd_fill_oracle(int argc, char **argv);   /* src/filloracle.c */
+int cmd_annot_import(int argc, char **argv);   /* src/annotimport.c */
+int cmd_annot_check(int argc, char **argv);   /* src/countfield.c */
 int cmd_trace_prep(int argc, char **argv);    /* src/tracebox.c */
 int cmd_patch_score(int argc, char **argv);   /* src/tracebox.c */
 int cmd_sheet_trace(int argc, char **argv);   /* src/sheettrace.c */
@@ -303,6 +305,7 @@ static int usage(void) {
         "  ufsm atlas-audit INDEX.tsv --ref DIR [--scroll S] [--out T.tsv]   ATLAS patches vs reference sheets (GT q meshes / our wraps): distance, sheet switches\n"
         "  ufsm surf-near <query-tifxyz> <wraps-dir> [--radius 40] [--out PREFIX] [--matched DIR]   a foreign surface vs our wraps: plane distance, wraps followed\n"
         "  ufsm wrap-w <fit-model-dir> <tifxyz>... [--zr z0,z1]   a fit model's winding W on wrap meshes (level-set check: W = k flat on the model's own wraps)\n"
+        "  ufsm model-slice <out.jpg> <model-or-set> --ct ROOT KEY --z Z [--crop y,x,h,w] [--mask FIELDS] [--mark Y,X]   a model's W bands over one CT slice\n"
         "  ufsm unroll-qa --fields DIR --model SET [--ct ROOT KEY] [--fibres F.fib] [--box ..]... [--out DIR] [--strict]   label-free sheet-identity gates (phase confidence, phase-unwrap witness, wind4, fibres)\n"
         "  ufsm surf-snap <wraps-in> <wraps-out> --volume ROOT KEY --vol-um U   tifxyz vertices onto the nearest papyrus ridge\n"
         "  ufsm wrap-snap <wraps-in> <wraps-out> --axis F --axis-um U0 --ct ROOT KEY --ct-um U   .sfc wraps moved along their rays onto the sheets (smooth, order-kept)\n"
@@ -314,6 +317,8 @@ static int usage(void) {
         "  ufsm sheet-trace --prob P --box Z0,Y0,X0,NZ,NY,NX --axis A --out DIR [--tol 2] [--step 2]   fast sheet patch tracer: radial peaks linked as height fields r(theta, z)\n"
         "  ufsm patch-score --paths DIR --gt G --box Z0,Y0,X0,NZ,NY,NX --axis A [--sgn S]   traced patches vs GT codes: sheet recall, precision, purity\n"
         "  ufsm patch-solve --paths DIR --prob P --box Z0,Y0,X0,NZ,NY,NX --axis A [--gt G] ..   global turn numbers of traced sheet patches (ray gap votes, exact L1)\n"
+        "  ufsm annot-import DB_DIR SCROLL FIELDS OUT [--pins 1 --dir D] ..   winding-annotator marks -> count-field --anchor-pairs / --axis-fix files\n"
+        "  ufsm annot-check PAIRS.f32 MODEL [BASE]   a count-field model vs the annotator's pairs (residuals; with BASE: the move by z from the marks)\n"
         "  ufsm fill-oracle --fields DIR --model M --codes ROOT KEY --out DIR [--mode fill|shape|ref|..] [--mask gt|mf]   count-constrained fill of merged spans (oracles; wind-score OUT)\n"
         "  ufsm phase-coh <phase-root> <key> <ct-root> <ct-key> <out> --weight T0,T1 [--cell 32]   CT-coherence phase weight of a rendered stored phase (re-gate)\n"
         "  ufsm sheet-score <ours-root> <ours-key> <gt-root> <gt-key> [--tol 1] [--prec-r 8] [--cell 64] [--box ..]   sheet recall / precision / local + global turn consistency of winding code rasters\n"
@@ -5002,6 +5007,7 @@ int cmd_wrap_xsec(int argc, char **argv);   /* src/wrapxsec.c */
 int cmd_wrap_align(int argc, char **argv);   /* src/wrapxsec.c */
 int cmd_wrap_rays(int argc, char **argv);    /* src/wraprays.c */
 int cmd_wrap_w(int argc, char **argv);       /* src/wraprays.c */
+int cmd_model_slice(int argc, char **argv);  /* src/modelslice.c */
 int cmd_surf_near(int argc, char **argv);    /* src/surfnear.c */
 int cmd_atlas_import(int argc, char **argv); /* src/atlas.c */
 int cmd_atlas_audit(int argc, char **argv);  /* src/atlas.c */
@@ -5101,6 +5107,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "wrap-align")) return cmd_wrap_align(argc, argv);
     if (!strcmp(cmd, "wrap-rays")) return cmd_wrap_rays(argc, argv);
     if (!strcmp(cmd, "wrap-w")) return cmd_wrap_w(argc, argv);
+    if (!strcmp(cmd, "model-slice")) return cmd_model_slice(argc, argv);
     if (!strcmp(cmd, "surf-near")) return cmd_surf_near(argc, argv);
     if (!strcmp(cmd, "atlas-import")) return cmd_atlas_import(argc, argv);
     if (!strcmp(cmd, "atlas-audit")) return cmd_atlas_audit(argc, argv);
@@ -5277,6 +5284,8 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "phase-coh")) return cmd_phase_coh(argc, argv);
     if (!strcmp(cmd, "patch-solve")) return cmd_patch_solve(argc, argv);
     if (!strcmp(cmd, "fill-oracle")) return cmd_fill_oracle(argc, argv);
+    if (!strcmp(cmd, "annot-import")) return cmd_annot_import(argc, argv);
+    if (!strcmp(cmd, "annot-check")) return cmd_annot_check(argc, argv);
     if (!strcmp(cmd, "trace-prep")) return cmd_trace_prep(argc, argv);
     if (!strcmp(cmd, "patch-score")) return cmd_patch_score(argc, argv);
     if (!strcmp(cmd, "sheet-trace")) return cmd_sheet_trace(argc, argv);
