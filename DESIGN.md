@@ -30,6 +30,7 @@ PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone)
 | anchors w 10 | 22/38 | +0.37 | 5/5 (0.17) | 0.0011 / 0.0006 / 0.0003 / 0.0002 |
 | anchors w 100 | 25/38 | +0.34 | 3/5 (0.37) | 0.0064 / 0.0049 / 0.0031 / 0.0014 |
 | w 10 + axis-fix | 22/38 | +0.37 | 5/5 (0.17) | 0.123 / 0.110 / 0.062 / 0.0005 |
+| gated (22 of 38 steps), w 100 | 22/38 | +0.38 | 5/5 (0.06) | 0.0005 / 0.0003 / 0.0001 / 0.0001 |
 
 - **The hand rays undercount.** Over the 5 GT spans the rays mark 27 turns where the GT has 34 (12 vs 9, 5 vs 3, 9 vs 7, 3 vs
   2; one span has 6 vs 5). The base ref matches the GT on every span to within 0.18 turn. The tiles are level 1 (4.8 um), so
@@ -41,8 +42,15 @@ PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone)
   The GT spans are unchanged.
 - **Far-z moves are solver noise.** The moves beyond 4096 voxels (0.0002-0.0014) come from CG convergence noise of the changed
   system.
-- Gate before marks go into a ref: annotate at level 0, and run annot-check of the marks against the current ref. Steps with
-  \|res\| >= 0.5 go back to the annotator for review; they are not imposed. Traces and links carry no skip risk.
+- **The gate is now annot-import's default** (lead 11-28). `--ref MODEL` is the current ref of FIELDS. A ray step whose ref
+  turns differ from 1 by >= `--gate-thr` (0.5) is held out of pairs.f32 and listed in OUT/review.json (mark, slice, step,
+  ref_turns, hand_turns) for the annotator to show the user. `--no-gate 1` imposes everything; traces and links are never gated.
+  - On r3 the gate holds 16 of the 38 steps: 15 where the ref counts 1.5-2.6 sheets, and one at 0.495.
+  - Gated at w 100: all 5 GT spans, mean error 0.06 vs the base's 0.11; ungated w 100: 3/5 (0.37).
+  - Its limit, from test_countfield's band case: where the ref under-counts by >= 0.5 per step, true marks are held too (48 of
+    171 there). The review list is the way back: the user confirms them, then they go in with `--no-gate 1` or as links.
+- **Which axis the data favours: neither.** With the user's umbilicus (axis-fix) vs the published one: hand steps 22/38 vs
+  22/38, GT spans 5/5 at 0.165 vs 0.166 turn. One slice cannot separate the two axes; no claim about the published axis.
 
 PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
 count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
