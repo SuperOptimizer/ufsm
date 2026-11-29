@@ -58,7 +58,7 @@ while getopts "t:c:j:T:B:o:g:G:x:W:J:X:K:FIPlh" o; do case $o in
 shift $((OPTIND - 1)); FILTERS=("$@")
 case $TIER in fast|slow|all|smoke) ;; *) echo "run_suite: tier $TIER (fast|slow|all|smoke)" >&2; exit 2;; esac
 
-# CPUs this process may use: UFSM_NCPU, else min(nproc (affinity), every cgroup v2 cpu.max quota on the path to the root)
+# CPUs this process may use: UFSM_NCPU, else min(nproc (affinity), every cgroup v2 cpu.max quota on the path to the root, the v1 cfs quota)
 ncpu() {
   [ -n "${UFSM_NCPU:-}" ] && { echo "$UFSM_NCPU"; return; }
   local n q p d cg; n=$(nproc 2> /dev/null || echo 1)
@@ -67,6 +67,10 @@ ncpu() {
     if [ -r "$d/cpu.max" ] && read -r q p < "$d/cpu.max" && [ "$q" != max ] && [ "${p:-0}" -gt 0 ]; then
       q=$((q / p)); [ $q -lt 1 ] && q=1; [ $q -lt $n ] && n=$q; fi
     [ "$d" = /sys/fs/cgroup ] || [ -z "$d" ] && break; d=${d%/*}; [ -z "$d" ] && d=/sys/fs/cgroup
+  done
+  for d in cpu cpu,cpuacct cpuacct,cpu; do   # (cgroup v1: cfs_quota_us / cfs_period_us, -1 = none)
+    if [ -r "/sys/fs/cgroup/$d/cpu.cfs_quota_us" ] && q=$(cat "/sys/fs/cgroup/$d/cpu.cfs_quota_us") && p=$(cat "/sys/fs/cgroup/$d/cpu.cfs_period_us" 2> /dev/null) &&
+       [ "${q:-0}" -gt 0 ] && [ "${p:-0}" -gt 0 ]; then q=$((q / p)); [ $q -lt 1 ] && q=1; [ $q -lt $n ] && n=$q; fi
   done
   echo "$n"
 }
@@ -78,8 +82,13 @@ NC=$(ncpu)
 
 # GPUs, most free memory first
 GFREE=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2> /dev/null | tr -d ' ' | sort -t, -k2,2nr)
+# no nvidia-smi (the glibc-free hostfs pod image): the GPUs from `ufsm sysinfo` ("gpu N: ..., 33.7 GB (33.1 GB free), ..."), MiB free
+if [ -z "$GFREE" ] && ! command -v nvidia-smi > /dev/null 2>&1 && [ -x "$BDIR/ufsm" ]; then
+  GFREE=$("$BDIR/ufsm" sysinfo 2> /dev/null | awk '/^gpu [0-9]+:/ { i = $2; sub(/:/, "", i); if (match($0, /\(([0-9.]+) GB free/)) {
+           f = substr($0, RSTART + 1, RLENGTH - 1); sub(/ GB free/, "", f); printf "%s,%d\n", i, f * 1e9 / 1048576 } }' | sort -t, -k2,2nr)
+fi
 if [ -z "$GPUS" ]; then
-  GPUS=$(echo "$GFREE" | cut -d, -f1 | paste -sd, -)
+  GPUS=$(echo "$GFREE" | cut -d, -f1 | tr '\n' , | sed 's/,*$//')
   [ -z "$GPUS" ] && GPUS=none
 fi
 [ "$GPUS" = none ] && GL=() || IFS=, read -ra GL <<< "$GPUS"
@@ -195,8 +204,12 @@ WARMING=0
 if [ "$WARM" -gt 0 ] && [ $NG -gt 0 ] && [ -x "$BDIR/ufsm" ]; then
   wl=(); for n in "${NAMES[@]}"; do isgpu "$n" && [ -s "$KLOGD/$n" ] && wl+=("$KLOGD/$n"); done
   if [ ${#wl[@]} -gt 0 ]; then
-    sort -u "${wl[@]}" > "$OUT/warm.list"
-    n=_jitwarm; TAGS[$n]=gpu; EST[$n]=3600; CMD[$n]="MCUDA_PRECOMPILE=$WARM MCUDA_PRECOMPILE_ONLY=@$OUT/warm.list $(cd "$BDIR" && pwd)/ufsm sysinfo"
+    # (the kernels of tests/jit_expect_fail.txt fail to compile on purpose: left out; the warm-up runs through jit_warm.sh, which names
+    # any other failed kernel and exits 1 on it, 2026-11-29: a slot's _jitwarm FAILed on devmath_undef_k alone, "1 failed", unnamed)
+    sort -u "${wl[@]}" | grep -vxF -f <(sed -E 's/#.*//; s/[[:space:]]+//g; /^$/d' tests/jit_expect_fail.txt) > "$OUT/warm.list"
+  fi
+  if [ ${#wl[@]} -gt 0 ] && [ -s "$OUT/warm.list" ]; then   # (an empty @FILE would not mean "none")
+    n=_jitwarm; TAGS[$n]=gpu; EST[$n]=3600; CMD[$n]="MCUDA_PRECOMPILE_ONLY=@$OUT/warm.list bash $H/scripts/toolchain/jit_warm.sh $(cd "$BDIR" && pwd)/ufsm $WARM"
     NAMES=("$n" "${NAMES[@]}"); QUEUE=("$n" "${QUEUE[@]}"); WARMING=1
     echo "run_suite: -J $WARM: warming $(wc -l < "$OUT/warm.list") kernels of ${#wl[@]} GPU tests first"
   fi
@@ -330,7 +343,7 @@ run_one() {
     # checkpoints on it) outlived a test killed for its time and spun on (2026-11-15 pod: an mcc-miscompiled train, 4 h at 200 % CPU,
     # orphaned, holding /root/mega.lock). Every process carrying this attempt's marker goes.
     if [ $rc != 0 ]; then
-      local lp; lp=$(grep -lzx "UFSM_SUITE_RUN=$mark" /proc/[0-9]*/environ 2> /dev/null | sed -E 's|/proc/([0-9]+)/environ|\1|')
+      local lp= ef; for ef in /proc/[0-9]*/environ; do tr '\0' '\n' < "$ef" 2> /dev/null | grep -qx "UFSM_SUITE_RUN=$mark" && { ef=${ef#/proc/}; lp="$lp ${ef%/environ}"; }; done   # (no grep -z: mbox)
       [ -n "$lp" ] && { kill -KILL $lp 2> /dev/null; echo "run_suite: killed what the test left running: $(echo $lp)" >> "$log.$a"; }
     fi
     read -r wall us sy rss < <(tail -n1 "$OUT/tmp/$n.time" 2> /dev/null); [[ ${wall:-x} =~ ^[0-9.]+$ ]] || { wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}'); us=0; sy=0; rss=0; }
@@ -348,7 +361,7 @@ run_one() {
   rm -f "$OUT/tmp/$n.pid"
   if [ -s "$OUT/tmp/$n.klog" ]; then   # a passing GPU test's kernel list replaces its old one (-J)
     local kt="$KLOGD/$n.$BASHPID"   # (not $BASHPID in the redirect: that expands in sort's forked child)
-    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
+    { [ $st = PASS ] || [ $st = FLAKY ]; } && mkdir -p "$KLOGD" && LC_ALL=C sort -u "$OUT/tmp/$n.klog" > "$kt" && mv -f "$kt" "$KLOGD/$n"
     rm -f "$OUT/tmp/$n.klog"
   fi
   for fd in "${fds[@]}"; do exec {fd}>&-; done
@@ -358,6 +371,16 @@ run_one() {
 }
 
 # scheduler: start longest-first while slots are free; GPU tests only while this suite has a GPU slot free (a CPU test goes instead)
+# no python3 here (the hostfs pod image): the tests that need it are SKIP "python3 missing", never run (they would fail, or pass
+# vacuously): a command that runs python3 or a .py, or a tests/*.sh it names that calls python3 (2026-11-29, image v3)
+declare -A NEEDPY
+if [ -n "${UFSM_SUITE_NO_PYTHON:-}" ] || ! command -v python3 > /dev/null 2>&1; then   # (UFSM_SUITE_NO_PYTHON=1: as if absent, for tests of this)
+  for n in "${QUEUE[@]}"; do
+    cm=${CMD[$n]}
+    if [[ $cm =~ (^|[^A-Za-z0-9_])python3?([^A-Za-z0-9_]|$) || $cm =~ \.py([^A-Za-z0-9_]|$) ]]; then NEEDPY[$n]=1; continue; fi
+    for w in $cm; do [[ $w == tests/*.sh || $w == */tests/*.sh ]] && [ -f "$H/tests/${w##*/}" ] && grep -q 'python3' "$H/tests/${w##*/}" && { NEEDPY[$n]=1; break; }; done
+  done
+fi
 declare -A PNAME PGPU; RUN=0; GBUSY=0; SOLO=0; DONE=0; TOT=${#QUEUE[@]}; T0=$(date +%s)
 finish() {
   local p=$1 n=${PNAME[$1]} r; r=$(cat "$OUT/res/$n" 2> /dev/null || echo "FAIL ? 0 0 0 0 - 1")
@@ -375,6 +398,8 @@ while [ ${#QUEUE[@]} -gt 0 ] || [ $RUN -gt 0 ]; do
   if [ $SOLO = 0 ] && [ $RUN -lt $J ]; then
     for i in "${!QUEUE[@]}"; do
       n=${QUEUE[$i]}
+      if [ -n "${NEEDPY[$n]+x}" ]; then echo "SKIP 0 0 0 0 0 - 0" > "$OUT/res/$n"; echo "SKIP: python3 missing (not run)" > "$OUT/logs/$n.log"
+        unset "QUEUE[$i]"; QUEUE=("${QUEUE[@]}"); DONE=$((DONE + 1)); printf '[%3d/%d] %-7s (%s)  %s\n' $DONE $TOT SKIP "python3 missing" "$n"; started=1; break; fi
       if isgpu "$n"; then
         nr=; [ $NG = 0 ] && nr="NOGPU no GPU (-g none / no nvidia-smi)"
         [ $NG = 1 ] && hastag "$n" gpu2 && ! hastag "$n" l2 && nr="NEED2 a gpu2 test without the l2 tag, one GPU here"

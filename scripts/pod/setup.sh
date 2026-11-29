@@ -50,8 +50,13 @@ ncpu_cg() {   # floor(cpu.max quota / period), capped by the affinity count
       local c=$(( q / per )); [ $c -lt 1 ] && c=1; { [ -z "$best" ] || [ $c -lt $best ]; } && best=$c; }
     [ -z "$p" ] && break; p=${p%/*}
   done
+  local d; for d in cpu cpu,cpuacct cpuacct,cpu; do   # (cgroup v1: cfs_quota_us / cfs_period_us, -1 = none; a 5090 pod 11-29: 15.3 CPUs, nproc 128)
+    [ -r /sys/fs/cgroup/$d/cpu.cfs_quota_us ] && q=$(cat /sys/fs/cgroup/$d/cpu.cfs_quota_us) && per=$(cat /sys/fs/cgroup/$d/cpu.cfs_period_us 2> /dev/null) &&
+      [ "${q:-0}" -gt 0 ] && [ "${per:-0}" -gt 0 ] && { local c=$(( q / per )); [ $c -lt 1 ] && c=1; { [ -z "$best" ] || [ $c -lt $best ]; } && best=$c; }
+  done
   [ -n "$best" ] && [ $best -lt $n ] && n=$best; echo $n; }
 NCPU=$(ncpu_cg); MEMMAX=$(cg_min memory.max)
+[ -z "$MEMMAX" ] && [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && v=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes) && [ "$v" -lt 1152921504606846976 ] && MEMMAX=$v   # (v1; "unlimited" is ~2^63)
 MEMGB=$(( ${MEMMAX:-$(awk '/MemTotal/ {print $2 * 1024}' /proc/meminfo)} >> 30 ))
 {
   echo "date $(date -u '+%F %T')Z host $(hostname)"
