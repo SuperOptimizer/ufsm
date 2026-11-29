@@ -6,6 +6,33 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Embedding pilot E24 / E96, setup: mesh codes for dino-train, the pod kit, try9cool's ERF (2026-11-29, branch emb-20261129, dinovol)
+
+User (via lead): our own D-16 embedding net at the scan's input resolution, GT SupCon on 1667 sheet identity (same wrap +, adjacent wrap
+within the pair radius = hard -, variance floor), arms E96 (9.6 um in / out), E24 (2.4 um), E24p (E24 pooled 4x); scored on the 11-24 triplets
+against dinovol and try9; gate: E24 beats both in the 0-50 and 50-100 um bins outside the bootstrap CI. Whole-window receptive field
+(bottleneck attention over every token, --gn-ema 1), accepted by corner / centre >= 25 % both ways with GN frozen. Runs on a pod.
+
+- **Labels on the pod.** dino-train sources take `"codes": {"meshes": {"dir", "value", "map", "level", "grid"}, "scale"}`: the codes are
+  stamped on read from q-assigned meshes (meshcodes.c, the trainer's path), no raster stored. test_codes_onfly: three dino-train steps on the
+  mesh codes give the same loss lines as on the stored raster. The pod builds the q.tif sets itself (pod/gt1667.sh: the 20 published 2.4 um
+  1667 surfaces from the open-data bucket, wind-seed of the merged w011 surface, raster at 4.798, wind-assign of the other 19): validated on
+  the desk: A's q.tif byte-identical to gt/PHerc1667-wind-20261016 (46 s at 6 threads); B 19 / 19 byte-identical when assigned onto the
+  desk's 10-16 codesA, and onto a fresh raster (what a pod has; raster 5.9 min, assign 4.8 min) the same K, verdict (all "duplicate") and
+  resid per surface, matched counts within 0.1 %, q.tif not byte-identical. The 10-16 codes raster
+  itself is half a voxel off today's stamp (codes-onfly on 3 windows of 512^3 at 4.8 um: ~50 % of the coded voxels shifted by one, 0 value
+  conflicts), irrelevant at a 230 um pair radius.
+- **Bug found:** dino-train wrote no checkpoint since 9931b7ba (11-14): its header extra was a bare key list, which unet_save now refuses
+  ("not a JSON object"). Fixed (braces); test_codes_onfly checks the checkpoint.
+- dino-pfeats: `--mem lean` and the head per z slab by default (a P 1024 window's full logits would be ~34 GB); byte-identical features to
+  the old path on the fixture.
+- **try9cool's ERF** (UFSM_ERF, GN frozen, P 640 = 160^3 cells, desk card 1): centre perturbed -> corners 0.074 of the centre (min 0.057);
+  corner perturbed -> centre 0.070, far corner 0.030; r50 61 / r90 75 cells. It FAILS the 25 % bar: try9 does not see its whole window.
+- Arms (pod): E24 P 1024 (7 levels, widths 16,16,16,32,64,128,192), E96 P 256 (5 levels, 16,32,64,128,192): the same 2.46 mm window, the
+  same 16^3 bottleneck tokens (154 um) with 4 rope attention blocks, the same widths from 9.6 um up, hard-r 230 um, 2048 GT points per
+  window, the 64 densest 1024^3 4.8 um boxes outside holdouts-J1 (qA weight 1, qB 0.5). Fallback P 896 / 224 or 768 / 192 if the plan
+  does not fit 85 % of the card. E24 for a wall budget, E96 for the same steps. Results below when the pod has run.
+
 ## spiral-diffeo: the winding as an ideal spiral pulled back through a radial diffeomorphism; REJECTED as a refinement, kept opt-in (2026-11-27, branch diffeo-20261127, diffeo)
 
 Idea (lead / user): a smooth invertible map of each box onto an ideal spiral cannot create, merge or split sheets, so it should reject
