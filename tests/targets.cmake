@@ -55,6 +55,7 @@ ufsm_exe(store_bench src/storebench.c OBJS store zarr3 json LIBS LDLIBS DEFS STO
 ufsm_exe(surface_dedup tools/surface_dedup.c OBJS tiff LIBS m z)
 ufsm_exe(test_afv SUITE tests/test_afv.c OBJS afv json LIBS LDLIBS)
 ufsm_exe(test_atlas SUITE tests/test_atlas.c OBJS atlas parquet zarr3 z3w store json optcheck imgops jpegpar tiffw tiff LIBS LDLIBS m)
+ufsm_exe(test_annotimport SUITE tests/test_annotimport.c OBJS annotimport fit fit_emb embz fit_ct l1pot coreline afv ctcal json zarr3 store z3w NN LP LIBS LDLIBS CUDA m)
 ufsm_exe(test_annot SUITE tests/test_annot.c OBJS annot z3w zarr3 store json tfx imgops jpegpar tiffw tiff surfcomp LIBS LDLIBS)
 ufsm_exe(test_attn SUITE tests/test_attn.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_xnet_oom SUITE tests/test_xnet_oom.c OBJS NN LP LIBS LDLIBS CUDA)
@@ -83,7 +84,7 @@ ufsm_exe(test_cond SUITE tests/test_cond.c OBJS scannorm edt band sheet ct_augme
          store zarr3 sources band_onfly fuse fiberraster afv regmap srpair zarr2 tiff z3w hf zipr view reg sample_emb sample_cond embz LIBS LDLIBS)
 ufsm_exe(test_umbfind SUITE tests/test_umbfind.c OBJS umbfind optcheck json zarr3 store LIBS LDLIBS m)
 ufsm_exe(test_coreline SUITE tests/test_coreline.c OBJS coreline z3w fit fit_emb embz fit_ct l1pot json zarr3 store NN LP LIBS LDLIBS CUDA)
-ufsm_exe(test_countfield SUITE tests/test_countfield.c OBJS countfield afv ctcal fit fit_emb embz fit_ct l1pot coreline json zarr3 store z3w NN
+ufsm_exe(test_countfield SUITE tests/test_countfield.c OBJS countfield annotimport afv ctcal fit fit_emb embz fit_ct l1pot coreline json zarr3 store z3w NN
          LP LIBS LDLIBS CUDA)
 ufsm_exe(test_cover SUITE tests/test_cover.c OBJS cover json LIBS crypto m)
 ufsm_exe(test_crush SUITE tests/test_crush.c OBJS scannorm edt band sheet ct_augment scan_augment spatial_augment crush scrollaug cover json
@@ -96,6 +97,7 @@ ufsm_exe(test_dino_pts SUITE tests/test_dino_pts.c LIBS LDLIBS)
 ufsm_exe(test_dinor SUITE tests/test_dinor.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_distill SUITE tests/test_distill.c OBJS sample_emb embz z3w spatial_augment json NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_edt SUITE tests/test_edt.c OBJS edt LIBS pthread m)
+ufsm_exe(test_wrap_spacing SUITE tests/test_wrap_spacing.c OBJS wrapspacing optcheck LIBS m)
 ufsm_exe(test_eval SUITE tests/test_eval.c OBJS scannorm edt band sheet ct_augment scan_augment spatial_augment crush scrollaug cover json
          store zarr3 sources band_onfly fuse fiberraster afv regmap srpair zarr2 tiff z3w hf zipr view reg sample_emb sample_cond embz LIBS LDLIBS)
 ufsm_exe(test_faces SUITE tests/test_faces.c OBJS faces LIBS LDLIBS)
@@ -352,7 +354,7 @@ ufsm_exe(test_tile_list SUITE tests/test_tile_list.c OBJS CORE NN LP LIBS LDLIBS
 ufsm_exe(test_ink_blend_block SUITE tests/test_ink_blend_block.c OBJS CORE NN LP LIBS LDLIBS CUDA m)
 ufsm_exe(test_ink_proto SUITE tests/test_ink_proto.c OBJS CORE NN LP LIBS LDLIBS CUDA m)
 ufsm_exe(test_chunk_map SUITE tests/test_chunk_map.c OBJS z3w zarr3 store json LIBS LDLIBS)
-ufsm_exe(test_wrapxsec SUITE tests/test_wrapxsec.c OBJS wrapxsec optcheck z3w zarr3 store json tfx imgops jpegpar tiffw tiff surfcomp LIBS LDLIBS m)
+ufsm_exe(test_wrapxsec SUITE tests/test_wrapxsec.c OBJS wrapxsec umbfind optcheck z3w zarr3 store json tfx imgops jpegpar tiffw tiff surfcomp LIBS LDLIBS m)
 ufsm_exe(test_wraprays SUITE tests/test_wraprays.c OBJS CORE NN LP LIBS LDLIBS CUDA m)
 ufsm_exe(test_unet SUITE tests/test_unet.c OBJS unet NN LP LIBS m CUDA)
 ufsm_exe(test_unwrap2_ink SUITE tests/test_unwrap2_ink.c OBJS unet json zarr3 store z3w NN LP LIBS LDLIBS CUDA DEPS ufsm make_wind_fixture)

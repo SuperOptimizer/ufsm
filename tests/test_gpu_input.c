@@ -4,7 +4,8 @@
    corners, fp16 / bf16 batches, MX-fp8 / MX-fp4 inputs, two samples per batch with different records.
    Also the scroll-axis record (sample_axis_record, the attention stage's unet_set_attn_axis input): the in-plane direction from its
    axis centre to every window voxel equals write_x's radial channels (fp16), for every symmetry, cubes and slabs.
-   Also --aux-input's fifth channel from coarse boxes (aux_check: nn_input_rad_aux against sample_aux_byte). */
+   Also --aux-input's fifth channel from coarse boxes (aux_check: nn_input_rad_aux against sample_aux_byte), and its latent-net block
+   (auxlat_check: nn_auxlat_mx against predict's nn_auxlat_h16). */
 #include "nn.h"
 #include "sample.h"
 #include <stdio.h>
@@ -146,6 +147,49 @@ static int cond_check(const uint16_t *h4, const void *d_h1, const void *d_rec, i
     return bad;
 }
 
+/* train / predict --aux-input on a latent net (2026-11-28, unet_cfg.aux_lat): block 1 of a 64-channel latent input from the aux plane. The
+   trainer's chain (nn_input_latc + nn_auxlat_mx from an f 1 box at an integer offset, read at the symmetry's source-frame positions) against
+   predict's (nn_lat_input_x + nn_auxlat_h16 from the window's bytes, nn_h16_to_mx), byte for byte; the 16-bit block-1 values against a host
+   projection (fp32, another contraction: 2e-3 relative); a box with on 0 equals predict on a zero window (byte 0 = value -1 in both) */
+static int auxlat_check(const uint16_t *h4, const void *d_h1, const void *d_rec, int pm[3], int fp[3], int D, int P, int bits, int on) {
+    const int C = 29, d = D / 4, p = P / 4, nc = sample_aux_nc(P, 1); const size_t S = (size_t)D * P * P, cv = (size_t)d * p * p;
+    static float bas[29 * 64], gain[29]; static uint64_t rs = 0x5a5a1234deadbeefull;
+    for (int c = 0; c < C; c++) { gain[c] = c ? 0.5f + 0.25f * (c % 9) : 0.125f; for (int k = 0; k < 64; k++) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; bas[c * 64 + k] = c ? (float)((rs >> 40) * (1.0 / 16777216.0) - 0.5) * 0.3f : 0.125f; } }
+    const size_t ab = sample_aux_bytes(1, nc); uint8_t *auxc = calloc(ab, 1), *a8 = malloc(S);
+    nn_aux_hdr h; memset(&h, 0, sizeof h); h.nc = nc; h.on = on; h.inv_f = 1.f; h.off = 32;
+    for (int k = 0; k < 3; k++) h.o[k] = 1.f;
+    memcpy(auxc, &h, sizeof h);
+    for (size_t k = 0; k < (size_t)nc * nc * nc; k++) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; auxc[32 + k] = (uint8_t)(rs >> 56); }
+    const int nd[3] = {D, P, P};
+    for (int iz = 0; iz < D; iz++) for (int iy = 0; iy < P; iy++) for (int ix = 0; ix < P; ix++) {
+        const int io[3] = {iz, iy, ix}; int sv[3]; for (int q = 0; q < 3; q++) sv[pm[q]] = fp[q] ? nd[q] - 1 - io[q] : io[q];
+        const float u[3] = {(float)sv[0], (float)sv[1], (float)sv[2]};
+        a8[((size_t)iz * P + iy) * P + ix] = (uint8_t)sample_aux_byte(auxc, 0, u);
+    }
+    float *d_bas = nn_malloc(sizeof bas), *d_gain = nn_malloc(sizeof gain); nn_h2d(d_bas, bas, sizeof bas); nn_h2d(d_gain, gain, sizeof gain);
+    const shape5 cs = {1, 64, d, p, p}; const size_t mb = nn_mx_bytes(cs, bits), nb = (size_t)64 * cv * 2;
+    void *d_h4 = nn_malloc(4 * S * 2), *d_x = nn_malloc(nb), *d_a = nn_malloc(mb), *d_b = nn_malloc(mb), *d_aux = nn_malloc(ab), *d_a8 = nn_malloc(S);
+    nn_set_storage(d_a, mb, bits); nn_set_storage(d_b, mb, bits);
+    nn_h2d(d_h4, h4, 4 * S * 2); nn_h2d(d_aux, auxc, ab); nn_h2d(d_a8, a8, S);
+    nn_lat_input_x(d_h4, d, p, p, d_bas, d_gain, C, 0.25f, d_x); nn_auxlat_h16(d_x, cs, d_a8, d_bas, d_gain, C); nn_h16_to_mx(d_x, cs, d_a);
+    nn_input_latc(d_h1, cs, d_rec, d_bas, d_gain, C, 0.25f, d_b); nn_auxlat_mx(d_h1, cs, d_rec, d_aux, d_bas, d_gain, C, d_b);
+    uint8_t *a = malloc(mb), *b = malloc(mb); nn_d2h(a, d_a, mb); nn_d2h(b, d_b, mb);
+    int bad = memcmp(a, b, mb) != 0;
+    if (bad) { size_t k = 0; while (k < mb && a[k] == b[k]) k++; fprintf(stderr, "aux block: first byte %zu of %zu (%02x vs %02x)\n", k, mb, a[k], b[k]); }
+    uint16_t *xh = malloc(nb); nn_d2h(xh, d_x, nb); size_t off = 0, nz = 0;
+    for (int c = 0; c < 32; c++) for (size_t v = 0; v < cv; v++) {
+        const int z = (int)(v / ((size_t)p * p)), y = (int)(v / p % p), x = (int)(v % p);
+        float sv = 0.f;
+        if (c < C) { for (int k = 0; k < 64; k++) sv += bas[c * 64 + k] * (a8[((size_t)(4 * z + (k >> 4)) * P + 4 * y + (k >> 2 & 3)) * P + 4 * x + (k & 3)] / 127.5f - 1.f); sv *= gain[c]; }
+        const float g = h2f(xh[(size_t)(32 + c) * cv + v]);
+        if (fabsf(g - sv) > 2e-3f * (1.f + fabsf(sv))) off++;
+        nz += g != 0.f;
+    }
+    if (off || !nz) bad |= 2;
+    free(a); free(b); free(xh); free(auxc); free(a8); nn_free(d_bas); nn_free(d_gain); nn_free(d_h4); nn_free(d_x); nn_free(d_a); nn_free(d_b); nn_free(d_aux); nn_free(d_a8);
+    return bad;
+}
+
 /* --aux-input with --gpu-input (2026-11-25, nn_input_rad_aux): the fifth channel from per-sample coarse boxes (random f 1 / 2 / 4, box
    position, bytes; sample 0 with on = 0 every other call) against the host chain: write_x's 4 channels + sample_aux_byte at each voxel's
    source-frame position (the symmetry), byte / 127.5 - 1 in fp16, through nn_h16_to_mx */
@@ -240,6 +284,10 @@ int main(void) {
                         if (xfmt == 1 && N == 1 && (sym % 7) == 0) for (int lc = 13; lc <= 29; lc += 16) {
                             const int e = latc_check(h4, d_h1, d_rec, D, P, bits, lc, lc == 13 ? 0.f : 0.25f); cases++;
                             if (e) { if (fails < 5) fprintf(stderr, "FAIL: learned cell channels (C %d MX-fp%d shape %d sym %d axis %d): %s%s\n", lc, bits, shape, sym, ax, e & 1 ? "trainer / predict kernels differ " : "", e & 2 ? "host reference differs" : ""); fails++; }
+                        }
+                        if (xfmt == 1 && N == 1 && shape == 0 && (sym % 7) == 0) {   /* (cubes: the aux boxes are cubes) */
+                            const int e = auxlat_check(h4, d_h1, d_rec, pmn[0], fpn[0], D, P, bits, (sym / 7 + ax) % 3 != 2); cases++;
+                            if (e) { if (fails < 5) fprintf(stderr, "FAIL: aux block (MX-fp%d sym %d axis %d):%s%s\n", bits, sym, ax, e & 1 ? " trainer / predict chains differ" : "", e & 2 ? " host reference differs" : ""); fails++; }
                         }
                         if (xfmt == 1 && N == 1 && (sym % 7) == 0) {
                             const int e = cond_check(h4, d_h1, d_rec, D, P, bits); cases++;

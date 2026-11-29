@@ -260,6 +260,13 @@ void nn_input_latc(const void *ct16, shape5 xs, const void *rec, const float *ba
    cd [n][K][gd][gh][gw] (v / 127; coarse cells of 2^3 latent cells, trilinear x2, fp16-rounded; cd nullptr: zeros). nn_cond_mx into the MX
    input (after nn_input_latc wrote block 0), nn_cond_h16 into a 16-bit [n][64][d][h][w] window (predict: then nn_h16_to_mx gives the same bits) */
 void nn_cond_mx(void *y, shape5 xs, const void *cd, int K, int gd, int gh, int gw);
+/* train / predict --aux-input on a latent net (unet_cfg.aux_lat, 2026-11-28): channels 32 .. 63 of a 64-channel latent input (xs: the cell
+   grid) from the aux plane: per cell its 64 values (byte / 127.5 - 1, fp16) on the cell transform's C rows times gain, channels C .. 31 zero.
+   nn_auxlat_mx (training, after nn_input_latc): the bytes from the --gpu-input aux boxes (nn_aux_hdr) at the CT's warped source positions
+   (rec: the radial records; aux nullptr: the block 0); nn_auxlat_h16 (predict): from a8 [n][4d][4h][4w] bytes into a 16-bit window (the
+   same bits through nn_h16_to_mx) */
+void nn_auxlat_mx(const void *ct16, shape5 xs, const void *rec, const void *aux, const float *bas, const float *gain, int C, void *y);
+void nn_auxlat_h16(void *y, shape5 xs, const void *a8, const float *bas, const float *gain, int C);
 void nn_cond_h16(void *y, shape5 xs, const void *cd, int K, int gd, int gh, int gw);
 /* train --lat-direct-p: rows of window n's cells [cz0, cz0 + ncz) of nn_input_latc's input with the C coefficient channels from stored latvol
    cells (int8 [ncz][h][w][stride], nn_latvol_decode's layout, raw-domain step step_raw) z-scored with the window's mean / isd (predict's
@@ -338,6 +345,14 @@ void nn_lat_place_rv(const void *lg, int lh16, int d, int h, int w, const uint8_
    before on the same stream) with the jitter into ct16. Device scratch: nn_aug_device_bytes(P) (one P^3 byte staging buffer). */
 void nn_aug_ct(const uint8_t *ct8_h, const void *rec_h, const void *rad_d, int P, void *ct16, int on_copy_stream);
 size_t nn_aug_device_bytes(int P);
+/* train UFSM_LAT_XSLAB: with a keep set (per thread; nullptr: off), every nn_aug_ct also copies the window's scanned source bytes (ct: P^3
+   device bytes), its record (rec: nn_aug_keep_rec_bytes) and z-score (scal: 4 floats) there, on its stream; nn_aug_rewrite then writes the
+   CT channel's planes [z0, z0 + nz) again into ct16 (a buffer of those nz planes) on the compute stream: the same bytes as nn_aug_ct's
+   (rad_d: the window's record, still on the device). One GPU, whole windows */
+typedef struct nn_aug_keep { void *ct, *rec; float *scal; const float *ntab; int P; } nn_aug_keep;
+size_t nn_aug_keep_rec_bytes(void);
+void nn_aug_keep_set(nn_aug_keep *k);
+void nn_aug_rewrite(const nn_aug_keep *k, const void *rad_d, int z0, int nz, void *ct16);
 void nn_aug_set_fourier(const void *four_h);   /* the calling thread's next nn_aug_ct(_z) windows' SA_FOURIER record (scan_augment.h scan_four; nullptr: none) */
 void nn_aug_fourier_reserve(int P, int K);   /* SA_FOURIER on (band half-size K at P): nn_aug_device_bytes includes its buffers (0: off) */
 /* split windows (one window's z halves on two GPUs): the collectives nn_aug_ct_z calls, both ranks at the same points (the shared plan

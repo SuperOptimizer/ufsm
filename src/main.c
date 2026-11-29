@@ -77,6 +77,8 @@ int cmd_sheet_score(int argc, char **argv);   /* src/sheetscore.c */
 int cmd_phase_coh(int argc, char **argv);   /* src/phasecoh.c */
 int cmd_patch_solve(int argc, char **argv);   /* src/patchsolve.c */
 int cmd_fill_oracle(int argc, char **argv);   /* src/filloracle.c */
+int cmd_annot_import(int argc, char **argv);   /* src/annotimport.c */
+int cmd_annot_check(int argc, char **argv);   /* src/countfield.c */
 int cmd_trace_prep(int argc, char **argv);    /* src/tracebox.c */
 int cmd_patch_score(int argc, char **argv);   /* src/tracebox.c */
 int cmd_sheet_trace(int argc, char **argv);   /* src/sheettrace.c */
@@ -174,7 +176,7 @@ static int usage(void) {
         "  ufsm latvol  <basis.lcb> <root> <ct-group> <out-group> --levels L,.. [--c 29 --step 0.25 --gpu 0]   a CT group as latent cells: a drop-in CT source (latvol-check: against its source)\n"
         "  ufsm info    <root> <array-or-group-key> [--cache DIR]\n"
         "  ufsm read    <root> <array-key> z y x nz ny nx <out.raw> [--cache DIR] [--threads N]\n"
-        "  ufsm slice   <root> <array-key> z <out.pgm> [--cache DIR] [--threads N]     (whole z slice)\n"
+        "  ufsm slice   <root> <array-key> z <out.pgm|.png|.jpg> [--crop Y0,X0,NY,NX] [--cache DIR] [--threads N]   (a z slice, whole or one window)\n"
         "  ufsm regions <root> <regions-dir-key>                 -> JSON list of region origins\n"
         "  ufsm mirror  <root> <array-key> <out-dir> [--threads 4] [--mbps 0] [--link-from DIR] [--verify N]  local copy of one array's shard files\n"
         "  ufsm scanprep <root> <group-key> --level L --out PREFIX [...]   per-scan object mask + CT statistics (src/scanprep.h)\n"
@@ -218,7 +220,7 @@ static int usage(void) {
         "  ufsm fit <fields-dir> [--slab Z] [--out MODEL] [--winding ZARR] [--codes ROOT KEY]   winding fitter (src/fit.h)\n"
         "  ufsm convert-unwrap2 <unwrap.ckpt> <out.ckpt>   a task unwrap checkpoint as task unwrap2 (heads 2-10 -> 0-8, winding mod 4 fresh; no training step)\n"
         "  ufsm repack <in-array-dir> <out-array-dir> <shard> [--threads N]   lossless re-sharding of a z3w uint8 zarr (copies the compressed chunks)\n"
-        "  ufsm z3-put <array-dir> <in.raw> --shape Z,Y,X --z0 Z0 --nz NZ [--shard 128] [--q 2]   raw uint8 planes -> whole shards of a volcomp array\n"
+        "  ufsm z3-put <array-dir> <in.raw> --shape Z,Y,X (--z0 Z0 --nz NZ | --box Z0,Y0,X0,NZ,NY,NX) [--shard 128] [--q 2]   raw uint8 planes (or one box) -> whole shards of a volcomp array\n"
         "  ufsm labcomp-pack IN_ARRAY_DIR OUT_ARRAY_DIR [--kind codes] [--threads N]   a label array re-encoded with the labcomp codec (exact, verified)\n"
         "  ufsm fields-pack IN OUT [--q-phase Q] [--q Q] [--ang A] [--conf C] [--mask-w 1] [--shard 512]   re-encode a fit-field store smaller (readers unchanged)\n"
         "  ufsm ink-gate OUT --ink R K --ink-um U --phase R K --phase-um U [--ignore R K] [--lo 0 --hi 125]   pseudo ink (prob254) restricted to a phase band (recto)\n"
@@ -238,7 +240,7 @@ static int usage(void) {
         "  ufsm tifxyz-sfc <src-dir> <dst-dir> [--error 0.25] [--every K]   tifxyz wraps -> surface-compressor .sfc (readers take .sfc wraps directly)\n"
         "  ufsm sheet-cut <wraps-dir> <out-dir> [--tol 0.3] [--min-cm2 0.25] [--max 8]   square flat sheets: largest isometric rectangles of each wrap\n"
         "  ufsm ct-shell-list ROOT KEY OUT --level L --box B   the CT shell list of a predict box (latvol --exact 1, predict --ct-shell)\n"
-        "  ufsm ink-ext --model v8in|hecate24|hecate96|reader3|ink9um --weights W --surface TIFXYZ --ct ROOT KEY --out DIR   external ink networks on a surface\n"
+        "  ufsm ink-ext --model v8in|hecate24|hecate96|reader3|reader4|ink9um|.. --weights W --surface TIFXYZ --ct ROOT KEY --out DIR   external ink networks on a surface\n"
         "  ufsm ink-ensemble <out.tif> --ink [W:]INK.tif ..   per-model percentile-stretched weighted mean of ink renders\n"
         "  ufsm ink-splat <out-group> --surface TIFXYZ --labels L [--mask M] --ct ROOT KEY --ct-um U --iso I [--band -4,4] ..   published 2D ink labels -> sparse 3D label zarr\n"
         "  ufsm ink-audit SEGS.json --ct ROOT KEY --ct-um U [--pred ROOT KEY] [--holdouts H]   onfly ink labels per split: positives, face offsets, band CT, AUC per band shift\n"
@@ -305,6 +307,7 @@ static int usage(void) {
         "  ufsm atlas-audit INDEX.tsv --ref DIR [--scroll S] [--out T.tsv]   ATLAS patches vs reference sheets (GT q meshes / our wraps): distance, sheet switches\n"
         "  ufsm surf-near <query-tifxyz> <wraps-dir> [--radius 40] [--out PREFIX] [--matched DIR]   a foreign surface vs our wraps: plane distance, wraps followed\n"
         "  ufsm wrap-w <fit-model-dir> <tifxyz>... [--zr z0,z1]   a fit model's winding W on wrap meshes (level-set check: W = k flat on the model's own wraps)\n"
+        "  ufsm model-slice <out.jpg> <model-or-set> --ct ROOT KEY --z Z [--crop y,x,h,w] [--mask FIELDS] [--mark Y,X]   a model's W bands over one CT slice\n"
         "  ufsm unroll-qa --fields DIR --model SET [--ct ROOT KEY] [--fibres F.fib] [--box ..]... [--out DIR] [--strict]   label-free sheet-identity gates (phase confidence, phase-unwrap witness, wind4, fibres)\n"
         "  ufsm surf-snap <wraps-in> <wraps-out> --volume ROOT KEY --vol-um U   tifxyz vertices onto the nearest papyrus ridge\n"
         "  ufsm wrap-snap <wraps-in> <wraps-out> --axis F --axis-um U0 --ct ROOT KEY --ct-um U   .sfc wraps moved along their rays onto the sheets (smooth, order-kept)\n"
@@ -316,6 +319,8 @@ static int usage(void) {
         "  ufsm sheet-trace --prob P --box Z0,Y0,X0,NZ,NY,NX --axis A --out DIR [--tol 2] [--step 2]   fast sheet patch tracer: radial peaks linked as height fields r(theta, z)\n"
         "  ufsm patch-score --paths DIR --gt G --box Z0,Y0,X0,NZ,NY,NX --axis A [--sgn S]   traced patches vs GT codes: sheet recall, precision, purity\n"
         "  ufsm patch-solve --paths DIR --prob P --box Z0,Y0,X0,NZ,NY,NX --axis A [--gt G] ..   global turn numbers of traced sheet patches (ray gap votes, exact L1)\n"
+        "  ufsm annot-import DB_DIR SCROLL FIELDS OUT [--pins 1 --dir D] ..   winding-annotator marks -> count-field --anchor-pairs / --axis-fix files\n"
+        "  ufsm annot-check PAIRS.f32 MODEL [BASE]   a count-field model vs the annotator's pairs (residuals; with BASE: the move by z from the marks)\n"
         "  ufsm fill-oracle --fields DIR --model M --codes ROOT KEY --out DIR [--mode fill|shape|ref|..] [--mask gt|mf]   count-constrained fill of merged spans (oracles; wind-score OUT)\n"
         "  ufsm phase-coh <phase-root> <key> <ct-root> <ct-key> <out> --weight T0,T1 [--cell 32]   CT-coherence phase weight of a rendered stored phase (re-gate)\n"
         "  ufsm sheet-score <ours-root> <ours-key> <gt-root> <gt-key> [--tol 1] [--prec-r 8] [--cell 64] [--box ..]   sheet recall / precision / local + global turn consistency of winding code rasters\n"
@@ -361,6 +366,7 @@ static int usage(void) {
         "  ufsm fiber-export <afv> <fields-dir> <out.fib> --tr T.json    fibre polylines in a fit box's coordinates for fit --fibers\n"
         "  ufsm fiber-regscore <afv> (--map reg.json | --tr T.json) --pred ROOT KEY   a scan-to-scan map scored by fibre presence along mapped fibres (per-region residual shifts)\n"
         "  ufsm fit-phase-box <fit-set> z y x nz ny nx <out.raw> [--level L] [--step 2]   a fit set's winding phase over a CT box (uint8 band phase; fibre judge)\n"
+        "  ufsm wrap-spacing <intervals.tsv> [--win 3] [--out OUT.tsv]   layer-spacing jumps along each wrap (wrap-check --intervals) vs the GT: AUCs\n"
         "  ufsm wrap-dump <wraps-dir> <out.f32> --z z0,z1 [--yx y0,y1,x0,x1] [--every 2]   wrap vertices of a slab as float32 (z, y, x, id, column / width) records\n"
         "  ufsm fiber-match OURS.fib REF.afv|.fib --box Z,Y,X,NZ,NY,NX [--map reg.json]   our fibres vs a reference: lengths, recall, precision, how far one line follows one fibre\n"
         "  ufsm fiber-judge <fibres.afv|.fib> (--wraps DIR | --phase ROOT KEY | --set FITSET) --um U --slab Z0,NZ [--out rows.tsv]   do fibres stay in one sheet of our winding? (label-free judge)\n"
@@ -5002,6 +5008,7 @@ int cmd_wrap_xsec(int argc, char **argv);   /* src/wrapxsec.c */
 int cmd_wrap_align(int argc, char **argv);   /* src/wrapxsec.c */
 int cmd_wrap_rays(int argc, char **argv);    /* src/wraprays.c */
 int cmd_wrap_w(int argc, char **argv);       /* src/wraprays.c */
+int cmd_model_slice(int argc, char **argv);  /* src/modelslice.c */
 int cmd_surf_near(int argc, char **argv);    /* src/surfnear.c */
 int cmd_atlas_import(int argc, char **argv); /* src/atlas.c */
 int cmd_atlas_audit(int argc, char **argv);  /* src/atlas.c */
@@ -5030,6 +5037,7 @@ int cmd_fiber_export(int argc, char **argv);   /* src/fibercheck.c */
 int cmd_fiber_regscore(int argc, char **argv);   /* src/fibregscore.c */
 int cmd_fit_phase_box(int argc, char **argv);  /* src/fitphase.c */
 int cmd_wrap_dump(int argc, char **argv);      /* src/wrapdump.c */
+int cmd_wrap_spacing(int argc, char **argv);   /* src/wrapspacing.c */
 int cmd_fiber_judge(int argc, char **argv);    /* src/fiberjudge.c */
 int cmd_fiber_trace(int argc, char **argv);    /* src/fibertrace.c */
 int cmd_fiber_raster(int argc, char **argv);   /* src/fiberraster.c */
@@ -5099,6 +5107,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "wrap-align")) return cmd_wrap_align(argc, argv);
     if (!strcmp(cmd, "wrap-rays")) return cmd_wrap_rays(argc, argv);
     if (!strcmp(cmd, "wrap-w")) return cmd_wrap_w(argc, argv);
+    if (!strcmp(cmd, "model-slice")) return cmd_model_slice(argc, argv);
     if (!strcmp(cmd, "surf-near")) return cmd_surf_near(argc, argv);
     if (!strcmp(cmd, "atlas-import")) return cmd_atlas_import(argc, argv);
     if (!strcmp(cmd, "atlas-audit")) return cmd_atlas_audit(argc, argv);
@@ -5130,6 +5139,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "fiber-regscore")) return cmd_fiber_regscore(argc, argv);
     if (!strcmp(cmd, "fit-phase-box")) return cmd_fit_phase_box(argc, argv);
     if (!strcmp(cmd, "wrap-dump")) return cmd_wrap_dump(argc, argv);
+    if (!strcmp(cmd, "wrap-spacing")) return cmd_wrap_spacing(argc, argv);
     if (!strcmp(cmd, "fiber-judge")) return cmd_fiber_judge(argc, argv);
     if (!strcmp(cmd, "fiber-match")) { int cmd_fiber_match(int, char **); return cmd_fiber_match(argc, argv); }   /* our fibres vs a reference set: lens, recall, precision, runs (src/fibermatch.c) */
     if (!strcmp(cmd, "fiber-trace")) return cmd_fiber_trace(argc, argv);
@@ -5274,6 +5284,8 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "phase-coh")) return cmd_phase_coh(argc, argv);
     if (!strcmp(cmd, "patch-solve")) return cmd_patch_solve(argc, argv);
     if (!strcmp(cmd, "fill-oracle")) return cmd_fill_oracle(argc, argv);
+    if (!strcmp(cmd, "annot-import")) return cmd_annot_import(argc, argv);
+    if (!strcmp(cmd, "annot-check")) return cmd_annot_check(argc, argv);
     if (!strcmp(cmd, "trace-prep")) return cmd_trace_prep(argc, argv);
     if (!strcmp(cmd, "patch-score")) return cmd_patch_score(argc, argv);
     if (!strcmp(cmd, "sheet-trace")) return cmd_sheet_trace(argc, argv);
@@ -5359,6 +5371,19 @@ static int ufsm_main(int argc, char **argv) {
             o[0] = atoll(argv[4]); o[1] = o[2] = 0;
             n[0] = 1; n[1] = m->shape[1]; n[2] = m->shape[2];
             out = argv[5];
+            /* --crop Y0,X0,NY,NX: one window of the slice (the annotation tool's 512^2 tiles, lead 11-28) */
+            const char *cr = opt(argc, argv, "--crop", "");
+            if (*cr) {
+                long long c[4];
+                if (sscanf(cr, "%lld,%lld,%lld,%lld", &c[0], &c[1], &c[2], &c[3]) != 4 || c[0] < 0 || c[1] < 0 || c[2] < 1 || c[3] < 1 ||
+                    c[0] + c[2] > m->shape[1] || c[1] + c[3] > m->shape[2]) {
+                    fprintf(stderr, "slice: --crop Y0,X0,NY,NX must lie inside the %lld x %lld slice\n", (long long)m->shape[1],
+                            (long long)m->shape[2]);
+                    z3_close(z); return 2;
+                }
+                o[1] = c[0]; o[2] = c[1]; n[1] = c[2]; n[2] = c[3];
+            }
+            if (m->esize != 1) { fprintf(stderr, "slice: 8-bit arrays only (esize %d)\n", m->esize); z3_close(z); return 2; }
         }
         size_t nv = (size_t)n[0] * n[1] * n[2]; const int es = m->esize, dt_ = m->dtype;
         uint8_t *buf = malloc(nv * es);
@@ -5381,7 +5406,19 @@ static int ufsm_main(int argc, char **argv) {
         }
         fprintf(stderr, "read %zu voxels in %.2fs (%.1f Mvox/s), nonzero %.1f%%, mean %.2f\n", nv, dt, nv / dt / 1e6,
                 100.0 * nz / nv, sum / nv);
-        if (!strcmp(cmd, "slice")) rc = write_pgm(out, buf, n[2], n[1]);
+        if (!strcmp(cmd, "slice")) {   /* the output format from the extension: .png lossless gray, .jpg q95, else PGM */
+            const size_t L = strlen(out);
+            const bool png = L > 4 && !strcasecmp(out + L - 4, ".png"), jpg = L > 4 && (!strcasecmp(out + L - 4, ".jpg") ||
+                             (L > 5 && !strcasecmp(out + L - 5, ".jpeg")));
+            if (jpg) rc = jpeg_write_gray(out, (int)n[2], (int)n[1], buf, 95);
+            else if (png) {
+                uint8_t *rgb = malloc(nv * 3);
+                if (!rgb) rc = -1;
+                else { for (size_t i = 0; i < nv; i++) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = buf[i];
+                       rc = png_write_rgb(out, (int)n[2], (int)n[1], rgb); free(rgb); }
+            } else rc = write_pgm(out, buf, n[2], n[1]);
+            if (rc) fprintf(stderr, "slice: writing %s failed\n", out);
+        }
         else { FILE *f = fopen(out, "wb"); rc = f ? (fwrite(buf, es, nv, f) == nv ? 0 : -1) : -1; if (f) fclose(f); }
         free(buf);
         z3_close(z);

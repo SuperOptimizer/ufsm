@@ -202,6 +202,7 @@ test_render_stream                             |              |     7 | ./$B/tes
 test_imgops                                    | smoke        |     1 | ./$B/test_imgops
 test_tfx                                       |              |     1 | ./$B/test_tfx
 test_annot                                     |              |     2 | ./$B/test_annot
+test_annotimport                               |              |     1 | ./$B/test_annotimport
 test_atlas                                     |              |     2 | ./$B/test_atlas
 test_sheetcut                                  |              |     1 | ./$B/test_sheetcut
 test_dino_loss                                 | gpu,smoke    |     1 | ./$B/test_dino_loss
@@ -256,6 +257,7 @@ test_lat_sub                                   | gpu          |    40 | tests/te
 test_ink_mil_check                             | gpu          |    90 | ./$B/test_ink_mil_check ./$B/ufsm ./$B/make_wind_fixture
 test_pyports                                   |              |     1 | ./$B/test_pyports
 test_edt                                       | smoke        |     2 | ./$B/test_edt
+test_wrap_spacing                              | smoke        |     1 | ./$B/test_wrap_spacing
 test_volcomp                                   | smoke        |     1 | ./$B/test_volcomp
 test_volcomp_vll                               | smoke        |     1 | ./$B/test_volcomp_vll
 test_z3w_pool                                  | smoke        |     2 | ./$B/test_z3w_pool
@@ -423,6 +425,7 @@ test_faces_gpu                                 | gpu          |    10 | ./$B/tes
 test_render_fill                               | smoke        |    10 | ./$B/test_render_fill
 test_render_absent                             | smoke        |     1 | ./$B/test_render_absent
 test_z3_fetch                                  | smoke        |     2 | tests/test_z3_fetch.sh ./$B/ufsm
+test_z3put_box                                 | smoke        |     2 | tests/test_z3put_box.sh ./$B/ufsm
 test_prefetch_shards                           | smoke        |     3 | tests/test_prefetch_shards.sh ./$B/ufsm
 test_surf_resample                             | smoke        |     7 | ./$B/test_surf_resample ./$B/ufsm
 test_render_known                              | smoke        |     5 | ./$B/test_render_known ./$B/ufsm
@@ -460,6 +463,7 @@ test_echo                                      | gpu          |    40 | tests/te
 test_train_devcheck                            |              |     2 | tests/test_train_devcheck.sh ./$B/ufsm $TMPDIR/devcheck
 test_health                                    | gpu,slow     |    60 | tests/test_health.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/health
 test_lab_early_split                           | gpu          |    40 | tests/test_lab_early_split.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/labearlysplit
+test_lat_xslab                                 | gpu          |    40 | tests/test_lat_xslab.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/latxslab
 test_mcc_compile                               |              |    30 | bash tests/mcc_compile.sh
 # the sanitize group (ops audit #9): compute-sanitizer racecheck (shared-memory hazards) / synccheck (barrier misuse) on small GPU tests
 test_ink_mil~racecheck                         | gpu,slow     |   120 | bash tests/sanitize.sh racecheck ./$B/test_ink_mil
