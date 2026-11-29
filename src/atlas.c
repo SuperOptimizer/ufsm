@@ -797,6 +797,94 @@ static int rs_parse6(const char *s, int64_t *b, int nb) {   /* nb comma-separate
     return 0;
 }
 
+/* --gt-face ... --errors 1 (2026-11-29, atlas: the rvfull error analysis): where the best-threshold surface errs. The local sheet gap at a
+   voxel is the void run along the radial direction, in prediction voxels: papyrus voxels take the nearer side (skip the papyrus, count the
+   void up to the next papyrus), void voxels the whole run through them; capped at RS_GMAX, -1 when the run leaves the loaded region
+   unfinished. Classes packed <= 2, tight 3..5, open >= 6. The opposite face (verso for --gt-face recto) is built like the GT face; 32^3
+   blocks with >= 64 voxels of a face count as covered when half its voxels lie within 2 of the surface. A block is SWAPPED when the
+   opposite face is covered and the asked face is not (a sheet-scale face swap); swap voxels elsewhere are local. Row "errors":
+   - predicted surface voxels: tp (within 2 of the GT face), fp_swap_patch / fp_swap_local (within 2 of the opposite face, in a swapped
+     block or not), fp_air (CT void, neither face; _open: in an open gap = haze), fp_near (<= 4 of the face), fp_far;
+   - GT face voxels: fn_swap_patch (missed in a swapped block), fn_packed / fn_tight / fn_open / fn_unk (the other misses by gap class);
+   - P2 / R2 per gap class; block counts (both faces present): swapped, correct, both covered, neither. */
+enum { RS_GMAX = 12, RS_BS = 32 };
+static int rs_run(const rs_vol *ct, int iso, int64_t z, double y, double x, double uy, double ux, int skip) {   /* void run from k = 1 */
+    int k = 1, n = 0;
+    if (skip) { for (; k <= RS_GMAX; k++) { const int q = rs_at(ct, z, (int64_t)llround(y + k * uy), (int64_t)llround(x + k * ux)); if (q < 0) return -1; if (q < iso) break; } if (k > RS_GMAX) return RS_GMAX; }
+    for (; k <= RS_GMAX; k++) { const int q = rs_at(ct, z, (int64_t)llround(y + k * uy), (int64_t)llround(x + k * ux)); if (q < 0) return n >= 6 ? n : -1; if (q >= iso) return n; n++; }
+    return RS_GMAX;
+}
+static int rs_gap(const rs_vol *ct, int iso, const au_axis *ax, double adiv, int64_t z, int64_t y, int64_t x, int side) {   /* side: 0 = nearer, +-1 one side */
+    double uy, ux; if (!rs_radial(ax, adiv, z, y, x, &uy, &ux)) return -1;
+    const int c = rs_at(ct, z, y, x); if (c < 0) return -1;
+    if (c >= iso) {
+        if (side) return rs_run(ct, iso, z, y, x, side * uy, side * ux, 1);
+        const int a = rs_run(ct, iso, z, y, x, uy, ux, 1), b = rs_run(ct, iso, z, y, x, -uy, -ux, 1);
+        return a < 0 ? b : b < 0 ? a : a < b ? a : b;
+    }
+    const int a = rs_run(ct, iso, z, y, x, uy, ux, 0), b = rs_run(ct, iso, z, y, x, -uy, -ux, 0);
+    if (a < 0 || b < 0) return -1;
+    const int g = a + b + 1; return g > RS_GMAX ? RS_GMAX : g;
+}
+static int rs_gcls(int g) { return g < 0 ? 3 : g <= 2 ? 0 : g <= 5 ? 1 : 2; }   /* packed, tight, open, unknown */
+static int rs_errors(FILE *of, const char *tag, const char *boxs, const rs_pred *sp, const au_axis *ax, double adiv, double fd, int gface,
+                     const rs_vol *ct, const rs_vol *ph, int S, int iso, const int64_t ro[3], const int64_t rn[3], const uint8_t *G, const uint8_t *K, uint8_t *P,
+                     const float *dg, float *dp) {
+    const size_t nv = (size_t)rn[0] * rn[1] * rn[2];
+    const int64_t nb[3] = {(rn[0] + RS_BS - 1) / RS_BS, (rn[1] + RS_BS - 1) / RS_BS, (rn[2] + RS_BS - 1) / RS_BS}; const size_t NB = (size_t)nb[0] * nb[1] * nb[2];
+    uint8_t *O = calloc(nv, 1), *sw = calloc(NB, 1); float *dO = malloc(nv * sizeof *dO); uint32_t *bc = calloc(4 * NB, sizeof *bc);
+    if (!O || !sw || !dO || !bc) { fprintf(stderr, "atlas-rvscore: --errors: out of memory\n"); free(O); free(sw); free(dO); free(bc); return -1; }
+    for (int64_t z = 0; z < rn[0]; z++) for (int64_t y = 0; y < rn[1]; y++) for (int64_t x = 0; x < rn[2]; x++) {   /* the opposite face */
+        const int64_t Z = ro[0] + z, Y = ro[1] + y, X = ro[2] + x; double uy, ux;
+        if (rs_at(ct, Z, Y, X) < iso || !rs_radial(ax, adiv, Z, Y, X, &uy, &ux)) continue;
+        const size_t i = ((size_t)z * rn[1] + y) * rn[2] + x; const int p = rs_at(ph, Z / S, Y / S, X / S); if (p < 0 || p >= 126) continue;   /* G's half-turn rule */
+        const double sg = gface == 1 ? fd : -fd; const int q = rs_at(ct, Z, (int64_t)llround(Y + sg * uy), (int64_t)llround(X + sg * ux));
+        O[i] = q >= 0 && q < iso;
+    }
+    rs_edt(O, rn, dO); rs_surfmask(sp, ro, rn, P); rs_edt(P, rn, dp);
+    for (int64_t z = 0; z < rn[0]; z++) for (int64_t y = 0; y < rn[1]; y++) for (int64_t x = 0; x < rn[2]; x++) {
+        const size_t i = ((size_t)z * rn[1] + y) * rn[2] + x; if (!K[i]) continue;
+        const size_t b = ((size_t)(z / RS_BS) * nb[1] + y / RS_BS) * nb[2] + x / RS_BS;
+        if (G[i]) { bc[4 * b]++; bc[4 * b + 1] += dp[i] <= 2; }
+        if (O[i]) { bc[4 * b + 2]++; bc[4 * b + 3] += dp[i] <= 2; }
+    }
+    uint64_t nblk = 0, nsw = 0, ncor = 0, nboth = 0, nnei = 0;
+    for (size_t b = 0; b < NB; b++) {
+        const uint32_t *c = bc + 4 * b; const int gp = c[0] >= 64, op = c[2] >= 64, gcov = gp && 2 * c[1] >= c[0], ocov = op && 2 * c[3] >= c[2];
+        sw[b] = (uint8_t)(ocov && !gcov);
+        if (gp && op) { nblk++; nsw += ocov && !gcov; ncor += gcov && !ocov; nboth += gcov && ocov; nnei += !gcov && !ocov; }
+    }
+    uint64_t np = 0, tp = 0, fsp = 0, fsl = 0, fa = 0, fao = 0, fn_ = 0, ff = 0, ngt = 0, fnsw = 0, fnc[4] = {0}, pc[4] = {0}, tpc[4] = {0}, gc_[4] = {0}, gcv[4] = {0};
+    for (int64_t z = 0; z < rn[0]; z++) for (int64_t y = 0; y < rn[1]; y++) for (int64_t x = 0; x < rn[2]; x++) {
+        const size_t i = ((size_t)z * rn[1] + y) * rn[2] + x; if (!K[i] || (!P[i] && !G[i])) continue;
+        const int64_t Z = ro[0] + z, Y = ro[1] + y, X = ro[2] + x; const size_t b = ((size_t)(z / RS_BS) * nb[1] + y / RS_BS) * nb[2] + x / RS_BS;
+        if (P[i]) {
+            const int cl = rs_gcls(rs_gap(ct, iso, ax, adiv, Z, Y, X, 0)); np++; pc[cl]++;
+            if (dg[i] <= 2) { tp++; tpc[cl]++; }
+            else if (dO[i] <= 2) { if (sw[b]) fsp++; else fsl++; }
+            else if (rs_at(ct, Z, Y, X) < iso) { fa++; fao += cl == 2; }
+            else if (dg[i] <= 4) fn_++;
+            else ff++;
+        }
+        if (G[i]) {
+            const int cl = rs_gcls(rs_gap(ct, iso, ax, adiv, Z, Y, X, gface == 1 ? -1 : 1)); ngt++; gc_[cl]++;
+            if (dp[i] <= 2) gcv[cl]++;
+            else if (sw[b]) fnsw++;
+            else fnc[cl]++;
+        }
+    }
+    const double fp = (double)(np - tp); const char *cn[3] = {"packed", "tight", "open"};
+    fprintf(of, "atlas-rvscore\t%s\terrors\t%s\tthr\t%.3f\tpred\t%" PRIu64 "\ttp\t%.4f\tfp_swap_patch\t%.4f\tfp_swap_local\t%.4f\tfp_air\t%.4f\tfp_air_open\t%.4f\tfp_near\t%.4f\tfp_far\t%.4f"
+            "\tgt\t%" PRIu64 "\tfn_swap_patch\t%.4f\tfn_packed\t%.4f\tfn_tight\t%.4f\tfn_open\t%.4f\tfn_unk\t%.4f",
+            tag, boxs, sp->t / 255.0, np, np ? (double)tp / np : NAN, fp > 0 ? fsp / fp : NAN, fp > 0 ? fsl / fp : NAN, fp > 0 ? fa / fp : NAN, fp > 0 ? fao / fp : NAN,
+            fp > 0 ? fn_ / fp : NAN, fp > 0 ? ff / fp : NAN, ngt, ngt ? (double)fnsw / ngt : NAN, ngt ? (double)fnc[0] / ngt : NAN, ngt ? (double)fnc[1] / ngt : NAN,
+            ngt ? (double)fnc[2] / ngt : NAN, ngt ? (double)fnc[3] / ngt : NAN);
+    for (int c = 0; c < 3; c++) fprintf(of, "\tP2_%s\t%.4f\tR2_%s\t%.4f\tgt_%s\t%.4f", cn[c], pc[c] ? (double)tpc[c] / pc[c] : NAN, cn[c], gc_[c] ? (double)gcv[c] / gc_[c] : NAN, cn[c], ngt ? (double)gc_[c] / ngt : NAN);
+    fprintf(of, "\tblocks\t%" PRIu64 "\tswapped\t%" PRIu64 "\tcorrect\t%" PRIu64 "\tboth\t%" PRIu64 "\tneither\t%" PRIu64 "\n", nblk, nsw, ncor, nboth, nnei);
+    free(O); free(sw); free(dO); free(bc);
+    return np && ngt ? 0 : -1;
+}
+
 int cmd_atlas_rvscore(int argc, char **argv) {
     int probz = 0;   /* --probz ROOT KEY: a stored uint8 probability (x 255; a surface net's recto channel), read as --rv's volume, scored as --prob */
     const char *rvr = nullptr, *rvk = nullptr, *pr = nullptr, *pk = nullptr, *cr = nullptr, *ck = nullptr, *gr = nullptr, *gk = nullptr;
@@ -897,6 +985,10 @@ int cmd_atlas_rvscore(int argc, char **argv) {
             if (bF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1\t%s\tthr\t%.3f\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, bt / 255.0, bP, bR, bF, bnp, ng);
             else rc = 1;
             if (hF >= 0) fprintf(of, "atlas-rvscore\t%s\tf1@0.5\t%s\tthr\t0.502\tP2\t%.4f\tR2\t%.4f\tF2\t%.4f\tpred_vox\t%" PRIu64 "\tgt_vox\t%" PRIu64 "\n", tag, boxs, hP, hR, hF, hnp, ng);
+            if (gface && bF >= 0 && atoi(at_opt(argc, argv, "--errors", "0"))) {
+                rs_pred sp = {pv, isrv, bt, &ax, adiv, fd, shift};
+                if (rs_errors(of, tag, boxs, &sp, &ax, adiv, fd, gface, &gc, &ph, S, iso, ro, rn, G, K, P, dg, dp)) rc = 1;
+            }
             free(G); free(K); free(P); free(dg); free(dp); rs_free(&gv); rs_free(&gc);
         }
         rs_free(&rv); rs_free(&ph); did = 1;

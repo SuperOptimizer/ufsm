@@ -270,10 +270,14 @@ static void test_rvscore(const char *tmp) {
     char *a7[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "verso", "--axis", axfar, "--tag", "gfv", "--out", out};
     char *a8[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--tag", "gfr", "--out", out};
     char *a9[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--shift", "-5", "--tag", "gfs", "--out", out};
+    /* --errors on gfr: p67 lies on the verso face (block x 64..95, no recto voxel there: a swapped block), so every surface voxel is
+       fp_swap_patch; the recto face x 60..61 (block 32..63) is missed in an open gap (void to x 48): fn_open 1 */
+    char *ae[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--errors", "1", "--tag", "gfe", "--out", out};
     const int r7 = cmd_atlas_rvscore((int)(sizeof a7 / sizeof *a7), a7), r8 = cmd_atlas_rvscore((int)(sizeof a8 / sizeof *a8), a8), r9 = cmd_atlas_rvscore((int)(sizeof a9 / sizeof *a9), a9);
-    CHECK(r7 == 0 && r8 == 0 && r9 == 0, "atlas-rvscore --gt-face rc %d %d %d", r7, r8, r9);
+    const int re = cmd_atlas_rvscore((int)(sizeof ae / sizeof *ae), ae);
+    CHECK(r7 == 0 && r8 == 0 && r9 == 0 && re == 0, "atlas-rvscore --gt-face rc %d %d %d %d", r7, r8, r9, re);
     CHECK(r1 == 0 && r2 == 0 && r3 == 0 && r4 == 1 && r6 == 0, "atlas-rvscore rc %d %d %d %d %d", r1, r2, r3, r4, r6);
-    f = fopen(out, "r"); char ln[2048]; int ok1 = 0, ok2 = 0, ok3 = 0, ok4 = 0, ok5 = 0, ok6 = 0, ok8 = 0, okv = 0, okr = 0, oks = 0;
+    f = fopen(out, "r"); char ln[2048]; int ok1 = 0, ok2 = 0, ok3 = 0, ok4 = 0, ok5 = 0, ok6 = 0, ok8 = 0, okv = 0, okr = 0, oks = 0, oke = 0;
     while (f && fgets(ln, sizeof ln, f)) {
         double rr, vr, bal, o, iv, b, dm, rc2, P, R, F;
         const char *p = strstr(ln, "recto_recall\t"); if (p && sscanf(p, "recto_recall\t%lf\tverso_recall\t%lf\tbalanced\t%lf", &rr, &vr, &bal) == 3) ok1 = fabs(rr - 44.0 / 48) < 1e-3 && vr == 1;
@@ -283,9 +287,11 @@ static void test_rvscore(const char *tmp) {
                                                               if (strstr(ln, "\tgfv\tf1\t")) okv = F == 1; if (strstr(ln, "\tgfr\tf1\t")) okr = F == 0; if (strstr(ln, "\tgfs\tf1\t")) oks = F == 1; }
         if (strstr(ln, "\tnpy\tpatches\t") && (p = strstr(ln, "recall2\t")) && sscanf(p, "recall2\t%lf", &rc2) == 1) ok5 = rc2 == 0;   /* x = 67 is 3 voxels from the nodes */
         if (strstr(ln, "\tnpy9\tf1\t") && strstr(ln, "pred_vox\t0")) ok6 = 1;
+        if (strstr(ln, "\tgfe\terrors\t")) { double tpv, fsp, fno; const char *q1 = strstr(ln, "\ttp\t"), *q2 = strstr(ln, "\tfp_swap_patch\t"), *q3 = strstr(ln, "\tfn_open\t");
+            oke = q1 && q2 && q3 && sscanf(q1, "\ttp\t%lf", &tpv) == 1 && sscanf(q2, "\tfp_swap_patch\t%lf", &fsp) == 1 && sscanf(q3, "\tfn_open\t%lf", &fno) == 1 && tpv == 0 && fsp == 1 && fno == 1; }
     }
     if (f) fclose(f);
-    CHECK(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok8 && okv && okr && oks, "atlas-rvscore rows (%d %d %d %d %d %d %d | gt-face %d %d %d), see %s", ok1, ok2, ok3, ok4, ok5, ok6, ok8, okv, okr, oks, out);
+    CHECK(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok8 && okv && okr && oks && oke, "atlas-rvscore rows (%d %d %d %d %d %d %d | gt-face %d %d %d | errors %d), see %s", ok1, ok2, ok3, ok4, ok5, ok6, ok8, okv, okr, oks, oke, out);
     /* atlas-face: rvx as the CT (200 outward of x = 64, 50 inward): the patch faces the axis on every node */
     char fo[700]; snprintf(fo, sizeof fo, "%s/face.txt", tmp);
     char fhp[600], fvp[600]; snprintf(fhp, sizeof fhp, "%s/fh", tmp); write_vol(fhp, v_fh); snprintf(fvp, sizeof fvp, "%s/fv", tmp); write_vol(fvp, v_zero);
