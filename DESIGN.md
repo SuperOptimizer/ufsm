@@ -324,6 +324,18 @@ faces (verso/labels-a). Best F2, ablation.txt:
 - The difference is small (one seed per arm): (b) does not hurt measurably, but it adds nothing, and it is the less precise set (P2 0.59 vs 0.79).
 - Dropped as the default: atlas-verso writes the (b) meshes only with `--b 1` (its rows still measure them), and rv3_mksrc.sh reads verso/labels-a.
 
+**--recall on the P1d recipe (P1e, 2026-11-29, card 0): not adopted.** P1d + `--recall 1` (skeleton recall on channel 0), same turns /
+init / seed (rv2/recall.txt). Adopt rule (agreed beforehand): paired P1e - P1d > 0 on >= 4 of 5 boxes for both flip and -1 verso, and the
+mean above P1d's per-box sd (flip 0.022, verso 0.029).
+
+| P1e - P1d | HOLD | C2 | C10 | C20 | C23 | mean of 5 | 0139 pair |
+|---|---|---|---|---|---|---|---|
+| -1 verso | +.020 | -.003 | +.005 | +.018 | +.013 | **+0.011** (4/5, < 0.029) | +0.018 |
+| flip | +.020 | +.017 | -.004 | +.003 | -.007 | **+0.006** (3/5, < 0.022) | +0.007 |
+
+- The verso gain is small but consistent (4/5 boxes and both 0139 boxes; +1 recto +0.001). It may be worth testing on a longer run; one seed
+  each, so not yet distinguishable from noise. The full-length rv run (rvfull, 20k steps) runs without --recall.
+
 **Implementation.** `"radial_sign": -1` acts in the sampler:
 - --gpu-input: bit 2 of the radial record's word 6, and the device builders (lp_mx_cvt.cu rad_full4, rad_voxel) negate the three radial
   channels after their 16-bit rounding.
