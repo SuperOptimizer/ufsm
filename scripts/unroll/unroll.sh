@@ -57,7 +57,8 @@
 #   INKPX (extra ink predict args, e.g. "--channel ink" for a v2 universal checkpoint as INKCK),
 #   INKSEAM (the predict ink pass: 2 = --seamless 2, the default since 11-27; 4 / 8; 0 = one --feather INKF pass),
 #   CTROOT / CTKEY (replace the table's CT root / key), ZCACHE_GB (auto) / ZCACHE_ADMIT (0.6): the decoded-CT cache of the render stages,
-#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), STRIPARGS / ZR / BOX (override scrolls.tsv).
+#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), FLATALL (0; 1: per-wrap flatten keeps every connected piece, not the largest: flattened /
+#   folded scrolls whose wrap grids split, PHerc1299 kept 34 % without it), STRIPARGS / ZR / BOX (override scrolls.tsv).
 set -u
 S=${1:?usage: unroll.sh SCROLL}
 H=$(cd "$(dirname "$0")" && pwd)
@@ -281,7 +282,7 @@ mstart() {
   elif [ -n "${INKCMD:-}" ]; then mset inkcmd "$INKCMD"; mset ink_ck "${LATINK_CK:-the default of INKCMD}"; [ -n "${LATINK_CK:-}" ] && mset ink_ck_sha "$(fsha $LATINK_CK)"
   else mset ink_ck "$(readlink -f $INKCK)"; mset ink_ck_sha "$(fsha $INKCK)"; fi
   mset box "${BOX:-mask}"; mset zr "${ZR:--}"; mset stripargs_env "${STRIPARGS:-}"
-  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
+  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX FLATALL SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
 }
 mstage() {
   [ "$DRY" = 1 ] && return 0
@@ -1002,7 +1003,7 @@ pw_one() {   # pw_one WRAP GPU (a background subshell: the cache env stays in it
   if [ ! -e $O/flat/$w/x.tif ]; then
     nice -n 10 $U tifxyz-scale $WD $O/orig 1 --wraps $w > $L.scale.log 2>&1 || return 1
     rm -rf $O/flat/$w
-    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 > $L.flat.log 2>&1 || return 1
+    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 --all-components ${FLATALL:-0} > $L.flat.log 2>&1 || return 1
   fi
   nice -n 10 $U tifxyz-scale $O/flat $O/up 1 --wraps $w --flip-rows 1 > /dev/null 2>&1 || return 1
   r3geo_add $w   # (the early residual's watcher takes the wrap now, not after every render)
