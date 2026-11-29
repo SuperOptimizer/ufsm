@@ -158,6 +158,7 @@ __device__ __forceinline__ void rad_full4(const TI *ct, const uint8_t *recs, siz
 #pragma unroll
             for (int d = 0; d < 3; d++) r[1 + d] = rnd16<TI>(__fdiv_rn(tr[d], norm));
         }
+        if (h[6] & 4) for (int d = 0; d < 3; d++) r[1 + d] = -r[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
         for (int k = 0; k < 4; k++) r4[k] = r[k];
         return;
     }
@@ -170,6 +171,7 @@ __device__ __forceinline__ void rad_full4(const TI *ct, const uint8_t *recs, siz
     }
 #pragma unroll
     for (int d = 0; d < 3; d++) r[1 + d] = rnd16<TI>(__fmul_rn((pf >> (8 + d)) & 1 ? -1.f : 1.f, comp[(pf >> (2 * d)) & 3]));   /* sign x component (signed zeros as the host) */
+    if (h[6] & 4) for (int d = 0; d < 3; d++) r[1 + d] = -r[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
     for (int k = 0; k < 4; k++) r4[k] = r[k];
 }
 /* train --aux-input with --gpu-input (nn.h nn_input_rad_aux, 2026-11-25 the cascade input): the fifth channel at source-frame position u
@@ -425,6 +427,7 @@ template <typename TI> __device__ __forceinline__ void rad_voxel(const TI *ct, c
     r4[0] = ldx(ct, i);
 #pragma unroll
     for (int d = 0; d < 3; d++) r4[1 + d] = rnd16<TI>(__fmul_rn((pf >> (8 + d)) & 1 ? -1.f : 1.f, comp[(pf >> (2 * d)) & 3]));
+    if (h[6] & 4) for (int d = 0; d < 3; d++) r4[1 + d] = -r4[1 + d];   /* a "radial_sign": -1 source (sample_radial_negate) */
 }
 template <int B, typename TI>
 __global__ void input_rad_pack_k(const TI *ct, const uint8_t *recs, size_t rec_bytes, int N, int d, int p, uint8_t *y) {

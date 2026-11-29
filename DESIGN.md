@@ -47,6 +47,138 @@ For PHerc1667 at level 2 (9269 x 3808 x 3808 = 134 Gvox) that is ~1.7 GPU-hours 
 papyrus-only box.
 
 **Decision.** Merged as opt-in, default SNAPT=mix unchanged, because a run needs an atlas-mini volume first. rspm is not applied.
+## ATLAS recto / verso by the radial flip: face convention, fibre check, geometric verso labels (2026-11-28, branch atlas2-20261128, atlas)
+
+The lead's 14:30 request (from the user): train recto / verso from the ATLAS surfaces, using the reversed direction input (train `--verso`,
+predict `--radial-sign -1`) instead of one-sided labels. Everything below is opt-in: no default changed.
+
+**Face convention (phase 0, CPU, `ufsm atlas-face`).** The question is whether a gated ATLAS patch lies on the axis-facing (recto) face of its
+sheet, i.e. whether the CT is brighter 3 voxels outward than 3 voxels inward along the axis-oriented normal.
+- Per patch over all 6,209 gated patches: 0.895 face the axis.
+- Per scroll the share ranges 0.68-1.00, except 0009B (0.36: a bad axis or gauge). 0009B and 0483A (0.68) are dropped.
+- The GT-verified 0139 patches read 0.967, which validates the test. d 3 beats d 2 / 4.
+- The facing patches (5,515, in kept-face/<scroll>) are the recto labels: `targets.recto.onfly.meshes` (sources.c mrecto_read, a band of
+  `thick` around the mesh codes, 0 within a `known` cube, test_mesh_recto byte-exact).
+
+**Fibre check (`atlas-face --fib-h/--fib-v`, public AFV polylines through `fiber-raster`).** Recto has H (circumferential) fibres and verso V.
+The check compares H vs V in a band on the CT-bright side of each patch.
+
+| scroll (tracing) | group | patches | H share, sheet side 1-3 vox | share with H > 0.5 |
+|---|---|---|---|---|
+| 0175A (1 mm) | facing | 1044 | 0.74 | 0.93 |
+| 0175A | non-facing | 37 | 0.74 | 0.92 |
+| 0125 (≥ 3 mm) | facing | 209 | 0.09 | 0.10 |
+| 0125 | non-facing | 27 | 0.11 | 0.11 |
+
+- By depth on 0175A, 120 patches: H share 0.85 at 0-2 vox (fibre cover 0.71), 0.27 at 3-9 vox (the V layer behind), 0.50 at 10-14 vox.
+- That is the textbook recto-over-verso layering, so the fibres confirm the convention on 0175A.
+- The 37 non-facing 0175A patches are H on the CT-bright side too: folds.
+  - They stay out of training: train's direction comes from the axis, so they would teach the reversed side.
+  - Keeping them needs a per-label direction input.
+- 0125's ≥ 3 mm tracing covers only 0.01-0.05 of the band voxels and is V at every depth, with no layer contrast. The AFV is in our frame,
+  and its families are geometrically right (H 429 vox in xy, V 431 vox in z), so the tracing is too sparse to judge.
+  0125 stays on the CT test. No other ATLAS scroll has a local fibre set.
+
+**Geometric verso labels (`ufsm atlas-verso`).** Each node of a facing patch marches along its normal on the level-0 CT:
+- (a) through its own sheet to the papyrus -> void step: this sheet's verso face (q);
+- (b) across the gap to the void -> material step: the inner wrap's verso face (q - 1).
+- iso 64 is useless here: on 0800 the gaps read CT ~90, 76 % above 64.
+- Instead, a per-node half-max threshold: the ray's minimum vs the peak within 1.5 vox of the patch, contrast ≥ 12, each step confirmed
+  over 1 voxel, thickness 2-16 and gap 1-24 vox. The patches sit ~1.5 vox inside their sheet.
+
+| | (a) | (b) | both | thickness q25/50/75 (vox) | gap q25/50/75 (vox) | r(thick, gap) |
+|---|---|---|---|---|---|---|
+| 5,515 patches, 21 scrolls | 0.58 | 0.83 | 0.52 | 5 / 8 / 11 (per scroll median 6.5-8.5) | 2-3 / 3.5-4 / 5-7 | -0.05 .. -0.15 |
+
+GT check on 139-2, 24 ATLAS patches (`--no-q`, `raster --dist 1`, `atlas-rvscore --probz --gt-face`). P2 = labelled voxels within 2 vox of the GT face:
+
+| map | P2 on the GT verso face | P2 on the GT recto face |
+|---|---|---|
+| (a) labels | **0.79** | 0.16 |
+| (b) labels | 0.59 | 0.21 |
+| ATLAS recto patches | 0.38 | 0.59 |
+| recto patches shifted outward 2 / 3 / 4 / 6 / 8 vox | 0.59 / **0.62** / 0.59 / 0.41 / 0.31 | |
+
+The (a) labels sit on the GT verso face more precisely than the ATLAS patches sit on the recto face.
+
+**Result: the flipped twins teach verso (rv3 = P1c, 2026-11-29, card 1).** All three nets start from verso5
+(export/paris3-surface/recto.ckpt) and use the same recipe (args.sh: lr 3e-5 class, a 270 s warmup, wsd, P 512, seed 3) on one 2700 s LR horizon.
+- P1 trains on the ATLAS recto sources alone (card 0, 45 min, 1229 steps).
+- rv3 adds the verso twins (card 1, two 1350 s turns with a resume, 1188 steps).
+- Each map is predicted at `--radial-sign +1` and `-1` and scored with `atlas-rvscore --probz --gt-face` (best F2 over thresholds 0.1-0.9).
+- Columns: "flip" is -1 as verso minus -1 as recto; "shift" is the +1 map moved 2 / 3 / 4 vox outward, best of the three, scored as verso.
+- The gate rests on the 5 GT boxes outside 0139. The ATLAS patches come from 0139, so its two boxes are in-distribution and shown apart.
+
+| net | box | +1 recto | -1 verso | -1 recto | flip | shift |
+|---|---|---|---|---|---|---|
+| init | HOLD / C2 / C10 / C20 / C23 | .632 / .754 / .619 / .650 / .564 | .604 / .697 / .626 / .611 / .577 | .611 / .666 / .632 / .621 / .594 | -.007 / +.030 / -.005 / -.010 / -.016 | .648 / .679 / .637 / .598 / .591 |
+| P1 | same | .660 / .781 / .622 / .678 / .632 | .603 / .699 / .632 / .610 / .576 | .596 / .706 / .581 / .590 / .582 | +.007 / -.007 / +.051 / +.020 / -.007 | .659 / .700 / .640 / .595 / .630 |
+| rv3 | same | .688 / .807 / .648 / .703 / .629 | **.697 / .742 / .681 / .665 / .675** | .534 / .609 / .569 / .539 / .516 | **+.162 / +.134 / +.112 / +.126 / +.159** | .650 / .691 / .646 / .590 / .618 |
+| init | mean of 5 | 0.644 | 0.623 | 0.625 | -0.002 | 0.630 |
+| P1 | mean of 5 | 0.675 | 0.624 | 0.611 | +0.013 | 0.645 |
+| rv3 | mean of 5 | **0.695** | **0.692** | 0.553 | **+0.139** | 0.639 |
+| rv3 | 139-5 / 139-2 | .709 / .738 | .734 / .725 | .546 / .489 | +.188 / +.236 | .660 / .652 |
+
+- verso5 and recto-only P1 do not flip. Their -1 map marks both faces equally (flip about 0); a texture model reads the same.
+- With the twins (direction reversed, (a) + (b) labels positive, ATLAS recto negative), the -1 map is a verso detector:
+  - it is +0.069 over the init and P1 as verso, and +0.053 over the shifted-recto baseline;
+  - its flip margin is +0.112 .. +0.162 on every box, so the recto face scores clearly lower than the verso face under the reversal.
+- The twins also help the recto map: +0.051 over the init, +0.020 over P1 (only C23 is -0.003 vs P1).
+- Gate (lead): -1 verso beats the init, P1 and the shift baseline, flip >= 0.05, +1 recto >= init - 0.01, on all 5 boxes. **PASS.**
+
+**Ablation: drop the (b) labels (P1d, 2026-11-29, card 1).** Same recipe, turns and init as rv3, but the twins carry only the (a) same-sheet verso
+faces (verso/labels-a). Best F2, ablation.txt:
+
+| net | boxes | +1 recto | -1 verso | -1 recto | flip | shift |
+|---|---|---|---|---|---|---|
+| rv3 (a + b) | mean of 5 | 0.695 | 0.692 | 0.553 | +0.139 | 0.639 |
+| P1d (a only) | mean of 5 | **0.700** | **0.698** | 0.540 | **+0.158** | 0.642 |
+| rv3 / P1d | 0139 pair | 0.724 / 0.726 | 0.730 / 0.745 | 0.517 / 0.491 | +0.212 / +0.254 | 0.656 / 0.659 |
+
+- P1d's flip per box (HOLD / C2 / C10 / C20 / C23) is +.156 / +.145 / +.138 / +.157 / +.194. It beats rv3 on 4 of 5; HOLD is -0.006.
+- The difference is small (one seed per arm): (b) does not hurt measurably, but it adds nothing, and it is the less precise set (P2 0.59 vs 0.79).
+- Dropped as the default: atlas-verso writes the (b) meshes only with `--b 1` (its rows still measure them), and rv3_mksrc.sh reads verso/labels-a.
+
+**Implementation.** `"radial_sign": -1` acts in the sampler:
+- --gpu-input: bit 2 of the radial record's word 6, and the device builders (lp_mx_cvt.cu rad_full4, rad_voxel) negate the three radial
+  channels after their 16-bit rounding.
+- Host-built input: the sign bit of channels 1-3 (sample_radial_negate). Round to nearest is symmetric, so this is identical, signed zeros included.
+- test_gpu_input: 1152 reversed samples bit-identical host vs device (plain, warped, --half-res pack).
+- The first version flipped d->x in run_batch. With --gpu-input that buffer holds only the CT channel, so it wrote 3 x l3 values past it:
+  a non-finite gradient, then an illegal access in the loss at step 5 (the 11-28 21:54 crash, reproduced on card 1 in 20 s).
+- `onfly.neg` is a second mesh-codes array with its own CT handle (mesh_codes_open takes it over; test_mesh_recto byte-exact).
+- Opt-in only: nothing is on unless a source sets radial_sign / neg.
+
+## try9 loss arms: topo, hard-spot, min-gap on the production latent net, none beats the control (2026-11-28, topoloss)
+
+The w24 arms of 11-27 (section "Wrap-count (topology) loss") were rerun on try9 itself (lead 11-28 14:40, card-0 slot 4d).
+- Setup, the same for every arm: `--init-from` try9cool cooled-33333 with try9's own flags (t9/args.sh), P 640, lr 3e-5 / muon 3e-4, 300-step warm-up, 800 steps (80 updates at accum 10), `UFSM_LAT_FUSE=0`, binary afb19d18.
+- (A) control. (B) `--topo-lambda 1`. (E) hard-spot sampling: the 1667 mf179 map, merged a664f2fa. (D) `--density-min-gap-um 38.4 --density-packed 0`.
+- Scoring: wbench on the 20 clean boxes (4 packed C19 / C21 / C22 / C24 and 16 control), paired per box, 10000 bootstrap draws. "base" = cooled-33333 unchanged, i.e. the fine-tune's own drift.
+
+| arm − A (ids; ids0 / p05x all) | all | packed | control | ids0 all | p05x all |
+|---|---|---|---|---|---|
+| B topo | −0.014 [−0.043, +0.011] | −0.016 | −0.014 | −0.016 | −0.011 |
+| E hard-spot | −0.009 [−0.030, +0.010] | −0.001 | −0.011 | −0.012 | −0.010 |
+| D min-gap | **−0.018 [−0.041, +0.002]** P(arm > A) 0.04 | −0.007 | −0.021 | −0.021 | −0.004 |
+| A − base | −0.002 [−0.015, +0.007] | +0.014 [−0.001, +0.030] | −0.007 | −0.001 | −0.009 |
+
+Phase-near (C10 / C12 / C19 / C2, conf 0, mean of the 4 boxes):
+
+| arm | pred → GT p50 um | GT → pred p50 um | pred sheet voxels (sum) |
+|---|---|---|---|
+| base | 10.75 | 17.09 | 2.07M |
+| A | 12.27 | 18.03 | 2.11M |
+| B | 13.86 | 17.26 | 2.46M |
+| E | 13.58 | 18.54 | 2.26M |
+| D | 13.07 | 19.54 | 2.01M |
+
+Verdicts:
+- B, topo: no gain on try9. Unlike on w24, it adds sheets here, +17 % voxels, and pred → GT gets worse. Packed p05x −0.024 [−0.058, −0.003]. Stays opt-in, off.
+- E, hard-spot: neutral to slightly negative at 80 updates (packed −0.001 with a wide CI). A longer run is the only open question; not worth a slot now.
+- D, min-gap: worst on the control boxes (ids −0.021). Drop it.
+- The 80-update fine-tune itself (A − base) is neutral overall: +0.014 packed, −0.007 control. Nothing here earns a try9 retrain.
+- Files: /vesuvius/ufsm/topoloss/t9 (runs keep last.ckpt only, sc/ holds the stats and pn.tsv).
 
 ## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
 
@@ -785,7 +917,7 @@ wrap-align (unrollrun/sh/cmpviz.sh, area-weighted share of the snapped wraps fol
 
 The C21 middle slice with every arm's wraps (A red, B green, C blue): unrollrun/cmp/viz/c21_ABC.jpg.
 
-## ATLAS-15k as extra labels: import, audit, gate, recto A/B; rejected, no gain on GT (2026-11-27/28, branch atlas-20261127, atlas)
+## ATLAS-15k as extra labels: import, audit, gate, recto A/B (one-sided labels: recto bias) (2026-11-27/28, branch atlas-20261127, atlas)
 
 **Dataset.** huggingface.co/datasets/Qualzz20/ATLAS-15k (rev ac4b982a, CC BY-NC 4.0): 14,678 recto patches on 28 scrolls, 2,306 cm².
 - Each patch is an x / y / z float32 node grid at a 2-voxel spacing, -1 = no node. The mean grid is 221 x 221 nodes (~440 voxels).
@@ -953,11 +1085,26 @@ surface band within 2 voxels of the GT sheets over the known-phase region, best 
 Paris4 HOLD 0.69, 1667 C2 0.67, C10 0.59. Peak 2.4 GB per window, 75-126 s per box on card 1. Its from_pretrained pulls unpinned weights;
 run offline from the pinned local files.
 
-### Recto-detection A/B result: ATLAS rejected (2026-11-28, card 0)
+### Recto-detection A/B result: one-sided labels gave a recto bias (2026-11-28, card 0)
 
-**Verdict: no gain; ATLAS stays out of training.** B2 − A2 balanced side accuracy is negative on all 7 GT boxes (−0.006 to −0.017).
-B2 gains only on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035 to +0.058), which are in-distribution for its new labels.
-Surface F2 is mixed within ±0.02. The ATLAS sources json stays an opt-in file; nothing is on by default.
+**Verdict (corrected 11-28 14:30, lead / user): the A/B rejected our one-sided labels, not the ATLAS surfaces.** B2 − A2 balanced side
+accuracy is negative on all 7 GT boxes (−0.006 to −0.017), but it splits into a recto bias:
+
+| box | recto recall A2 → B2 | Δ | verso recall A2 → B2 | Δ |
+|---|---|---|---|---|
+| 139-5 | 0.862 → 0.869 | +0.007 | 0.762 → 0.727 | −0.035 |
+| 139-2 | 0.832 → 0.849 | +0.017 | 0.703 → 0.665 | −0.038 |
+| HOLD | 0.889 → 0.891 | +0.002 | 0.690 → 0.653 | −0.037 |
+| C2 | 0.778 → 0.807 | +0.029 | 0.568 → 0.510 | −0.058 |
+| C10 | 0.869 → 0.888 | +0.019 | 0.677 → 0.641 | −0.036 |
+| C20 | 0.873 → 0.883 | +0.010 | 0.685 → 0.664 | −0.021 |
+| C23 | 0.866 → 0.863 | −0.003 | 0.647 → 0.639 | −0.008 |
+
+The ATLAS labels mark one face per sheet (the recto), and the phase built from a single sheet's q leaves the verso side mostly unknown, so B2
+learned "more recto". The surfaces themselves stay good: they align with the CT better than our meshes on every scroll, and on 0139 vs GT
+they sit at p50 1.65 vox (big 0.995 on the gated set). B2 also gains on the held ATLAS slabs ("both" +0.017 to +0.031, recall2 +0.035
+to +0.058), in-distribution. Surface F2 is mixed within ±0.02. Next: a recto / verso net from the surfaces with the radial-direction
+flip (section above, 11-28). The ATLAS sources json stays an opt-in file; nothing is on by default.
 
 Recipe 1 (80 steps = 8 updates with --accum 10, lr 3e-4, no warmup) damaged the control: A vs base side balanced 139-5 0.58 vs 0.83,
 C2 0.51 vs 0.70 (gnorm 426 by step 20 without warmup, 130 with it). Discarded. Recipe 2, used for the table:

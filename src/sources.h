@@ -163,6 +163,8 @@ typedef struct {
     uint8_t *mask; int64_t mask_grid[3]; int mask_lev, mask_min;   /* optional "mask": {"map": RAW, "min": 2} (scanprep PREFIX.mask.raw, grid and "lev" in
                                                                      RAW.json): a source without a label occupancy index draws its windows around
                                                                      cells with code >= min (2: valid window centres, 1: any object cell) */
+    int radial_sign;  /* "radial_sign": -1 (2026-11-28, atlas verso sources): train flips the direction input channels 1..3 of its windows (predict
+                         --radial-sign -1 at training time; the recto head then learns the verso face these labels mark); 1 default */
     int ct_only;      /* "ct_only": 1: the source is drawn without any target (every channel's w = 0, mask = CT > 0): label-free terms */
     int nzslab; int64_t zslab[8][2];   /* optional "ct_zslabs" (ct_only): [[z0, z1], ...] level-0 z ranges; the scan's draw cells only there (a pod caching
                                           a slab of a scan too large for its disk, podink 11-24; sample.c label_occupancy, so ufsm prefetch follows it) */

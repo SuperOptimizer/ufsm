@@ -362,6 +362,9 @@ void pool2_u8(const uint8_t *in, int n, uint8_t *out);
 /* --cond: one sample's condition and gauge-shifted winding (src/sample.c cond_draw) with an rng seeded by seed; X: 7 x P^3 floats,
    inputs 4-6 written. Exposed for tests. */
 void sample_cond_draw(uint64_t seed, int P, const uint8_t *w, uint8_t *wout, float *X, int outside);
+/* a "radial_sign": -1 source: the window's direction input reversed; rec (--gpu-input): header word 6 bit 2 (the device negates);
+   else channels 1..3 of the host window (H 16-bit: the sign bit, X fp32), each 4 x p3. Exposed for tests (tests/test_gpu_input.c). */
+void sample_radial_negate(void *rec, float *X, uint16_t *H, size_t p3);
 /* --gpu-input: write_x of one D x P x P window twice with the same rng seed (jitter on): H4 the four 16-bit channels (4 x D P^2), H1
    the CT channel alone and rec its radial record (NN_RAD_REC(D) bytes). xfmt 1 fp16, 2 bf16. Exposed for tests (tests/test_gpu_input.c). */
 void sample_write_x_test(const uint8_t *ctu, int D, int P, const int64_t o[3], float mean, float isd, int hasax, const float *cyz,

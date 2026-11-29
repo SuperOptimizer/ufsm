@@ -211,6 +211,7 @@ ufsm_exe(test_latvol_nolink SUITE tests/test_latvol_nolink.c OBJS store zarr3 js
 ufsm_exe(test_lldec SUITE tests/test_lldec.c OBJS band_onfly fuse band edt nn_band z3w zarr3 store json LIBS LDLIBS CUDA)
 ufsm_exe(test_codes_grid SUITE tests/test_codes_grid.c OBJS CORE NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_mesh_phase SUITE tests/test_mesh_phase.c OBJS CORE NN LP LIBS LDLIBS CUDA DEPS ufsm)
+ufsm_exe(test_mesh_recto SUITE tests/test_mesh_recto.c OBJS CORE NN LP LIBS LDLIBS CUDA DEPS ufsm)
 ufsm_exe(test_muon SUITE tests/test_muon.c OBJS NN LP LIBS m CUDA)
 ufsm_exe(test_muonc SUITE tests/test_muonc.c OBJS NN LP LIBS m CUDA)
 ufsm_exe(test_muonx SUITE tests/test_muonx.c OBJS NN LP LIBS m CUDA)

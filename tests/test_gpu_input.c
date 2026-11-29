@@ -224,6 +224,7 @@ static int aux_check(const uint16_t *h4, const void *d_h1, const void *d_rec, in
 }
 
 int main(void) {
+    int negs = 0;   /* samples with the direction reversed (sample_radial_negate: host channels vs the record bit) */
     nn_init(0); nn_set_tf32(1); nn_set_act_bf16(1);
     int fails = 0, cases = 0, arcases = 0;
     static const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
@@ -260,6 +261,7 @@ int main(void) {
                             sample_write_x_test(ct, D, P, o, 87.5f, 1.f / 31.f, ax, cyz, cxz, perm, flip, xfmt, 1234 + (uint64_t)sym * 17 + (uint64_t)n,
                                                 t4, h1 + (size_t)n * S, recs + (size_t)n * rec);
                             for (int c = 0; c < 4; c++) memcpy(h4 + ((size_t)n * 4 + c) * S, t4 + (size_t)c * S, S * 2);
+                            if ((sym + n + ax) & 1) { sample_radial_negate(nullptr, nullptr, h4 + (size_t)n * 4 * S, S); sample_radial_negate(recs + (size_t)n * rec, nullptr, nullptr, S); negs++; }   /* "radial_sign": -1 */
                             if (xfmt == 1 && bits == 8 && ax) {   /* the scroll-axis record */
                                 const float e = axis_rec_err(t4, D, P, o, cyz, cxz, perm, flip); arcases++;
                                 if (!(e < 2e-3f)) { if (fails < 5) fprintf(stderr, "FAIL: axis record vs radial channels %.3g (shape %d sym %d)\n", e, shape, sym); fails++; }
@@ -356,6 +358,7 @@ int main(void) {
                         if (act != 1) { if (fails < 5) fprintf(stderr, "FAIL: warped writer: CT-only targets / mask differ or the warp is inactive (%d)\n", act); fails++; }
                     }
                     for (int c = 0; c < 4; c++) memcpy(h4 + ((size_t)n * 4 + c) * S, t4 + (size_t)c * S, S * 2);
+                    if ((sym / 3 + n + mode) & 1) { sample_radial_negate(nullptr, nullptr, h4 + (size_t)n * 4 * S, S); sample_radial_negate(recs + (size_t)n * rec, nullptr, nullptr, S); negs++; }   /* "radial_sign": -1, warped */
                     if (memcmp(h1 + (size_t)n * S, t4, S * 2)) { if (fails < 5) fprintf(stderr, "FAIL: warped CT channel differs (sym %d mode %d)\n", sym, mode); fails++; }
                 }
                 nn_h2d(d_h4, h4, (size_t)N * 4 * S * 2); nn_h2d(d_h1, h1, (size_t)N * S * 2); nn_h2d(d_rec, recs, (size_t)N * rec);
@@ -406,7 +409,8 @@ int main(void) {
         printf("test_gpu_input: warped axis records: worst in-plane angle %.3f rad\n", worst);
         free(ct); free(tg); free(mk); free(T); free(M); free(rec); free(t4); free(h1);
     }
-    printf("test_gpu_input: %d scroll-axis records match the radial channels\n", arcases);
+    if (!negs) { printf("test_gpu_input: FAIL: no reversed-direction samples\n"); return 1; }
+    printf("test_gpu_input: %d scroll-axis records match the radial channels; %d samples with the direction reversed (radial_sign -1)\n", arcases, negs);
     printf("test_gpu_input: ok (%d cases bit-identical: symmetries x axis x fp16/bf16 x MX-fp8/fp4 x cube/slab/2 samples, plain and --half-res pack; %d of them warped: rotation + elastic, zoom in / out, affine)\n", cases, wcases);
     return 0;
 }
