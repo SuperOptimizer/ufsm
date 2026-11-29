@@ -81,8 +81,16 @@ A/B on card 0: A = pin 14f8d76, B = 89a297a (whose ufsm output equals cde3b96's)
 | count-field 1299-u2m, s | 245 / 244 / 246 | 252 / 243 / 242 | identical |
 | fit, 4 slabs, s | 12.76 / 12.94 / 12.92 | 13.19 / 12.74 / 13.10 | delta.f32 differs: mean 0.01 vox, max 1.3; losses 0.57028 / 0.62741 / 0.60334 / 0.52192 vs 0.57031 / 0.62739 / 0.60334 / 0.52196 |
 
-The fit differences come from the 83 upstream commits (host codegen: different float sums under fast math), not from the fixes.
-They are deterministic: A vs A and B vs B are identical.
+Why fit's output moved:
+- fit is deterministic: A vs A and B vs B are byte-identical, 16 / 16 files.
+- The move is codegen. From 14f8d76 to 89a297a, all 136 release PTX texts and 661 of 722 host objects change, because the 83
+  upstream commits are microc's sm_120 round: unroll rules, registers in place, if-conversion, edge sinking.
+- In nn_fit.ptx: 28974 -> 29473 lines, fma.rn.ftz.f32 375 -> 686, mul.ftz.f32 696 -> 1045. That is more unrolled code, with
+  more of it contracted under --cuda-fast-math.
+- The fixes themselves (28c9e0f .. cde3b96) change 0 ufsm objects, and neither does unrollamp a27f479.
+- This is an intended optimisation round, and the losses agree within 4e-5, so the pin stays. Under the contraction-pin rule, an
+  unexplained output move would have been pinned back.
+- dinovol's C10 difference compared two source trees, not two pins.
 
 ## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
 
