@@ -675,7 +675,7 @@ int cmd_count_field(int argc, char **argv) {
            onto those points, the offsets interpolated linearly in z between them and faded to 0 over --axis-fix-taper native voxels
            (default 512) beyond the first / last; the ref model (--model) carries the moved table */
         FILE *af = fopen(cf_opt(argc, argv, "--axis-fix", ""), "r"); if (!af) { fprintf(stderr, "count-field: cannot read --axis-fix %s\n", cf_opt(argc, argv, "--axis-fix", "")); return 1; }
-        enum { AFN = 4096 }; static double az[AFN], ady[AFN], adx[AFN]; int nf = 0; double zz, yy, xx;
+        enum { AFN = 1024 }; double az[AFN], ady[AFN], adx[AFN]; int nf = 0; double zz, yy, xx;
         while (nf < AFN && fscanf(af, "%lf %lf %lf", &zz, &yy, &xx) == 3) { az[nf] = zz; ady[nf] = yy - cf_axis_at(g.cy, na, zz); adx[nf] = xx - cf_axis_at(g.cx, na, zz); nf++; }
         fclose(af);
         for (int i = 1; i < nf; i++) for (int k = i; k > 0 && az[k] < az[k - 1]; k--) {   /* (by z) */
