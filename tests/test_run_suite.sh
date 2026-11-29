@@ -41,7 +41,7 @@ EOF
 jrun() { JIT_WARM_ANY=1 SUITE_MANIFEST=$D/mj.txt SUITE_LOCK_DIR=$D/locks SUITE_KLOG_DIR=$D/klog timeout 120 "$R" -o "$D/out.$1" -B "$D/bin" -g 0 -F "${@:2}" > "$D/log.$1" 2>&1; echo $?; }
 pkill -P "$LP" 2> /dev/null; kill "$LP" 2> /dev/null; LP=
 check "-J without lists: runs as before" "$(jrun j1 -J 2)" 0
-check "the passing GPU test's kernel list is stored" "$(tr '\n' ' ' < "$D/klog/t_kg" 2> /dev/null)" "k_a k_b _Z15devmath_undef_kPi "
+check "the passing GPU test's kernel list is stored" "$(tr '\n' ' ' < "$D/klog/t_kg" 2> /dev/null)" "_Z15devmath_undef_kPi k_a k_b "   # (LC_ALL=C order: same on the desk and the hostfs mbox sort)
 check "-J with a list: exit 0" "$(jrun j2 -J 3)" 0
 # (_Z15devmath_undef_kPi is in tests/jit_expect_fail.txt: stored with the test's list, left out of the warm-up)
 check "the warm-up got N and the list" "$(head -1 "$D/warm.env" 2> /dev/null | cut -d' ' -f1); $(tail -n +2 "$D/warm.env" 2> /dev/null | tr '\n' ' ')" "3; k_a k_b "
