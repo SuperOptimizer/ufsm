@@ -36,14 +36,13 @@ cmd() {   # cmd SOURCE: the compile command (no -o / -c)
     *.c) x=; case "$EXACT_HOST" in *" $n "*) x=" -fno-fast-math -ffp-contract=off";; esac; case "$NOWARN" in *" $n "*) x="$x -w";; esac; echo "$HOST$x";;
   esac
 }
-# the sources in CMake's link order: src/*.c (sorted, without main.c / sysinfo_cli.c), surfcomp, nn_*.cu, lp_*.cu, then main.c,
-# sysinfo_cli.c, gen/opt_names.c (the ufsm target's own sources)
+# the sources in CMake's link order (the hostfs preset's Unix Makefiles generator: the ufsm target's own sources first): main.c,
+# sysinfo_cli.c, gen/opt_names.c, then src/*.c (sorted, without those two), surfcomp, nn_*.cu, lp_*.cu
 list() {
+  echo src/main.c; echo src/sysinfo_cli.c; echo GEN/opt_names.c
   (cd "$SRC" && for f in src/*.c; do case "$f" in src/main.c|src/sysinfo_cli.c) ;; *) echo "$f";; esac; done | LC_ALL=C sort
    echo third_party/surfcomp/surfcomp.c
-   ls src/nn_*.cu | LC_ALL=C sort; ls src/lp_*.cu | LC_ALL=C sort
-   echo src/main.c; echo src/sysinfo_cli.c)
-  echo GEN/opt_names.c
+   ls src/nn_*.cu | LC_ALL=C sort; ls src/lp_*.cu | LC_ALL=C sort)
 }
 path() { case "$1" in GEN/*) echo "$OUT/gen/${1#GEN/}";; *) echo "$SRC/$1";; esac; }
 if [ $PRINT = 1 ]; then

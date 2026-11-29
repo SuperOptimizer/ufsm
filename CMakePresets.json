@@ -40,9 +40,10 @@
     },
     {
       "name": "hostfs",
-      "displayName": "hostfs: build-hostfs/ (a STATIC ufsm for the microc hostfs image: its mcc, libc, ext libs, mux CUDA run time; x86-64-v3)",
+      "displayName": "hostfs: build-hostfs/ (a STATIC ufsm for the microc hostfs image: its mcc, libc, ext libs, mux CUDA run time; x86-64-v3; Unix Makefiles: the image has gmake, no ninja, and the link order is the generator's, so the desk and the image use the same one)",
       "inherits": "release",
       "binaryDir": "${sourceDir}/build-hostfs",
+      "generator": "Unix Makefiles",
       "toolchainFile": "${sourceDir}/cmake/hostfs.cmake",
       "cacheVariables": {"UFSM_MARCH": "x86-64-v3"}
     },
