@@ -129,7 +129,6 @@ static am_net *am_load(const char *hf, const char *base_pt) {
     const int rep = wl_overlay(d, o, ""); wl_free(o);
     if (rep != nbb) { fprintf(stderr, "atlas-mini: %d of the %d released backbone tensors replace a base tensor\n", rep, nbb); wl_free(d); return nullptr; }
     am_net *n = calloc(1, sizeof *n); int rc = 0;
-    { const char *e = getenv("UFSM_AM_GEMM8"); dv_set_gemm8(e ? atoi(e) : 0); }
     { const char *e = getenv("UFSM_AM_ATTN8"); dv_set_attn8(e ? atoi(e) : 0); }
     { const char *e = getenv("UFSM_AM_LTTUNE"); dv_gemm_tune(e ? atoi(e) : 0); }   /* UFSM_AM_LTTUNE=1: the fastest of cuBLASLt's top 16 per GEMM (C10: no gain, 14.6 vs 14.6 Mvox/s) */
     n->bb = dv_load_dict(d, p);
@@ -146,6 +145,8 @@ static am_net *am_load(const char *hf, const char *base_pt) {
         if (!bw || !bb || bw->numel != 32) rc = -1; else { n->band_w = xdev_floats(bw->data, 32); n->band_b = bb->data[0]; }
     }
     { const char *e = getenv("UFSM_AM_LP"); n->lp = e ? atoi(e) : 4; }   /* default MX-fp4 (7 GT boxes: F2 within -0.0013..+0.0017 of the fp16 port); 0 = xnet fp16 */
+    { const char *e = getenv("UFSM_AM_GEMM8"); const int g8 = e ? atoi(e) : n->lp != 0; dv_set_gemm8(g8);   /* (the MX default: fp16 with UFSM_AM_LP=0) */
+      if (g8) fprintf(stderr, "atlas-mini: ViT linears on cuBLASLt MXFP8 (UFSM_AM_GEMM8)\n"); }
     if (!rc && n->lp) {
         if (n->lp != 4 && n->lp != 8) { fprintf(stderr, "atlas-mini: UFSM_AM_LP 4 or 8\n"); rc = -1; }
         const wl_tensor *f = need(d, "decoder.block0.first.weight"), *k = need(d, "decoder.block0.skip.weight"), *s2 = need(d, "decoder.block0.second.weight"),
@@ -158,7 +159,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
             n->lw0s = xdev_floats(s2->data, s2->numel); n->lwr1 = xdev_floats(r1->data, r1->numel); n->lwr2 = xdev_floats(r2->data, r2->numel); n->lzero = xdev_floats(z, 32);
             nn_set_prec(n->lp == 4 ? 3 : 2);
             const char *se = getenv("UFSM_AM_STEM"); const int sb = se ? atoi(se) : n->lp;   /* the conv stem's full-res blocks: the same format unless set */
-            dv_set_mx(sb); if (sb) fprintf(stderr, "atlas-mini: conv-stem full-resolution blocks on MX-fp%d (UFSM_AM_STEM)\n", sb);
+            dv_set_mx(sb); { const char *m = getenv("UFSM_AM_STEMS"); dv_set_mx_stages(m ? atoi(m) : 1); } if (sb) fprintf(stderr, "atlas-mini: conv-stem full-resolution blocks on MX-fp%d (UFSM_AM_STEM)\n", sb);
             fprintf(stderr, "atlas-mini: full-resolution decoder tail on MX-fp%d storage (UFSM_AM_LP)\n", n->lp);
         }
     }
@@ -243,11 +244,12 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
     const int e = T / 8;
     xt tok = {.p = (void *)dv_tokens(n->bb), .n = 1, .d = e, .h = e, .w = e, .c = 480};
     xt a = cgn_fwd(&n->tok, tok, nullptr), x = block_fwd(&n->bottom, a); xt_free(&a);
+    if (g_prof > 1) prof_mark(8);
     const ablock *bl[3] = {&n->b2, &n->b1, &n->b0}; const xconv *up[3] = {&n->up2, &n->up1, &n->up0}; const cgn *sk[3] = {&n->sk2, &n->sk1, &n->sk0};
     for (int l = 0; l < 3; l++) {
         xt u = xconv_fwd(up[l], x, nullptr, XA_NONE); xt_free(&x);
         xt s = cgn_fwd(sk[l], skip_xt(n->bb, 2 - l), nullptr);
-        if (l == 2) prof_mark(1);
+        if (l == 2) prof_mark(g_prof > 1 ? 11 : 1);
         if (l == 2 && n->lp && !nrm_dev && !getenv("UFSM_AM_NOTAIL")) {   /* the MX tail (the normal head stays on the xnet path) */
             const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
             xt ct = xinput_u8(u8_dev, 1, T, T, T, &lo, &hi, &sa, &sb);
@@ -261,6 +263,7 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
             xt c2 = xconcat(c, ct8); xt_free(&c); xt_free(&ct8); c = c2;
         }
         x = block_fwd(bl[l], c); xt_free(&c);
+        if (g_prof > 1 && l < 2) prof_mark(9 + l);
     }
     xt r = block_fwd(&n->refine, x); xt_free(&x);
     xhead(r, n->band_w, n->band_b, band_dev);
@@ -434,6 +437,7 @@ int cmd_atlas_mini(int argc, char **argv) {
         if (fclose(c.f)) rc = -1;
         const double dt = am_now() - t0;
         fprintf(stderr, "atlas-mini: %dx%dx%d, %d windows run, %d empty, %.1f s, %.2f Mvox/s\n", Z, Y, X, nrun, nskip, dt, nb / dt / 1e6);
+        if (g_prof > 1) fprintf(stderr, "atlas-mini: decoder ms per window: tokens + bottom %.1f, /4 level %.1f, /2 level %.1f, up0 + skip0 %.1f\n", 1e3 * g_pt[8] / nrun, 1e3 * g_pt[9] / nrun, 1e3 * g_pt[10] / nrun, 1e3 * g_pt[11] / nrun);
         if (g_prof > 0) dv_prof_report(nrun);
         if (g_prof > 0) fprintf(stderr, "atlas-mini: per window ms: backbone %.1f, decoder /8../2 %.1f, full-res tail %.1f (MX: in %.1f, block0 convs %.1f, block0 out %.1f, refine convs %.1f, out + head %.1f)\n", 1e3 * g_pt[0] / nrun, 1e3 * g_pt[1] / nrun, 1e3 * g_pt[2] / nrun, 1e3 * g_pt[3] / nrun, 1e3 * g_pt[4] / nrun, 1e3 * g_pt[5] / nrun, 1e3 * g_pt[6] / nrun, 1e3 * g_pt[7] / nrun);
         free(v); am_free(n); return rc ? 1 : 0;

@@ -127,33 +127,48 @@ extern "C" void am_out_head(int bits, const void *yq, size_t S, const float *g, 
 
 /* the dinovol conv stem's full-resolution blocks on MX (src/dinovol_net.c bblock_fwd_mx): fp16 NDHWC 32 ch -> MX rows; channel LayerNorm
    (+ fp16 residual) (ReLU) of MX rows into MX rows and / or fp16 NDHWC */
-template <int B> __global__ void k_am_h16_to_mx(const __half *x, size_t S, uint8_t *y) {
+template <int B, int C> __global__ void k_am_h16_to_mx(const __half *x, size_t S, uint8_t *y) {   /* C 32 / 64 / 128: rows blk S + v */
     const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
-    float r[32];
+    uint8_t *sc = mx_sc<B>(y, 1, C, S);
 #pragma unroll
-    for (int k = 0; k < 32; k += 2) { const __half2 h = *(const __half2 *)(x + v * 32 + k); r[k] = __low2float(h); r[k + 1] = __high2float(h); }
-    mx_store_row_b<B>(y, mx_sc<B>(y, 1, 32, S), v, 32, r);
-}
-template <int B> __global__ void k_am_ln_mx(const uint8_t *yq, size_t S, const float *w, const float *b, float eps, const __half *res, int relu, uint8_t *oq, __half *o16) {
-    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
-    float r[32]; mx_load_row_b<B>(yq, mx_sc<B>((uint8_t *)yq, 1, 32, S), v, 32, r);
-    float m = 0.f; for (int c = 0; c < 32; c++) m += r[c]; m *= 1.f / 32.f;
-    float q = 0.f; for (int c = 0; c < 32; c++) { const float d = r[c] - m; q += d * d; }
-    const float is = rsqrtf(q * (1.f / 32.f) + eps);
+    for (int bk = 0; bk < C / 32; bk++) {
+        float r[32];
 #pragma unroll
-    for (int c = 0; c < 32; c++) { float t = (r[c] - m) * is * w[c] + b[c]; if (res) t += __half2float(res[v * 32 + c]); r[c] = relu ? fmaxf(t, 0.f) : t; }
-    if (o16) {
-#pragma unroll
-        for (int c = 0; c < 32; c += 2) *(__half2 *)(o16 + v * 32 + c) = __floats2half2_rn(r[c], r[c + 1]);
+        for (int k = 0; k < 32; k += 2) { const __half2 h = *(const __half2 *)(x + v * C + bk * 32 + k); r[k] = __low2float(h); r[k + 1] = __high2float(h); }
+        mx_store_row_b<B>(y, sc, (size_t)bk * S + v, 32, r);
     }
-    if (oq) mx_store_row_b<B>(oq, mx_sc<B>(oq, 1, 32, S), v, 32, r);
 }
-extern "C" void am_h16_to_mx(int bits, const void *x, size_t S, void *y) {
-    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
-    if (bits == 4) k_am_h16_to_mx<4><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else k_am_h16_to_mx<8><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y);
+template <int B, int C> __global__ void k_am_ln_mx(const uint8_t *yq, size_t S, const float *w, const float *b, float eps, const __half *res, int relu, uint8_t *oq, __half *o16) {
+    const size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (v >= S) return;
+    const uint8_t *isc = mx_sc<B>((uint8_t *)yq, 1, C, S); float r[32];
+    float m = 0.f;   /* (C 32: the sums in the order of the one-row version) */
+    for (int bk = 0; bk < C / 32; bk++) { mx_load_row_b<B>(yq, isc, (size_t)bk * S + v, 32, r); for (int c = 0; c < 32; c++) m += r[c]; }
+    m *= 1.f / C;
+    float q = 0.f;
+    for (int bk = 0; bk < C / 32; bk++) { mx_load_row_b<B>(yq, isc, (size_t)bk * S + v, 32, r); for (int c = 0; c < 32; c++) { const float d = r[c] - m; q += d * d; } }
+    const float is = rsqrtf(q * (1.f / C) + eps);
+    uint8_t *osc = oq ? mx_sc<B>(oq, 1, C, S) : nullptr;
+    for (int bk = 0; bk < C / 32; bk++) {
+        mx_load_row_b<B>(yq, isc, (size_t)bk * S + v, 32, r);
+        const int c0 = bk * 32;
+#pragma unroll
+        for (int c = 0; c < 32; c++) { float t = (r[c] - m) * is * w[c0 + c] + b[c0 + c]; if (res) t += __half2float(res[v * C + c0 + c]); r[c] = relu ? fmaxf(t, 0.f) : t; }
+        if (o16) {
+#pragma unroll
+            for (int c = 0; c < 32; c += 2) *(__half2 *)(o16 + v * C + c0 + c) = __floats2half2_rn(r[c], r[c + 1]);
+        }
+        if (oq) mx_store_row_b<B>(oq, osc, (size_t)bk * S + v, 32, r);
+    }
 }
-extern "C" void am_ln_mx(int bits, const void *yq, size_t S, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16) {
+extern "C" void am_h16_to_mx(int bits, const void *x, size_t S, int C, void *y) {
     const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
-    if (bits == 4) k_am_ln_mx<4><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, w, b, eps, (const __half *)res, relu, (uint8_t *)oq, (__half *)o16);
-    else k_am_ln_mx<8><<<nb, 128, 0, st>>>((const uint8_t *)yq, S, w, b, eps, (const __half *)res, relu, (uint8_t *)oq, (__half *)o16);
+    if (bits == 4) { if (C == 32) k_am_h16_to_mx<4, 32><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else if (C == 64) k_am_h16_to_mx<4, 64><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else k_am_h16_to_mx<4, 128><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); }
+    else { if (C == 32) k_am_h16_to_mx<8, 32><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else if (C == 64) k_am_h16_to_mx<8, 64><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); else k_am_h16_to_mx<8, 128><<<nb, 128, 0, st>>>((const __half *)x, S, (uint8_t *)y); }
+}
+extern "C" void am_ln_mx(int bits, const void *yq, size_t S, int C, const float *w, const float *b, float eps, const void *res, int relu, void *oq, void *o16) {
+    const unsigned nb = (unsigned)((S + 127) / 128); cudaStream_t st = (cudaStream_t)xnet_stream();
+#define LNA (const uint8_t *)yq, S, w, b, eps, (const __half *)res, relu, (uint8_t *)oq, (__half *)o16
+    if (bits == 4) { if (C == 32) k_am_ln_mx<4, 32><<<nb, 128, 0, st>>>(LNA); else if (C == 64) k_am_ln_mx<4, 64><<<nb, 128, 0, st>>>(LNA); else k_am_ln_mx<4, 128><<<nb, 128, 0, st>>>(LNA); }
+    else { if (C == 32) k_am_ln_mx<8, 32><<<nb, 128, 0, st>>>(LNA); else if (C == 64) k_am_ln_mx<8, 64><<<nb, 128, 0, st>>>(LNA); else k_am_ln_mx<8, 128><<<nb, 128, 0, st>>>(LNA); }
+#undef LNA
 }
