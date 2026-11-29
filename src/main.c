@@ -298,6 +298,7 @@ static int usage(void) {
         "  ufsm annot-export ANN.json [--fib F] [--pairs T] [--gate B --level L] [--points DIR --like R K --level L]   annotations -> fitter votes / gate boxes / sparse codes\n"
         "  ufsm annot-regions OUT.tsv [--judge T.tsv ..] [--wrapcheck W --wraps D --um0 U]   flagged regions (fibre judge, wrap check) for annotate-serve --regions\n"
         "  ufsm fields-derive IN OUT [--normal 1] [--density 1] [--r 2]   a fit-field set with t0..t5 / sp from the phase gradient (netsplit ablation)\n"
+        "  ufsm field-fill IN OUT [--conf 0.3] [--reach 1] [--tol 0.25]   hole fill of low-confidence phase cells along the sheet normal (opt-in field prep)\n"
         "  ufsm gt-trans ROOT CTKEY CTUM CODEROOT CODEKEY CODEUM CENTREKEY CENTREUM BOXES SCROLL BOXUM OUT.tsv [--rv R K] [--fh R K --fv R K]   CT peaks / recto-verso / fibre flips per GT turn by gap\n"
         "  ufsm wrap-check <model> <fields-dir> [--ct ROOT KEY --ct-um U] [--codes ROOT KEY]   duplicate / merged wraps: CT peaks between adjacent wraps along radial rays\n"
         "  ufsm wrap-xsec <out.jpg> --ct ROOT KEY --level L --z Z [--crop y,x,h,w] R,G,B:TIFXYZ ...   mesh cross-sections drawn on one axial CT slice\n"
@@ -5024,6 +5025,7 @@ int cmd_atlas_face(int argc, char **argv);    /* src/atlas.c */
 int cmd_atlas_verso(int argc, char **argv);   /* src/atlas.c */
 int cmd_gt_trans(int argc, char **argv);   /* src/gttrans.c */
 int cmd_fields_derive(int argc, char **argv);   /* src/fieldsderive.c */
+int cmd_field_fill(int argc, char **argv);   /* src/fieldsfill.c */
 int cmd_annotate_serve(int argc, char **argv);   /* src/annot.c */
 int cmd_annot_export(int argc, char **argv);   /* src/annot_export.c */
 int cmd_gt_anchors(int argc, char **argv);   /* src/anchors.c */
@@ -5129,6 +5131,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "atlas-verso")) return cmd_atlas_verso(argc, argv);
     if (!strcmp(cmd, "gt-trans")) return cmd_gt_trans(argc, argv);
     if (!strcmp(cmd, "fields-derive")) return cmd_fields_derive(argc, argv);
+    if (!strcmp(cmd, "field-fill")) return cmd_field_fill(argc, argv);
     if (!strcmp(cmd, "annotate-serve")) return cmd_annotate_serve(argc, argv);
     if (!strcmp(cmd, "annot-export")) return cmd_annot_export(argc, argv);
     if (!strcmp(cmd, "gt-anchors")) return cmd_gt_anchors(argc, argv);
