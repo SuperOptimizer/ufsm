@@ -81,5 +81,5 @@ if [ -z "$J" ] && [ -r /sys/fs/cgroup/cpu.max ]; then read -r q p < /sys/fs/cgro
 if [ -z "$J" ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]; then q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us); p=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us); [ "$q" -gt 0 ] && J=$(( (q + p - 1) / p )); fi
 [ -z "$J" ] && J=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)
 [ "$J" -ge 1 ] 2> /dev/null || J=1
-echo "hostfs-make: $(list | wc -l | tr -d ' ') objects, make -j $J in $OUT (ROOT=$ROOT, mcc rev $REV)"
+echo "hostfs-make: $(list | wc -l | tr -d ' ') objects, make -j $J in $OUT (ROOT=${ROOT:-/}, mcc rev $REV)"
 cd "$OUT" && exec ${MAKE:-make} -f hostfs.mk -j "$J"

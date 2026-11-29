@@ -6,6 +6,28 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Building ufsm on a pod without CMake: scripts/toolchain/hostfs-make.sh (2026-11-29, branch podbuild-20261129)
+
+The microc hostfs image (RunPod template rf87mmy5a7) has mcc, its libc, make, ar / ld, sh / awk / sed, but no CMake (C++).
+`scripts/toolchain/hostfs-make.sh` (POSIX sh) globs the sources as CMakeLists.txt does (src/*.c, surfcomp, nn_*.cu, lp_*.cu, main.c /
+sysinfo_cli.c, gen/opt_names.c written as cmake/optnames.cmake writes it), applies the hostfs preset's flag classes (fast-math host,
+UFSM_EXACT_HOST zarr3, UFSM_EXACT_CU -fmad=false, nn_flat's per-thread stream, surfcomp -w), writes OUT/hostfs.mk in CMake's link order
+and runs make with -j = the cgroup's cpu.max CPUs. Drift guard: tests/test_hostfs_make.sh (CPU, fast tier; SKIP without a rootfs /
+cmake) configures the preset and compares every compile command, the order, the link flags and gen/opt_names.c with `--print`.
+
+| build | where | time | sha256 (16) |
+|---|---|---|---|
+| cmake --preset hostfs, -j 6 | desk, 39d1452 rootfs | 33 s | 9df8c17a6ad953c4 |
+| hostfs-make.sh, -j 6 | desk, same rootfs (host sh / make) | 33 s | 9df8c17a6ad953c4 |
+| hostfs-make.sh, -j 6 | desk, inside that rootfs (bwrap) | 32 s | 9df8c17a6ad953c4 |
+| hostfs-make.sh, -j 6 | desk, inside the v1 image's rootfs, tree at /workspace/u | 34 s | e05e81b541f3f433 |
+| hostfs-make.sh, -j 11 (cpu.max 10.2) | secure RTX PRO 4000 pod, v1 image | 75 s | e05e81b541f3f433 |
+
+All byte-identical within a rootfs (the v1 image's mcc differs from 39d1452's, and -g records the paths, hence the second hash). The
+pod binary then passed podcheck 8/8 (gpu-train included); pod cost $0.058 (368 s), plus $0.016 for two aborted tries (a script bug and
+mbox tar having no -z: use `gunzip -c | tar xf -`). Source transfer: `git archive HEAD src third_party scripts/toolchain/hostfs-make.sh`
+(3.9 MB) piped over ssh; `ufsm get` of a GitHub archive URL fails (streamed, no Content-Length: store.c wants a size).
+
 ## ScribblePU's Brier-nnPU ink loss: train --ink-loss brier-nnpu (2026-11-28, branch inkpu-20261128, inklabelfix)
 
 The positive-unlabelled ink loss of ScribblePU (github.com/DomRusso2/scribble-pu, MIT; README sections 1-2; villa_pr/brier_nnpu.py
