@@ -2396,17 +2396,23 @@ static void gc_report(gpu_state *d, int step) {   /* the tasks' cosines at the h
    not convolution reach), then exits. UFSM_ERF_REPEAT=1 forwards the unperturbed window twice instead (the noise floor: 0 if the forward
    is deterministic); UFSM_ERF_GNFROZEN=1 normalises the perturbed forward with the base forward's GroupNorm statistics (the convolution
    reach alone, no window-statistics coupling) */
-static void erf_probe(gpu_state *d, shape5 ls, int P) {
-    if (!g_lat_hs || !d->lgc || ls.n != 1) { fprintf(stderr, "UFSM_ERF: --lat with the streamed head, --B 1\n"); exit(2); }
-    const float delta = (float)atof(getenv("UFSM_ERF")); const int rep = ufsm_env_on("UFSM_ERF_REPEAT"), gnf = ufsm_env_on("UFSM_ERF_GNFROZEN"); float *gns = nullptr;
-    const int Dc = g_Pz / 4, Hc = P / 4, st = g_hs_z / 4 > 0 ? g_hs_z / 4 : 1, CH = unet_cfg_of(d->u)->cout, C = CH < 16 ? CH : 16; const size_t pl = (size_t)Hc * Hc, nc = (size_t)Dc * pl;
-    _Float16 *base = malloc(nc * C * 2), *ch = malloc((size_t)st * pl * CH * 2);   /* (the first 16 head channels: the task outputs, not the guide coefficients) */ float *m = calloc(nc, sizeof(float));
+static int g_erf_every, g_erf_step, g_erf_done = -1;   /* --erf-every N (base model v0, 2026-11-29): the probe every N steps on the first GPU, logged, training goes on */
+static void erf_probe(gpu_state *d, shape5 ls, int P, int ret) {
+    const int vox = !g_lat_hs && g_head_slab && d->hs_lg;   /* a voxel net with head slabs (base model v0, 2026-11-29): cells = 4^3 voxel blocks, each read at
+                                                               its voxel (1, 1, 1) (the full per-voxel base would be 16 P^3 x 2 B on the host) */
+    if ((!vox && (!g_lat_hs || !d->lgc)) || ls.n != 1) { fprintf(stderr, "UFSM_ERF: --lat with the streamed head or a voxel net with head slabs, --B 1\n"); exit(2); }
+    const float delta = ret ? 1.f : (float)atof(getenv("UFSM_ERF")); const int rep = !ret && ufsm_env_on("UFSM_ERF_REPEAT"), gnf = ret || ufsm_env_on("UFSM_ERF_GNFROZEN"); float *gns = nullptr;
+    /* ret (--erf-every): delta 1, GroupNorm frozen at the base window's statistics, the centre perturbed; the 16 perturbed input rows are restored */
+    const int Dc = g_Pz / 4, Hc = P / 4, st = vox ? g_hs_z : g_hs_z / 4 > 0 ? g_hs_z / 4 : 1, CH = unet_cfg_of(d->u)->cout, C = CH < 16 ? CH : 16; const size_t pl = (size_t)Hc * Hc, nc = (size_t)Dc * pl;
+    _Float16 *base = malloc(nc * C * 2), *ch = malloc((size_t)st * (vox ? (size_t)P * P : pl) * CH * 2);   /* (the first 16 head channels: the task outputs, not the guide coefficients) */ float *m = calloc(nc, sizeof(float));
     if (!base || !ch || !m) { fprintf(stderr, "UFSM_ERF: host memory\n"); exit(2); }
+    static uint8_t sav[16 * 16 * 16 * 4];   /* (ret: the perturbed rows' original bytes) */
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && !rep) {   /* the central 4^3 cells of the CT channel (B 1: [Pz][P][P] in the upload's format) */
             const int cor = ufsm_env_on("UFSM_ERF_CORNER"), z0 = cor ? 0 : 2 * Dc - 8, y0 = cor ? 0 : 2 * Hc - 8; const size_t xb = xbytes(); uint8_t row[16 * 4];   /* (UFSM_ERF_CORNER=1: the (0, 0, 0) block) */
             for (int z = z0; z < z0 + 16; z++) for (int y = y0; y < y0 + 16; y++) {
                 const size_t o = (((size_t)z * P + y) * P + y0) * xb; nn_sync(); nn_d2h(row, (char *)d->x + o, 16 * xb);
+                if (ret) memcpy(sav + ((size_t)(z - z0) * 16 + (y - y0)) * 16 * xb, row, 16 * xb);
                 for (int k = 0; k < 16; k++) {
                     if (g_xfmt == 1) { _Float16 h; memcpy(&h, row + 2 * k, 2); h = (_Float16)((float)h + delta); memcpy(row + 2 * k, &h, 2); }
                     else if (g_xfmt == 2) { uint16_t b; memcpy(&b, row + 2 * k, 2); uint32_t u = (uint32_t)b << 16; float v; memcpy(&v, &u, 4); v += delta; memcpy(&u, &v, 4); b = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16); memcpy(row + 2 * k, &b, 2); }
@@ -2418,7 +2424,21 @@ static void erf_probe(gpu_state *d, shape5 ls, int P) {
         if (pass == 1 && gnf) { unet_gn_freeze(d->u, gns); unet_gn_freeze_train(d->u, 1); }   /* the perturbed forward normalised with the base window's statistics */
         unet_forward_x(d->u, d->x, ls, 1, g_xfmt != 0);
         if (pass == 0 && gnf) { gns = malloc(unet_gn_nstats(d->u) * sizeof(float)); if (!gns || unet_gn_stats_get(d->u, gns)) { fprintf(stderr, "UFSM_ERF_GNFROZEN: no GroupNorm statistics\n"); exit(2); } }
-        for (int f0 = 0; f0 < Dc; f0 += st) { const int f1 = f0 + st < Dc ? f0 + st : Dc; const size_t n = (size_t)(f1 - f0) * pl;
+        if (vox) for (int z0 = 0; z0 < g_Pz; z0 += st) {   /* voxel planes [z0, z1): the head per slab into hs_lg, the cells' sample voxels */
+            const int z1 = z0 + st < g_Pz ? z0 + st : g_Pz; const size_t n = (size_t)(z1 - z0) * P * P;
+            if (unet_head_fwd_z(d->u, z0, z1, d->hs_lg)) { fprintf(stderr, "UFSM_ERF: the head is not covered per slab\n"); exit(2); }
+            nn_sync(); nn_d2h(ch, d->hs_lg, n * CH * 2);
+            for (int z = z0; z < z1; z++) { if ((z & 3) != 1) continue;
+                for (int y = 1; y < P; y += 4) for (int x = 1; x < P; x += 4) {
+                    const size_t vi = ((size_t)(z - z0) * P + y) * P + x, cell = ((size_t)(z >> 2) * Hc + (y >> 2)) * Hc + (x >> 2);
+                    for (int c = 0; c < C; c++) {
+                        if (pass == 0) base[(size_t)c * nc + cell] = ch[(size_t)c * n + vi];
+                        else { const float a = fabsf((float)ch[(size_t)c * n + vi] - (float)base[(size_t)c * nc + cell]); if (a > m[cell]) m[cell] = a; }
+                    }
+                }
+            }
+        }
+        if (!vox) for (int f0 = 0; f0 < Dc; f0 += st) { const int f1 = f0 + st < Dc ? f0 + st : Dc; const size_t n = (size_t)(f1 - f0) * pl;
             if (unet_head_fwd_z(d->u, f0, f1, d->lgc)) { fprintf(stderr, "UFSM_ERF: the head is not covered per chunk\n"); exit(2); }
             nn_sync(); nn_d2h(ch, d->lgc, n * CH * 2);
             for (int c = 0; c < C; c++) for (size_t i = 0; i < n; i++) {
@@ -2446,12 +2466,20 @@ static void erf_probe(gpu_state *d, shape5 ls, int P) {
         double cm = 0, cmin = 1e30; for (int k = 1; k < 9; k++) { cm += bm[k] / 8; cmin = fmin(cmin, bm[k]); }
         if (ufsm_env_on("UFSM_ERF_CORNER")) fprintf(stderr, "erf: corner (0,0,0) perturbed: self %.3e, centre %.3e, far corner %.3e -> centre / corner %.3f, far corner / corner %.3f\n", bm[1], bm[0], bm[8], bm[0] / bm[1], bm[8] / bm[1]);
         else fprintf(stderr, "erf: centre perturbed: self %.3e, corners mean %.3e min %.3e -> corner / centre mean %.3f min %.3f\n", bm[0], cm, cmin, cm / bm[0], cmin / bm[0]);
+        if (ret) fprintf(stderr, "erf step %d: corner / centre mean %.3f min %.3f (centre self %.3e)\n", g_erf_step, cm / bm[0], cmin / bm[0], bm[0]);
     }
     double fl = 0; size_t fn = 0; for (int r = rlast - rlast / 8; r <= rlast; r++) { fl += sh[r]; fn += cn[r]; }
     double s0 = cn[0] ? sh[0] / cn[0] : 0; int r1 = -1, r01 = -1; for (int r = 0; r <= rlast; r++) if (cn[r]) { const double mu = sh[r] / cn[r]; if (r1 < 0 && mu < 0.01 * s0) r1 = r; if (r01 < 0 && mu < 0.001 * s0) r01 = r; }
     fprintf(stderr, "erf: summary: centre %.3e, mass radii r50 %d r90 %d r99 %d cells, shell mean < 1%% of centre at r %d, < 0.1%% at r %d, far floor (r >= %d) %.3e (%.2e of centre)\n",
             s0, r50, r90, r99, r1, r01, rlast - rlast / 8, fn ? fl / fn : 0, fn && s0 > 0 ? fl / fn / s0 : 0);
-    exit(0);
+    if (!ret) exit(0);
+    {   /* ret: the input as it was, GroupNorm live again, host buffers freed; the step's own forward follows */
+        const int cor = ufsm_env_on("UFSM_ERF_CORNER"), z0 = cor ? 0 : 2 * Dc - 8, y0 = cor ? 0 : 2 * Hc - 8; const size_t xb = xbytes();
+        for (int z = z0; z < z0 + 16; z++) for (int y = y0; y < y0 + 16; y++)
+            nn_h2d((char *)d->x + (((size_t)z * P + y) * P + y0) * xb, sav + ((size_t)(z - z0) * 16 + (y - y0)) * 16 * xb, 16 * xb);
+        nn_sync(); unet_gn_freeze_train(d->u, 0); unet_gn_freeze(d->u, nullptr);
+        free(gns); free(base); free(ch); free(m); free(sh); free(sx); free(cn);
+    }
 }
 static void skip_tiles(gpu_state *d, int B, int P) {   /* --skip-empty: the window's tile masks from its CT channel d->x */
     const float t = d->skthr[d->cur]; const int nl = d->side >= 0 && g_split_top ? g_split_top : unet_cfg_of(d->u)->nlev;
@@ -2583,7 +2611,7 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         lg = d->lgf;
     } else if (g_lat) {   /* --lat: x the full-resolution CT channel */
         nn_ptick("other: before the forward"); const shape5 ls = {B, unet_cfg_of(d->u)->cin, g_Pz / 4, P / 4, P / 4};
-        if (train && getenv("UFSM_ERF")) erf_probe(d, ls, P);   /* (exits) */
+        if (train && getenv("UFSM_ERF")) erf_probe(d, ls, P, 0);   /* (exits) */
         if (g_skip_thr >= 0) skip_tiles(d, B, P);   /* --skip-empty: this window's tile masks from its CT channel (each card its half + halo; under --split the levels
                                     below --split-top, the whole-window levels stay dense); kept through the backward (the next build replaces them) */
         if (d->ssl_win) ssl_teacher(d, ls, P);   /* --ssl, an unlabelled window: the teacher's targets, the student's masked input */
@@ -2596,6 +2624,8 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         if (g_lsplit) unet_split_head_halo(d->u, split_halo_k, 2);   /* (the 2 halo cells next to the cut: the head slabs' band reads them) */
     }   /* --lat: x the full-resolution CT channel */
     else {
+        if (train && g_head_slab && (getenv("UFSM_ERF") || (g_erf_every > 0 && d == g_G0 && g_erf_step % g_erf_every == 0 && g_erf_step != g_erf_done)))
+            { const shape5 es = {1, xs.c, g_Pz, P, P}; erf_probe(d, es, P, !getenv("UFSM_ERF")); g_erf_done = g_erf_step; }   /* (UFSM_ERF: exits; before ssl_teacher masks the input) */
         if (d->ssl_win) ssl_teacher(d, xs, P);   /* --ssl on the voxel net (2026-11-23): the teacher on the whole window, the student's CT masked; the
                                                     head slabs run as on a labelled window (the unlabelled window's masks are empty: zero loss) */
         lg = unet_forward_x(d->u, d->x, xs, train, g_xfmt != 0);
@@ -3964,6 +3994,7 @@ int cmd_train(int argc, char **argv) {
            step itself. Labelled windows train as before (no side-head gradient); a resumed net keeps its head */
         g_ssl = opt_atoi("--ssl", opt(argc, argv, "--ssl", "0")); g_ssl_lev = opt_atoi("--ssl-level", opt(argc, argv, "--ssl-level", "1"));
         g_ssl_w = (float)opt_atof("--ssl-weight", opt(argc, argv, "--ssl-weight", "0.5")); g_ssl_mask = (float)opt_atof("--ssl-mask", opt(argc, argv, "--ssl-mask", "0.4"));
+        g_erf_every = opt_atoi("--erf-every", opt(argc, argv, "--erf-every", "0"));   /* (voxel nets with head slabs: the whole-window ERF every N steps on the first GPU) */
         g_ssl_bv = opt_atoi("--ssl-block", opt(argc, argv, "--ssl-block", "16")); g_ssl_var = (float)opt_atof("--ssl-var", opt(argc, argv, "--ssl-var", "1"));
         g_ssl_npts = opt_atoi("--ssl-points", opt(argc, argv, "--ssl-points", "65536")); g_ssl_jit = (float)opt_atof("--ssl-jit", opt(argc, argv, "--ssl-jit", "1"));
         g_ssl_views = opt_atoi("--ssl-views", opt(argc, argv, "--ssl-views", "1")); g_ssl_vshift = (float)opt_atof("--ssl-view-shift", opt(argc, argv, "--ssl-view-shift", "0.125"));
@@ -6004,6 +6035,7 @@ int cmd_train(int argc, char **argv) {
     double *viks = nullptr; double acc_pu = 0, acc_pun = 0, acc_puc = 0; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
     train_unread_flags(argc, argv);
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
+        g_erf_step = step;
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */
         if (step == step0 + 2 && ink_keep) {   /* (the ink's budget once the first step's buffers exist: see ink_keep above) */
             const size_t b = inkfly_gpu_budget_from_free(ink_keep);
