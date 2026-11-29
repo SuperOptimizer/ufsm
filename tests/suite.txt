@@ -421,7 +421,7 @@ test_split_gnbwd                               | gpu,smoke    |     2 | ./$B/tes
 test_formats                                   | smoke        |     1 | ./tests/test_formats.sh
 test_pyramid_rel                               |              |     1 | ./$B/test_pyramid_rel $TMPDIR/pyramid_rel
 test_ct_zslabs                                 |              |     1 | ./$B/test_ct_zslabs $TMPDIR/ct_zslabs
-test_zarr                                      | smoke        |     1 | ./tests/test_zarr.sh
+test_zarr                                      | smoke        |     4 | ./tests/test_zarr.sh
 test_predict_feather                           | gpu          |    10 | ./$B/test_predict_feather ./$B/ufsm
 test_predict_det                               | gpu          |    11 | ./$B/test_predict_det ./$B/ufsm
 test_strip_gpu                                 | gpu          |    10 | ./$B/test_strip_gpu
