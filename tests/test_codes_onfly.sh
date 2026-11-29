@@ -80,6 +80,7 @@ for m in ras mesh; do
     --log-every 1 --save-every 100 --seed 1 --gpu 0 > dn-$m.log 2>&1 || { echo "FAIL: dino-train on the $m codes ($D/dn-$m.log)"; tail -3 dn-$m.log; exit 1; }
   grep -oE '^step [0-9]+ gt [0-9.]+ var [0-9.]+ pos [0-9.-]+ neg [0-9.-]+ anchors [0-9]+' dn-$m.log > dn-$m.loss || true
 done
+for m in ras mesh; do [ -s dn-$m/last.ckpt ] && ! grep -q 'cannot save' dn-$m.log || { echo "FAIL: dino-train wrote no checkpoint ($D/dn-$m.log)"; grep -m1 'cannot save\|unet_save' dn-$m.log; exit 1; }; done
 grep -q 'codes from the meshes' dn-mesh.log || { echo "FAIL: dino-train did not open the mesh codes ($D/dn-mesh.log)"; exit 1; }
 [ "$(wc -l < dn-ras.loss)" = 3 ] && ! grep -q 'anchors 0$' dn-ras.loss || { echo "FAIL: dino-train: no GT anchors on the raster codes ($D/dn-ras.log)"; exit 1; }
 if ! cmp -s dn-ras.loss dn-mesh.loss; then   # (under the default fast math the stamp and the raster may differ in <= 1e-4 of the voxels, above)
