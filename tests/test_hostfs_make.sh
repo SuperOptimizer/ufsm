@@ -3,12 +3,12 @@
 # hostfs`: configure the preset into a temporary build dir (compile_commands.json, plus ninja's link line for ufsm), then compare, per
 # object of the ufsm target, the source list, their order (the link order) and each command with -MD / -MT / -MF / -o / -c removed,
 # against hostfs-make.sh --print run with the same ROOT / OUT. Any difference fails (the two would diverge silently otherwise), and so
-# does a gen/opt_names.c that differs from cmake/optnames.cmake's. Needs a hostfs rootfs (UFSM_HOSTFS, else ~/microc-main/build/hostfs/rootfs)
+# does a gen/opt_names.c that differs from cmake/optnames.cmake's. Needs a hostfs rootfs (UFSM_HOSTFS, else /vesuvius/ufsm/hostfs/rootfs: the desk copy the image build refreshes)
 # and cmake + ninja: without them SKIP (exit 77).
 set -uo pipefail
-S=$(cd "$(dirname "$0")/.." && pwd); R=${UFSM_HOSTFS:-$HOME/microc-main/build/hostfs/rootfs}
-[ -x "$R/usr/mcc" ] || { echo "test_hostfs_make: SKIP (no hostfs rootfs at $R)"; exit 77; }
-command -v cmake > /dev/null && command -v ninja > /dev/null || { echo "test_hostfs_make: SKIP (no cmake / ninja)"; exit 77; }
+S=$(cd "$(dirname "$0")/.." && pwd); R=${UFSM_HOSTFS:-/vesuvius/ufsm/hostfs/rootfs}
+[ -x "$R/usr/mcc" ] || { echo "test_hostfs_make: SKIP: no hostfs rootfs at $R (UFSM_HOSTFS)"; exit 77; }
+command -v cmake > /dev/null && command -v ninja > /dev/null || { echo "test_hostfs_make: SKIP: no cmake / ninja"; exit 77; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/hostfs_make.XXXXXX"); trap 'case "$T" in /*/hostfs_make.*) rm -rf -- "$T";; esac' EXIT
 B=$T/build
 UFSM_HOSTFS=$R cmake -S "$S" -B "$B" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$S/cmake/hostfs.cmake" -DCMAKE_BUILD_TYPE=Release -DUFSM_MARCH=x86-64-v3 \
@@ -32,7 +32,7 @@ if ! cmp -s "$T/cmake.tsv" "$T/make.tsv"; then
 fi
 # the link line (objects aside) and gen/opt_names.c
 lk=$(echo "$link" | tr ' ' '\n' | grep -v '\.o$' | grep -v '^:$\|^&&$\|^$' | tr '\n' ' ' | sed 's/ *$//')
-(cd "$B" && ninja gen/opt_names.c > /dev/null 2>&1) && cp "$B/gen/opt_names.c" "$T/opt_cmake.c"
+cmake -DSRC="$S/src" -DOUT="$T/opt_cmake.c" -P "$S/cmake/optnames.cmake" > /dev/null 2>&1 || { echo "test_hostfs_make: FAIL (cmake/optnames.cmake)"; exit 1; }
 rm -f "$B/gen/opt_names.c"
 SRC=$S ROOT=$R OUT=$B JOBS=1 MAKE=true sh "$S/scripts/toolchain/hostfs-make.sh" > /dev/null 2>&1
 lm=$(grep -A1 '^ufsm:' "$B/hostfs.mk" | tail -n 1 | tr ' \t' '\n\n' | grep -v '\.o$' | grep -v '^$' | tr '\n' ' ' | sed 's/ *$//')
