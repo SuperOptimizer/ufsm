@@ -36,18 +36,25 @@ against dinovol and try9; gate: E24 beats both in the 0-50 and 50-100 um bins ou
   The ERF probe overran its head-slab buffer for B > 16 planes (all-zero ratios at P 768 / 832): fixed (own B-plane buffer, a training
   forward). Init ERF (GN frozen): E24 corner / centre 0.47, centre / corner 0.195; E96 0.34 / 0.355. **Trained ERF collapsed**: E24 0.012,
   E96 0.023 (live weights; EMA 0.001), at delta 1 and 4 alike, so it is real: GT SupCon inside a window is solved by local texture.
-  Triplets (all / 0-50 um): E96 0.633 / 0.560 vs dinovol g256 0.979 / 0.921 and try9 0.940 / 0.849: FAIL. E24p (P 512 tiles: the P 832
-  ones took > 3.6 s each; the net is gn-ema and local, so the window barely matters): row below when scored.
+  Triplets (all / 0-50 / 50-100 um): E96 0.633 / 0.560; E24p (pooled 4x, P 512 feature tiles; the net is gn-ema and local, so the
+  window barely matters) 0.620 / 0.565 / 0.647; dinovol g256 0.979 / 0.921 / 0.989; try9 0.940 / 0.849 / 0.930: FAIL.
+- dino-pfeats gathers the points' pool cubes from the device tile: the whole box went through host memory (a 448^3 x 16 B calloc + d2h +
+  memcpy per tile, 1.9 s a tile at 0.9 cores); now ~0.3 s (E24p: 3216 tiles in 16 min), byte-identical at pool 1 and 4 (UFSM_PF_HOSTBOX=1
+  keeps the old path). `--trunk 1 --norm window` reads a train.c net's dec[0] features (each window z-scored as train's draw).
 - **dk-pilot** (lead: interim, not v0; one dino-train run <= 2 h): the E24 net + `--dk 0.5` (dn_dk.c: a pair MLP on [e_i, e_j] -> the
   relative winding class -4..4 / far, pairs ~uniform in distance out to 0.7 P) + `--hard-k 2` + input block masking 40 % of 64^3 cubes +
   the DINO EMA term 0.5, `--erf-every 1000`. The question: do the long-range pair head and masking keep the trained ERF >= 0.25.
+  **Diverged** at step 501 (non-finite, at the lr peak 1e-3; the live weights of the step-500 checkpoint already give inf responses).
+  The step-500 EMA: ERF 0.009 / 0.015 (already local), Δk accuracy 0.21 (chance 0.10), triplets 0.583 all / 0.585 at 0-50 um. No answer.
 - **Base model v0 in train.c** (user: ink in v0; Δk waits for an integer-winding plane in train.c). `train --erf-every N`: the probe on
   voxel nets with head slabs (cells = 4^3 voxel blocks read at their voxel (1,1,1)), every N steps, input rows and GroupNorm restored
   (test_erf_vox: loss / gn of every step identical with and without it). One argv (v0/v0args.sh): 2.4 um at level 0, widths
   16,16,16,32,64,128,192, 4 rope attention blocks, gn-ema, unwrap2 on the 1667 GT (phase on the fly from the pod-built qA / qB meshes at
   level 0, holdouts-J1 masked), human ink MIL on 6 scrolls (GT fetched from upstream on the pod, dev2 holdouts rejected), `--ssl 16
   --ssl-level 2 --ssl-mask 0.4 --ssl-block 64` on 19 ct_only 2.4 um scans (never 0841 / 1203 / 1447). The pure-SSL arm is the same argv on
-  the ct_only sources only. P 768: the planner needs 30.8 GB at P 832 (24.5 GB at 768). **Capacity:** these widths are a 32 GB card's;
+  the ct_only sources only. The planner needs 30.8 GB at P 832, 24.5 GB at 768. On the pod P 768 was sampler-bound: 0.07 samples/s,
+  94 % wait at 1.4 CPU cores busy, the card down to 1.6 GB free; the level-0 phase on the fly (rmax 160: pair-rule tiles of 516^3) queued
+  on the 2 default GPU slots. Run at P 512, 12 workers, 6 slots, `--onfly-slots 6`: 2.1 samples/s, 45 % wait. **Capacity:** these widths are a 32 GB card's;
   real pretraining should be sized for a 96 GB card (RTX PRO 6000: P 1024+ at try9-class widths).
 
 ## Ink input standardisation (ledger #9) and one self-training round (ledger #4) (2026-11-29, inklabelfix)
