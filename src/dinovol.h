@@ -46,6 +46,8 @@ void dv_gelu(void *x, long long n);
 void dv_gelu_add_ln(const void *x, const void *res, const float *w, const float *b, float eps, void *y, long long M, int C);   /* y = LN(gelu(x) + res) */
 void dv_gemm_set(int on);
 void dv_set_attn8(int on);                 /* 1: the attention on the MX-fp8 core (src/lp_attn8.cu; atlas-mini), 0 k_flash48 */
+int dv_gemm_glu(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta);   /* gemm8: SwiGLU of fc1's pairs fused into the quantiser; -1 off */
+void dv_set_gemm8(int on);                 /* 1: the linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; atlas-mini), 0 fp16 */
 void dv_gemm_tune(int on);                  /* time the top cuBLASLt heuristics on each GEMM shape's first call, keep the fastest (default off) */
 void dv_finish(const float *acc, int any, int anx, int CA, int y0, int x0, int nz, int ny, int nx, int c0, int C, int wch, int unit,
                const uint8_t *mask, int dtype, void *out, void *scale, int unit8);

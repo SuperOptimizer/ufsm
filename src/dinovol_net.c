@@ -326,6 +326,7 @@ int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi,
         dv_prof(DVP_LN);
         xt G;
         if (lt > 1) { xt A = xt_new(1, 1, 1, (int)N, 2 * n->F); if (dv_gemm(h.p, (int)N, n->E, V->fc1.w, V->fc1.Kp, 2 * n->F, V->fc1.bias, A.p, 0, 0)) return -1;
+                  if (!dv_gemm_glu(A.p, (int)N, n->F, V->fc2.w, V->fc2.Kp, n->E, V->fc2.bias, X, 1, 1)) { xt_free(&A); dv_prof(DVP_FC2); continue; }   /* MXFP8: GLU in fc2's quantiser */
                   G = xt_new(1, 1, 1, (int)N, n->F); dv_glu_il(A.p, G.p, N * n->F); xt_free(&A); }
         else G = xconv_fwd(&V->fc1, h, nullptr, XA_GLU);   /* [N][F]: silu(x1) x2 fused */
         dv_prof(DVP_FC1);

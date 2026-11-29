@@ -129,6 +129,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
     const int rep = wl_overlay(d, o, ""); wl_free(o);
     if (rep != nbb) { fprintf(stderr, "atlas-mini: %d of the %d released backbone tensors replace a base tensor\n", rep, nbb); wl_free(d); return nullptr; }
     am_net *n = calloc(1, sizeof *n); int rc = 0;
+    { const char *e = getenv("UFSM_AM_GEMM8"); dv_set_gemm8(e ? atoi(e) : 0); }
     { const char *e = getenv("UFSM_AM_ATTN8"); dv_set_attn8(e ? atoi(e) : 0); }
     { const char *e = getenv("UFSM_AM_LTTUNE"); dv_gemm_tune(e ? atoi(e) : 0); }   /* UFSM_AM_LTTUNE=1: the fastest of cuBLASLt's top 16 per GEMM (C10: no gain, 14.6 vs 14.6 Mvox/s) */
     n->bb = dv_load_dict(d, p);

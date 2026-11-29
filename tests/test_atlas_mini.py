@@ -45,7 +45,7 @@ def main():
         with tempfile.TemporaryDirectory() as td:
             tp = pathlib.Path(td) / "tile.u8"; tile.tofile(tp)
             r = subprocess.run([str(UFSM), "atlas-mini", "--hf", str(A / "hf"), "--raw-in", str(tp), "--tile-out", td], capture_output=True, text=True,
-                               env=dict(os.environ, UFSM_AM_LP=str(lp)))
+                               env=dict(os.environ, UFSM_AM_LP=str(lp), **({"UFSM_AM_GEMM8": "0"} if lp == 0 else {})))
             print(r.stderr.strip())
             if r.returncode != 0:
                 print("FAIL: ufsm atlas-mini rc", r.returncode); sys.exit(1)

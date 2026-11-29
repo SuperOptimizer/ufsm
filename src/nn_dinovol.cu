@@ -4,6 +4,7 @@
    runs on xnet_stream(). fp16 storage, fp32 arithmetic. */
 #include "dinovol.h"
 #include "xnet.h"
+#include "lp_common.cuh"   /* mx_exp / exp2i / cvt_e4m3x4 (dv_gemm8) */
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -652,7 +653,8 @@ static int g_lt_tune;   /* mgpu: config. dv_gemm_tune(1): time the top cuBLASLt 
 extern "C" void dv_gemm_tune(int on) { g_lt_tune = on; }
 static ltplan g_plans[128]; static int g_nplans = 0;
 static int g_use_lt = -1;
-extern "C" int dv_gemm_on(void) { if (g_use_lt < 0) { const char *e = getenv("UFSM_DV_CUBLAS"); g_use_lt = e ? atoi(e) : 1; } return g_use_lt; }
+static int g_gemm8;   /* mgpu: single-device. dv_set_gemm8 */
+extern "C" int dv_gemm_on(void) { if (g_use_lt < 0) { const char *e = getenv("UFSM_DV_CUBLAS"); g_use_lt = e ? atoi(e) : 1; } return g_use_lt == 1 && g_gemm8 ? 2 : g_use_lt; }   /* (gemm8: every linear on dv_gemm) */
 extern "C" void dv_gemm_set(int on) { g_use_lt = on; }
 static ltplan *lt_plan(int M, int N, int K, int ldw, int dt, int epi, int beta) {
     for (int i = 0; i < g_nplans; i++) { ltplan *p = &g_plans[i]; if (p->M == M && p->N == N && p->K == K && p->ldw == ldw && p->dt == dt && p->epi == epi && p->beta == beta) return p; }
@@ -685,7 +687,117 @@ static const void *bias16(const float *b, int n) {   /* fp16 copies of fp32 bias
     if (nk < 256) { key[nk] = b; val[nk] = h; nk++; }
     return h;
 }
+/* ---- dv_set_gemm8(1): the GEMMs on cuBLASLt MXFP8 (e4m3 with one ue8m0 scale per 32 K, VEC32_UE8M0; sm_120 2.2-3x the fp16 kernels on
+   the g256 shapes, bench_fp8lt). Activations are quantised per call, weights once per pointer. Scales in cuBLASLt's block layout: tiles
+   of 128 rows x 4 K-blocks, 512 bytes, offset (r % 32) 16 + ((r % 128) / 32) 4 + kb % 4 ---- */
+extern "C" void dv_set_gemm8(int on) { g_gemm8 = on; }
+__device__ __forceinline__ size_t mx8_sc_off(int r, int kb, int nkt) { return ((size_t)(r / 128) * nkt + kb / 4) * 512 + (r % 32) * 16 + ((r % 128) / 32) * 4 + (kb % 4); }
+__global__ void k_mx8_quant(const __half *x, int ld, int R, int K, uint8_t *q, uint8_t *sc) {   /* thread per (row, 32-K block) */
+    const int nkb = K / 32, nkt = (nkb + 3) / 4; const long long n = (long long)R * nkb;
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+        const int r = (int)(i / nkb), kb = (int)(i % nkb); const __half *s = x + (size_t)r * ld + kb * 32;
+        float v[32], am = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; j += 2) { const float2 f = __half22float2(*(const __half2 *)(s + j)); v[j] = f.x; v[j + 1] = f.y; am = fmaxf(am, fmaxf(fabsf(f.x), fabsf(f.y))); }
+        const int e = mx_exp(am, 1.f / 448.f); const float m = exp2i(-e);
+        uint4 *o = (uint4 *)(q + (size_t)r * K + kb * 32);
+        o[0] = make_uint4(cvt_e4m3x4(v[0] * m, v[1] * m, v[2] * m, v[3] * m), cvt_e4m3x4(v[4] * m, v[5] * m, v[6] * m, v[7] * m), cvt_e4m3x4(v[8] * m, v[9] * m, v[10] * m, v[11] * m), cvt_e4m3x4(v[12] * m, v[13] * m, v[14] * m, v[15] * m));
+        o[1] = make_uint4(cvt_e4m3x4(v[16] * m, v[17] * m, v[18] * m, v[19] * m), cvt_e4m3x4(v[20] * m, v[21] * m, v[22] * m, v[23] * m), cvt_e4m3x4(v[24] * m, v[25] * m, v[26] * m, v[27] * m), cvt_e4m3x4(v[28] * m, v[29] * m, v[30] * m, v[31] * m));
+        sc[mx8_sc_off(r, kb, nkt)] = (uint8_t)(e + 127);
+    }
+}
+__global__ void k_mx8_quant_glu(const __half *a, int R, int K, uint8_t *q, uint8_t *sc) {   /* the same of g = silu(a[2j]) a[2j + 1] (rows of 2K pairs) */
+    const int nkb = K / 32, nkt = (nkb + 3) / 4; const long long n = (long long)R * nkb;
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+        const int r = (int)(i / nkb), kb = (int)(i % nkb); const uint4 *s = (const uint4 *)(a + (size_t)r * 2 * K + kb * 64);
+        float v[32], am = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) { const uint4 u = s[w]; const __half2 *h = (const __half2 *)&u;
+#pragma unroll
+            for (int j = 0; j < 4; j++) { const float2 f = __half22float2(h[j]); const float g = __half2float(__float2half_rn(f.x / (1.f + __expf(-f.x)) * f.y)); v[w * 4 + j] = g; am = fmaxf(am, fabsf(g)); } }
+        const int e = mx_exp(am, 1.f / 448.f); const float m = exp2i(-e);
+        uint4 *o = (uint4 *)(q + (size_t)r * K + kb * 32);
+        o[0] = make_uint4(cvt_e4m3x4(v[0] * m, v[1] * m, v[2] * m, v[3] * m), cvt_e4m3x4(v[4] * m, v[5] * m, v[6] * m, v[7] * m), cvt_e4m3x4(v[8] * m, v[9] * m, v[10] * m, v[11] * m), cvt_e4m3x4(v[12] * m, v[13] * m, v[14] * m, v[15] * m));
+        o[1] = make_uint4(cvt_e4m3x4(v[16] * m, v[17] * m, v[18] * m, v[19] * m), cvt_e4m3x4(v[20] * m, v[21] * m, v[22] * m, v[23] * m), cvt_e4m3x4(v[24] * m, v[25] * m, v[26] * m, v[27] * m), cvt_e4m3x4(v[28] * m, v[29] * m, v[30] * m, v[31] * m));
+        sc[mx8_sc_off(r, kb, nkt)] = (uint8_t)(e + 127);
+    }
+}
+static size_t mx8_sc_bytes(int R, int K) { return (size_t)((R + 127) / 128) * ((K / 32 + 3) / 4) * 512; }
+typedef struct { const void *w; uint8_t *q, *sc; } w8ent;
+static w8ent g_w8[256]; static int g_nw8;
+static const w8ent *w8_of(const void *W, int ldw, int N, int K) {
+    for (int i = 0; i < g_nw8; i++) if (g_w8[i].w == W) return &g_w8[i];
+    if (g_nw8 >= 256) return nullptr;
+    w8ent *e = &g_w8[g_nw8++]; e->w = W; e->q = (uint8_t *)xmalloc_dev((size_t)N * K); e->sc = (uint8_t *)xmalloc_dev(mx8_sc_bytes(N, K));
+    cudaMemsetAsync(e->sc, 127, mx8_sc_bytes(N, K), ST);
+    k_mx8_quant<<<nb_of((long long)N * (K / 32), 256), 256, 0, ST>>>((const __half *)W, ldw, N, K, e->q, e->sc);
+    return e;
+}
+typedef struct { int M, N, K, dt, epi, beta; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, d; cublasLtMatmulAlgo_t algo; int ok; } lt8plan;
+static lt8plan g_p8[64]; static int g_np8;
+static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta);
+static int g_glu_in;   /* mgpu: single-device. dv_gemm_glu: the next dv_gemm8's A is fc1's interleaved pairs (GLU in the quantiser) */
+static int dv_gemm8_f32(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, float *D, int beta) {   /* fp32 D: cuBLASLt MXFP8 has no fp32
+                                                                   output on sm_120 (status 15): an fp16 product, then D (+)= it (as the xconv path) */
+    static void *t; static size_t tn; const size_t nb = (size_t)M * N * 2;
+    if (nb > tn) { if (t) xfree_dev(t); t = xmalloc_dev(nb); tn = nb; }
+    if (dv_gemm8(A, M, K, W, ldw, N, bias, t, 0, 0)) return -1;
+    if (beta) dv_add_half(D, t, (long long)M * N); else dv_half_to_float(D, t, (long long)M * N);
+    return 0;
+}
+static int dv_gemm8(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
+    if (K % 32) return -1;
+    if (d_fp32) return dv_gemm8_f32(A, M, K, W, ldw, N, bias, (float *)D, beta);
+    const w8ent *we = w8_of(W, ldw, N, K); if (!we) return -1;
+    static uint8_t *aq, *as; static size_t aqn, asn;
+    const size_t qn = (size_t)M * K, sn = mx8_sc_bytes(M, K);
+    if (qn > aqn) { if (aq) xfree_dev(aq); aq = (uint8_t *)xmalloc_dev(qn); aqn = qn; }
+    if (sn > asn) { if (as) xfree_dev(as); as = (uint8_t *)xmalloc_dev(sn); asn = sn; cudaMemsetAsync(as, 127, sn, ST); }
+    if (g_glu_in) k_mx8_quant_glu<<<nb_of((long long)M * (K / 32), 256), 256, 0, ST>>>((const __half *)A, M, K, aq, as);   /* A: the fc1 output pairs */
+    else k_mx8_quant<<<nb_of((long long)M * (K / 32), 256), 256, 0, ST>>>((const __half *)A, K, M, K, aq, as);
+    lt8plan *p = nullptr;
+    for (int i = 0; i < g_np8; i++) if (g_p8[i].M == M && g_p8[i].N == N && g_p8[i].K == K && g_p8[i].dt == d_fp32 && g_p8[i].epi == (bias != nullptr) && g_p8[i].beta == beta) { p = &g_p8[i]; break; }
+    if (!p) {
+        if (g_np8 >= 64) return -1;
+        p = &g_p8[g_np8++]; memset(p, 0, sizeof *p); p->M = M; p->N = N; p->K = K; p->dt = d_fp32; p->epi = bias != nullptr; p->beta = beta;
+        if (!g_lt) { if (cublasLtCreate(&g_lt) != CUBLAS_STATUS_SUCCESS) return -1; g_ltws = xmalloc_dev(LTWS); }
+        cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        const cublasOperation_t tA = CUBLAS_OP_T, tB = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof tA); cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof tB);
+        const int32_t sm = 2;   /* CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0; the attributes A/B_SCALE_MODE are 31 / 32 (newer than mcc's cublasLt.h) */
+        cublasLtMatmulDescSetAttribute(p->op, (cublasLtMatmulDescAttributes_t)31, &sm, sizeof sm); cublasLtMatmulDescSetAttribute(p->op, (cublasLtMatmulDescAttributes_t)32, &sm, sizeof sm);
+        if (bias) { const cublasLtEpilogue_t e = CUBLASLT_EPILOGUE_BIAS; cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_EPILOGUE, &e, sizeof e);
+                    const cudaDataType_t bt = d_fp32 ? CUDA_R_32F : CUDA_R_16F; cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt); }
+        const cudaDataType_t Dt = d_fp32 ? CUDA_R_32F : CUDA_R_16F;
+        cublasLtMatrixLayoutCreate(&p->a, CUDA_R_8F_E4M3, K, N, K); cublasLtMatrixLayoutCreate(&p->b, CUDA_R_8F_E4M3, K, M, K); cublasLtMatrixLayoutCreate(&p->d, Dt, N, M, N);
+        cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &we->sc, sizeof we->sc);   /* (the heuristic wants the block-scale pointers set) */
+        cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &as, sizeof as);
+        if (bias) { const void *bp = d_fp32 ? (const void *)bias : bias16(bias, N); cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof bp); }
+        cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &LTWS, sizeof LTWS);
+        cublasLtMatmulHeuristicResult_t h; int n = 0; cublasStatus_t hs;
+        if ((hs = cublasLtMatmulAlgoGetHeuristic(g_lt, p->op, p->a, p->b, p->d, p->d, pref, 1, &h, &n)) == CUBLAS_STATUS_SUCCESS && n > 0) { p->algo = h.algo; p->ok = 1; }
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (!p->ok) fprintf(stderr, "(heuristic status %d) ", (int)hs);
+        if (!p->ok) fprintf(stderr, "DEFAULTED: dv_gemm8: no cuBLASLt MXFP8 algorithm for M %d N %d K %d (fp32 D %d): fp16\n", M, N, K, d_fp32);
+    }
+    if (!p->ok) return -1;
+    if (bias) { const void *bp = d_fp32 ? (const void *)bias : bias16(bias, N); cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof bp); }
+    cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &we->sc, sizeof we->sc);
+    cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &as, sizeof as);
+    const float one = 1.f, bz = beta ? 1.f : 0.f;
+    const cublasStatus_t st = cublasLtMatmul(g_lt, p->op, &one, we->q, p->a, aq, p->b, &bz, D, p->d, D, p->d, &p->algo, g_ltws, LTWS, ST);
+    if (st != CUBLAS_STATUS_SUCCESS) { static int said; if (!said++) fprintf(stderr, "DEFAULTED: dv_gemm8: cublasLtMatmul MXFP8 failed (%d, M %d N %d K %d fp32 D %d): fp16 GEMMs\n", (int)st, M, N, K, d_fp32); p->ok = 0; return -1; }
+    return 0;
+}
+/* D (+)= W silu(a1) a2 with A = fc1's interleaved pairs [M][2K], the SwiGLU fused into the MXFP8 quantiser (gemm8 only; -1 otherwise) */
+extern "C" int dv_gemm_glu(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
+    if (!g_gemm8) return -1;
+    g_glu_in = 1; const int r = dv_gemm8(A, M, K, W, ldw, N, bias, D, d_fp32, beta); g_glu_in = 0;
+    return r;
+}
 extern "C" int dv_gemm(const void *A, int M, int K, const void *W, int ldw, int N, const float *bias, void *D, int d_fp32, int beta) {
+    if (g_gemm8 && !dv_gemm8(A, M, K, W, ldw, N, bias, D, d_fp32, beta)) return 0;
     ltplan *p = lt_plan(M, N, K, ldw, d_fp32, bias != nullptr, beta);
     if (!p || !p->ok) return -1;
     if (bias) { const void *bp = d_fp32 ? (const void *)bias : bias16(bias, N); cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof bp); }
