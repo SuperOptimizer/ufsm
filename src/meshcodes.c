@@ -354,10 +354,13 @@ int cmd_codes_onfly(int argc, char **argv) {
         const double t1 = mc_now(); if (z3_read(z, o, n, a, T)) { fprintf(stderr, "codes-onfly: read failed\n"); return 1; } const double dt = mc_now() - t1;
         tsum += dt; if (dt > tmax) tmax = dt;
         long long lab = 0, cf = 0, d = 0; for (size_t i = 0; i < nv; i++) { lab += a[i] != 0; cf += a[i] == 255; }
-        if (ref) { if (z3_read(ref, o, n, b, 8)) { fprintf(stderr, "codes-onfly: ref read failed: %s\n", z3_error()); return 1; } for (size_t i = 0; i < nv; i++) d += a[i] != b[i]; }
+        long long ao = 0, bo = 0, nb = 0, near = 0;   /* (the differences split: coded only here / only in the ref / both coded: within 1 code step (1/18 turn)) */
+        if (ref) { if (z3_read(ref, o, n, b, 8)) { fprintf(stderr, "codes-onfly: ref read failed: %s\n", z3_error()); return 1; }
+            for (size_t i = 0; i < nv; i++) { if (a[i] == b[i]) continue; d++;
+                if (!b[i]) ao++; else if (!a[i]) bo++; else if (a[i] != 255 && b[i] != 255) { nb++; const int q = ((int)a[i] - (int)b[i] + 252 * 2) % 252; near += q <= 1 || q >= 251; } } }
         bad += d;
         printf("window %d (%lld,%lld,%lld): %.0f ms, %lld coded voxels (%lld conflict)", w, (long long)o[0], (long long)o[1], (long long)o[2], dt * 1e3, lab, cf);
-        if (ref) printf(", %lld bytes differ", d);
+        if (ref) printf(" (differing: %lld coded only here, %lld only in the ref, %lld both coded, %lld of them within 1 step), %lld bytes differ", ao, bo, nb, near, d);
         printf("\n"); fflush(stdout);
     }
     /* --back ROOT KEY (with --map): the map check. KEY = the coarse scan's level-0 CT array; every coded voxel of the last fine window

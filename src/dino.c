@@ -103,6 +103,8 @@ int cmd_dino_halves(int argc, char **argv) {
 #include <unistd.h>
 #include <signal.h>
 #include "dino_pts.h"
+#include "meshcodes.h"
+[[gnu::weak]] z3 *mesh_codes_open(const char *, const char *, const char *, int, z3 *, int);   /* (weak: binaries without meshcodes.o: "meshes" fails to open) */
 
 enum { DN_MAXSRC = 512, DN_MAXBOX = 256, DN_SLOTS = 64, DN_MAXW = 16 };   /* (slots / workers: at most; --slots / --workers) */
 typedef struct {
@@ -470,7 +472,19 @@ static int load_sources(const char *path, dn_data *D, int nthreads) {
         if (ctb) { S->cb = z3_open(st, ctb, cache); if (!S->cb) { fprintf(stderr, "dino-train: %s: cannot open %s\n", S->name, ctb); return -1; } S->halves = 1; }
         memcpy(S->shape, z3_meta_of(S->ca)->shape, sizeof S->shape);
         const json *cj = json_get(s, "codes");
-        if (cj) {
+        const json *mc = cj ? json_get(cj, "meshes") : nullptr;
+        if (mc) {   /* codes stamped on read from q-assigned meshes (meshcodes.h; pods: no codes raster leaves the desk, 2026-11-29): {"dir", "value"
+                       ("q.tif"), "map" (reg.json: the meshes' scan -> this CT), "level" (the CT level whose grid the codes take; "scale" = 2^(level - min_level)), "grid" (that level's
+                       array key, default ct/level)} */
+            const char *md = json_str(json_get(mc, "dir"), nullptr), *mv = json_str(json_get(mc, "value"), "q.tif"), *mm = json_str(json_get(mc, "map"), nullptr);
+            const int lv = (int)json_num(json_get(mc, "level"), json_num(json_get(s, "min_level"), 0));
+            char lk[1100]; snprintf(lk, sizeof lk, "%s/%d", json_str(json_get(s, "ct"), ""), lv);
+            if (json_get(mc, "grid")) snprintf(lk, sizeof lk, "%s", json_str(json_get(mc, "grid"), ""));   /* ("grid": the array whose meta gives the codes' grid, when the CT group's levels are not named 0, 1, ...) */
+            z3 *lz = md && mesh_codes_open ? z3_open(st, lk, cache) : nullptr;
+            S->codes = lz ? mesh_codes_open(md, mv, mm, lv, lz, 0) : nullptr;
+            if (!S->codes) { fprintf(stderr, "dino-train: %s: cannot open the mesh codes %s (value %s, CT level %s)\n", S->name, md ? md : "?", mv, lk); return -1; }
+            fprintf(stderr, "dino-train: %s: codes from the meshes %s%s%s at CT level %d\n", S->name, md, mm ? " via " : "", mm ? mm : "", lv);
+        } else if (cj) {
             store *cs = store_open(json_str(json_get(cj, "root"), "")); S->codes = cs ? z3_open(cs, json_str(json_get(cj, "key"), ""), nullptr) : nullptr;
             if (!S->codes) { fprintf(stderr, "dino-train: %s: cannot open the codes\n", S->name); return -1; }
         }
@@ -3087,7 +3101,7 @@ int cmd_dino_pfeats(int argc, char **argv) {
     const char *pp = opt(argc, argv, "--points", nullptr), *out = opt(argc, argv, "--out", nullptr); float c = 0, s = 0;
     if (argc < 5 || !pp || !out || sscanf(opt(argc, argv, "--norm", ""), "%f,%f", &c, &s) != 2) {
         fprintf(stderr, "usage: ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm center,scale [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32]\n"
-                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8]\n"
+                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8] [--mem lean|default] [--head-slab 1]\n"
                         "  a dino-train net's embedding at points (float32 z y x; x --pt-scale = CT voxels), --pool K: mean over the nearest K^3 voxels; dinovol-probe feature file\n");
         return 2;
     }
@@ -3105,6 +3119,8 @@ int cmd_dino_pfeats(int argc, char **argv) {
     if (unet_peek(argv[2], &cfg, &step)) { fprintf(stderr, "dino-pfeats: cannot read %s\n", argv[2]); return 1; }
     unet *u = unet_create(&cfg); if (unet_load(u, argv[2]) < 0) return 1;
     if (cfg.cout <= 16) unet_set_fp16_logits(u, 1);
+    if (strcmp(opt(argc, argv, "--mem", "lean"), "default")) { unet_set_chunk_up(2); unet_set_recompute(1); unet_set_grad_mx8(1); unet_set_lean(2); unet_set_share_enc_a1(1); }   /* (dino-train --mem lean's storage) */
+    if (opt_atoi("--head-slab", opt(argc, argv, "--head-slab", "1"))) unet_set_head_ext(u, 1);   /* (the head per 16-plane z slab: no P^3 logits; a P 1024 window's would be ~34 GB) */
     const int D = dn_embed_dim(&cfg);
     store *st = store_open(argv[3]); z3 *ct = st ? z3_open(st, argv[4], opt(argc, argv, "--cache", nullptr)) : nullptr;
     if (!ct) { fprintf(stderr, "dino-pfeats: %s\n", z3_error()); return 1; }

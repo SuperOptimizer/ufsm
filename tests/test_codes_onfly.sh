@@ -70,6 +70,23 @@ for L in 0 1; do
     unset UFSM_MESHCODES_GPU_MB
   done
 done
+# dino-train's "codes": {"meshes": ...} (src/dino.c, the pod path 11-29: no codes raster leaves the desk): three GT-SupCon steps on the
+# level-1 codes stamped from the meshes give the same loss lines as on the stored level-1 raster (the level-0 raster as a stand-in CT)
+K0=$(ls st0 | grep -v zarr.json); K1=$(ls st1 | grep -v zarr.json)
+for m in ras mesh; do
+  if [ $m = ras ]; then C="{\"root\": \"$PWD\", \"key\": \"st1/$K1\", \"scale\": 2}"; else C="{\"meshes\": {\"dir\": \"$PWD/m\", \"level\": 1, \"grid\": \"st1/$K1\"}, \"scale\": 2}"; fi
+  echo "{\"sources\": [{\"name\": \"fx\", \"root\": \"$PWD\", \"ct\": \"st0/$K0\", \"codes\": $C, \"norm\": [3, 20]}]}" > dn-$m.json
+  "$U" dino-train --sources dn-$m.json --out dn-$m --P 64 --widths 8,16 --dim 16 --ssl 0 --steps 3 --gt-points 64 --workers 1 --threads 2 \
+    --log-every 1 --save-every 100 --seed 1 --gpu 0 > dn-$m.log 2>&1 || { echo "FAIL: dino-train on the $m codes ($D/dn-$m.log)"; tail -3 dn-$m.log; exit 1; }
+  grep -oE '^step [0-9]+ gt [0-9.]+ var [0-9.]+ pos [0-9.-]+ neg [0-9.-]+ anchors [0-9]+' dn-$m.log > dn-$m.loss || true
+done
+grep -q 'codes from the meshes' dn-mesh.log || { echo "FAIL: dino-train did not open the mesh codes ($D/dn-mesh.log)"; exit 1; }
+[ "$(wc -l < dn-ras.loss)" = 3 ] && ! grep -q 'anchors 0$' dn-ras.loss || { echo "FAIL: dino-train: no GT anchors on the raster codes ($D/dn-ras.log)"; exit 1; }
+if ! cmp -s dn-ras.loss dn-mesh.loss; then   # (under the default fast math the stamp and the raster may differ in <= 1e-4 of the voxels, above)
+  fm_strict && { echo "FAIL: dino-train's loss differs between the mesh codes and the raster ($D/dn-*.loss)"; diff dn-ras.loss dn-mesh.loss | head -4; exit 1; }
+  [ "$(wc -l < dn-mesh.loss)" = 3 ] || { echo "FAIL: dino-train on the mesh codes: $(wc -l < dn-mesh.loss) loss lines ($D/dn-mesh.log)"; exit 1; }
+  echo "note: fast math: dino-train's loss on the mesh codes differs from the raster's (allowed: the codes may differ in <= 1e-4 voxels)"
+fi
 # the first open above loaded the TIFFs and wrote the pack (m/.meshcodes-*.pack), the later ones mmap'd it; without a pack, and with a
 # stale one (a mesh's q.tif touched -> another key), the result is the same
 ls m/.meshcodes-*.pack > /dev/null 2>&1 || { echo "FAIL: no mesh pack was written"; exit 1; }
