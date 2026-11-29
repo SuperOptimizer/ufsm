@@ -60,13 +60,40 @@ GT check on 139-2, 24 ATLAS patches (`--no-q`, `raster --dist 1`, `atlas-rvscore
 
 The (a) labels sit on the GT verso face more precisely than the ATLAS patches sit on the recto face.
 
-**Flip-consistency train (rv3, coded, not yet run).**
-- Source key `"radial_sign": -1`: train reverses the direction input channels 1-3 of that source's windows (run_batch, once per upload).
-  The recto head then learns the face the labels mark, as `predict --radial-sign -1` reads it.
-- `onfly.neg`: a second mesh set whose band is a known negative (0; 255 where a positive overlaps).
-- rv3_mksrc.sh adds, per scroll, a "-atlasV" twin: radial_sign -1, the (a) + (b) labels as the positives, the ATLAS recto patches as neg (with the
-  direction reversed, the recto face is a negative). Recto / verso weight 0.5 / 0.5.
-- CPU sampler-only: rc 0, 0 DEFAULTED, twins drawn. 2 workers fit the 16 GB dev slice; 4 do not (rv2 alone peaked at 10.2 GB).
+**Result: the flipped twins teach verso (rv3 = P1c, 2026-11-29, card 1).** All three nets start from verso5
+(export/paris3-surface/recto.ckpt) and use the same recipe (args.sh: lr 3e-5 class, a 270 s warmup, wsd, P 512, seed 3) on one 2700 s LR horizon.
+- P1 trains on the ATLAS recto sources alone (card 0, 45 min, 1229 steps).
+- rv3 adds the verso twins (card 1, two 1350 s turns with a resume, 1188 steps).
+- Each map is predicted at `--radial-sign +1` and `-1` and scored with `atlas-rvscore --probz --gt-face` (best F2 over thresholds 0.1-0.9).
+- Columns: "flip" is -1 as verso minus -1 as recto; "shift" is the +1 map moved 2 / 3 / 4 vox outward, best of the three, scored as verso.
+- The gate rests on the 5 GT boxes outside 0139. The ATLAS patches come from 0139, so its two boxes are in-distribution and shown apart.
+
+| net | box | +1 recto | -1 verso | -1 recto | flip | shift |
+|---|---|---|---|---|---|---|
+| init | HOLD / C2 / C10 / C20 / C23 | .632 / .754 / .619 / .650 / .564 | .604 / .697 / .626 / .611 / .577 | .611 / .666 / .632 / .621 / .594 | -.007 / +.030 / -.005 / -.010 / -.016 | .648 / .679 / .637 / .598 / .591 |
+| P1 | same | .660 / .781 / .622 / .678 / .632 | .603 / .699 / .632 / .610 / .576 | .596 / .706 / .581 / .590 / .582 | +.007 / -.007 / +.051 / +.020 / -.007 | .659 / .700 / .640 / .595 / .630 |
+| rv3 | same | .688 / .807 / .648 / .703 / .629 | **.697 / .742 / .681 / .665 / .675** | .534 / .609 / .569 / .539 / .516 | **+.162 / +.134 / +.112 / +.126 / +.159** | .650 / .691 / .646 / .590 / .618 |
+| init | mean of 5 | 0.644 | 0.623 | 0.625 | -0.002 | 0.630 |
+| P1 | mean of 5 | 0.675 | 0.624 | 0.611 | +0.013 | 0.645 |
+| rv3 | mean of 5 | **0.695** | **0.692** | 0.553 | **+0.139** | 0.639 |
+| rv3 | 139-5 / 139-2 | .709 / .738 | .734 / .725 | .546 / .489 | +.188 / +.236 | .660 / .652 |
+
+- verso5 and recto-only P1 do not flip. Their -1 map marks both faces equally (flip about 0); a texture model reads the same.
+- With the twins (direction reversed, (a) + (b) labels positive, ATLAS recto negative), the -1 map is a verso detector:
+  - it is +0.069 over the init and P1 as verso, and +0.053 over the shifted-recto baseline;
+  - its flip margin is +0.112 .. +0.162 on every box, so the recto face scores clearly lower than the verso face under the reversal.
+- The twins also help the recto map: +0.051 over the init, +0.020 over P1 (only C23 is -0.003 vs P1).
+- Gate (lead): -1 verso beats the init, P1 and the shift baseline, flip >= 0.05, +1 recto >= init - 0.01, on all 5 boxes. **PASS.**
+
+**Implementation.** `"radial_sign": -1` acts in the sampler:
+- --gpu-input: bit 2 of the radial record's word 6, and the device builders (lp_mx_cvt.cu rad_full4, rad_voxel) negate the three radial
+  channels after their 16-bit rounding.
+- Host-built input: the sign bit of channels 1-3 (sample_radial_negate). Round to nearest is symmetric, so this is identical, signed zeros included.
+- test_gpu_input: 1152 reversed samples bit-identical host vs device (plain, warped, --half-res pack).
+- The first version flipped d->x in run_batch. With --gpu-input that buffer holds only the CT channel, so it wrote 3 x l3 values past it:
+  a non-finite gradient, then an illegal access in the loss at step 5 (the 11-28 21:54 crash, reproduced on card 1 in 20 s).
+- `onfly.neg` is a second mesh-codes array with its own CT handle (mesh_codes_open takes it over; test_mesh_recto byte-exact).
+- Opt-in only: nothing is on unless a source sets radial_sign / neg.
 
 ## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
 
