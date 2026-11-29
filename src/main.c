@@ -174,6 +174,7 @@ static int usage(void) {
         "  ufsm sysinfo [--ncpu | --avail-gb | --limit-gb] [--disk PATH]   real cgroup CPU / RAM limits, GPUs (MIG), CUDA, free disk\n"
         "  ufsm codec-fit <basis.lcb> <root> <ct-group> <level> [--cl 20 --lambda L]   the learned input codec (stage 1): train + score against the KLT ladder\n"
         "  ufsm latvol  <basis.lcb> <root> <ct-group> <out-group> --levels L,.. [--c 29 --step 0.25 --gpu 0]   a CT group as latent cells: a drop-in CT source (latvol-check: against its source)\n"
+        "  ufsm get     URL OUT [--bearer TOKEN]   one object over HTTP(S) (or a path) into the file OUT: downloads where there is no curl\n"
         "  ufsm info    <root> <array-or-group-key> [--cache DIR]\n"
         "  ufsm read    <root> <array-key> z y x nz ny nx <out.raw> [--cache DIR] [--threads N]\n"
         "  ufsm slice   <root> <array-key> z <out.pgm|.png|.jpg> [--crop Y0,X0,NY,NX] [--cache DIR] [--threads N]   (a z slice, whole or one window)\n"
@@ -5069,6 +5070,7 @@ int cmd_reg(int argc, char **argv);   /* src/reg_cli.c */
 int cmd_sr_pairs(int argc, char **argv);   /* src/srpairs.c */
 static int ufsm_main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "sysinfo")) return cmd_sysinfo(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "get")) return cmd_get(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "train")) return cmd_train(argc, argv);
     if (argc < 3) return usage();
     const char *cmd = argv[1];

@@ -38,6 +38,13 @@ ufsm side:
 | GPU fast tier inside the rootfs on desk card 1 (RTX 5060 Ti), the driver bound in by its full name | 192 / 192 PASS in 9.5 min (MCUDA_VERBOSE: "the GPU run time") |
 | GPU fast tier, python / bash tests on the host, card 1 | 40 / 40 PASS |
 
+`ufsm get URL OUT [--bearer TOKEN]` (src/get.c, 11-28) downloads where there is no curl, e.g. fetchsegs-type kits in the image:
+- it reads one object over store.c's HTTP path in 64 MB ranges into OUT.part, then renames it to OUT;
+- it does not use the UFSM_HTTP_CACHE chunk cache;
+- tests/test_get.sh covers a 70 MB object (2 ranges, byte-identical), a missing object (status 1, no file left), a local copy and a
+  usage error;
+- HTTPS from inside the image works (dl.ash2txt meta.json, through the image's bearssl and CA list).
+
 Two things in the image's environment matter for runs:
 - The suite exports UFSM_PRED_NO_AXIS=1 and UFSM_STARTUP_TIMES=0. A runner inside the image has to set them too.
 - The JIT cache is $HOME/.cache/mcudahw, so pods should give it a persistent HOME.
