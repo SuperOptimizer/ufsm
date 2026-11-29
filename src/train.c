@@ -2404,7 +2404,7 @@ static void erf_probe(gpu_state *d, shape5 ls, int P) {
     if (!base || !ch || !m) { fprintf(stderr, "UFSM_ERF: host memory\n"); exit(2); }
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && !rep) {   /* the central 4^3 cells of the CT channel (B 1: [Pz][P][P] in the upload's format) */
-            const int z0 = 2 * Dc - 8, y0 = 2 * Hc - 8; const size_t xb = xbytes(); uint8_t row[16 * 4];
+            const int cor = ufsm_env_on("UFSM_ERF_CORNER"), z0 = cor ? 0 : 2 * Dc - 8, y0 = cor ? 0 : 2 * Hc - 8; const size_t xb = xbytes(); uint8_t row[16 * 4];   /* (UFSM_ERF_CORNER=1: the (0, 0, 0) block) */
             for (int z = z0; z < z0 + 16; z++) for (int y = y0; y < y0 + 16; y++) {
                 const size_t o = (((size_t)z * P + y) * P + y0) * xb; nn_sync(); nn_d2h(row, (char *)d->x + o, 16 * xb);
                 for (int k = 0; k < 16; k++) {
@@ -2440,6 +2440,13 @@ static void erf_probe(gpu_state *d, shape5 ls, int P) {
     for (int r = 0; r < R; r++) { if (!cn[r]) continue; rlast = r; acc += sh[r];
         if (r50 < 0 && acc >= 0.5 * tot) r50 = r; if (r90 < 0 && acc >= 0.9 * tot) r90 = r; if (r99 < 0 && acc >= 0.99 * tot) r99 = r;
         if (r < 8 || r % 8 == 0 || r == R - 1) fprintf(stderr, "erf: r %3d  %.3e  %.3e  (%zu cells)\n", r, sh[r] / cn[r], sx[r], cn[r]); }
+    {   /* whole-window reach (lead 11-29): mean change in 4^3-cell blocks at the centre and the 8 window corners */
+        double bm[9] = {0}; const int bc[9][3] = {{Dc / 2 - 2, Hc / 2 - 2, Hc / 2 - 2}, {0, 0, 0}, {0, 0, Hc - 4}, {0, Hc - 4, 0}, {0, Hc - 4, Hc - 4}, {Dc - 4, 0, 0}, {Dc - 4, 0, Hc - 4}, {Dc - 4, Hc - 4, 0}, {Dc - 4, Hc - 4, Hc - 4}};
+        for (int k = 0; k < 9; k++) { for (int z = 0; z < 4; z++) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) bm[k] += m[((size_t)(bc[k][0] + z) * Hc + bc[k][1] + y) * Hc + bc[k][2] + x]; bm[k] /= 64; }
+        double cm = 0, cmin = 1e30; for (int k = 1; k < 9; k++) { cm += bm[k] / 8; cmin = fmin(cmin, bm[k]); }
+        if (ufsm_env_on("UFSM_ERF_CORNER")) fprintf(stderr, "erf: corner (0,0,0) perturbed: self %.3e, centre %.3e, far corner %.3e -> centre / corner %.3f, far corner / corner %.3f\n", bm[1], bm[0], bm[8], bm[0] / bm[1], bm[8] / bm[1]);
+        else fprintf(stderr, "erf: centre perturbed: self %.3e, corners mean %.3e min %.3e -> corner / centre mean %.3f min %.3f\n", bm[0], cm, cmin, cm / bm[0], cmin / bm[0]);
+    }
     double fl = 0; size_t fn = 0; for (int r = rlast - rlast / 8; r <= rlast; r++) { fl += sh[r]; fn += cn[r]; }
     double s0 = cn[0] ? sh[0] / cn[0] : 0; int r1 = -1, r01 = -1; for (int r = 0; r <= rlast; r++) if (cn[r]) { const double mu = sh[r] / cn[r]; if (r1 < 0 && mu < 0.01 * s0) r1 = r; if (r01 < 0 && mu < 0.001 * s0) r01 = r; }
     fprintf(stderr, "erf: summary: centre %.3e, mass radii r50 %d r90 %d r99 %d cells, shell mean < 1%% of centre at r %d, < 0.1%% at r %d, far floor (r >= %d) %.3e (%.2e of centre)\n",

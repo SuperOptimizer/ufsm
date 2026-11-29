@@ -2505,6 +2505,68 @@ static int dn_recipe(unet *u, const unet_cfg *cfg, dn_data *Dd, int argc, char *
     return 0;
 }
 
+/* UFSM_DN_ERF=DELTA (dino-train, --head-slab builds; exits): the measured whole-window reach of the net on one real window (the first source's
+   first box, centred). DELTA (z-scored CT units) is added to a B^3 block (UFSM_DN_ERF_B voxels, default 16) at the window centre, and the
+   per-voxel largest |head output change| over the channels is averaged in B^3 blocks: the perturbed block itself and the 8 window
+   corners; then the reverse, a corner block perturbed (the (0, 0, 0) one) and the centre read. corner / centre ratios are the acceptance
+   numbers (lead 11-29: >= 25 % both ways). UFSM_ERF_GNFROZEN=1: the perturbed forward normalised with the base window's GroupNorm
+   statistics (convolution + attention reach, no window-statistics coupling; a --gn-ema net past its warm-up uses its running statistics
+   anyway). Live weights unless UFSM_DN_ERF_EMA=1 */
+static double dn_erf_block(unet *u, void *hs, int P, int CO, const int64_t (*blk)[3], int nb, int B, float *base, double *out) {
+    /* the head over the planes the blocks touch: per block the mean over its B^3 voxels of max_c |y - base| (base nullptr: store y into it) */
+    const size_t hw = (size_t)P * P; _Float16 *h = malloc((size_t)CO * B * hw * 2);
+    for (int k = 0; k < nb; k++) {
+        const int z0 = (int)blk[k][0];
+        if (unet_head_fwd_z(u, z0, z0 + B, hs)) { fprintf(stderr, "UFSM_DN_ERF: the slab head is not covered\n"); exit(2); }
+        nn_sync(); nn_d2h(h, hs, (size_t)CO * B * hw * 2);
+        double acc = 0; const size_t n = (size_t)B * hw;
+        for (int z = 0; z < B; z++) for (int y = 0; y < B; y++) for (int x = 0; x < B; x++) {
+            const size_t i = (size_t)z * hw + (size_t)(blk[k][1] + y) * P + blk[k][2] + x; float mx = 0;
+            for (int c = 0; c < CO; c++) { const float v = (float)h[(size_t)c * n + i]; float *b = base + (((size_t)k * B + z) * B * B + (size_t)y * B + x) * CO + c;
+                if (!out) *b = v; else { const float a = fabsf(v - *b); if (a > mx) mx = a; } }
+            acc += mx;
+        }
+        if (out) out[k] = acc / ((double)B * B * B);
+    }
+    free(h); return 0;
+}
+static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, float *x, uint8_t *ctd, int P) {
+    const float delta = (float)atof(getenv("UFSM_DN_ERF")); const int gnf = ufsm_env_on("UFSM_ERF_GNFROZEN"), B = getenv("UFSM_DN_ERF_B") ? atoi(getenv("UFSM_DN_ERF_B")) : 16, CO = cfg->cout;
+    if (!hs) { fprintf(stderr, "UFSM_DN_ERF: needs --head-slab\n"); exit(2); }
+    if (B < 1 || B > P / 4 || P % B) { fprintf(stderr, "UFSM_DN_ERF_B: 1 .. P / 4, dividing P\n"); exit(2); }
+    if (ufsm_env_on("UFSM_DN_ERF_EMA")) unet_use_ema(u, 1);
+    unet_set_head_cb(u, nullptr, nullptr);
+    const dn_src *S = &Dd->src[0]; const int64_t *bx = S->box[0]; int64_t o[3];
+    for (int d = 0; d < 3; d++) { o[d] = bx[d] + bx[3 + d] / 2 - P / 2; if (o[d] < 0) o[d] = 0; if (o[d] + P > S->shape[d]) o[d] = S->shape[d] - P; }
+    const size_t p3 = (size_t)P * P * P; uint8_t *cth = malloc(p3); const int64_t nn3[3] = {P, P, P};
+    if (z3_read(S->ca, o, nn3, cth, 8)) { fprintf(stderr, "UFSM_DN_ERF: read: %s\n", z3_error()); exit(2); }
+    nn_h2d(ctd, cth, p3); free(cth);
+    const dn_geom g0 = {{0, 1, 2}, {0, 0, 0}}; const shape5 xs = {1, cfg->cin, P, P, P};
+    const int64_t c0 = P / 2 - B / 2, e = P - B;
+    const int64_t rd[9][3] = {{c0, c0, c0}, {0, 0, 0}, {0, 0, e}, {0, e, 0}, {0, e, e}, {e, 0, 0}, {e, 0, e}, {e, e, 0}, {e, e, e}};   /* centre, corners */
+    float *base = malloc(sizeof(float) * 9 * (size_t)B * B * B * CO); float *gns = nullptr; double r[2][9];
+    for (int dir = 0; dir < 2; dir++) {   /* 0: the centre perturbed, 1: corner (0, 0, 0) perturbed */
+        dn_input(ctd, x, P, g0, S->center, S->scale, 1.f, 0.f, 0.f, 0, 0, 0.f, 0, 0.f);
+        if (cfg->cin > 1) nn_zero(x + p3, p3 * 4 * (cfg->cin - 1));
+        unet_gn_freeze(u, nullptr);
+        unet_forward(u, x, xs, 0);
+        if (gnf) { free(gns); gns = malloc(unet_gn_nstats(u) * sizeof(float)); if (unet_gn_stats_get(u, gns)) { fprintf(stderr, "UFSM_ERF_GNFROZEN: no GroupNorm statistics\n"); exit(2); } }
+        dn_erf_block(u, hs, P, CO, rd, 9, B, base, nullptr);
+        const int64_t *pb = rd[dir ? 1 : 0]; float *row = malloc(sizeof(float) * B);   /* x += delta on the block (channel 0) */
+        for (int z = 0; z < B; z++) for (int y = 0; y < B; y++) { const size_t q = ((size_t)(pb[0] + z) * P + pb[1] + y) * P + pb[2];
+            nn_sync(); nn_d2h(row, x + q, sizeof(float) * B); for (int k = 0; k < B; k++) row[k] += delta; nn_h2d(x + q, row, sizeof(float) * B); }
+        free(row);
+        if (gnf) unet_gn_freeze(u, gns);
+        unet_forward(u, x, xs, 0);
+        dn_erf_block(u, hs, P, CO, rd, 9, B, base, r[dir]);
+    }
+    double cmin = 1e30, cmean = 0; for (int k = 1; k < 9; k++) { cmin = fmin(cmin, r[0][k]); cmean += r[0][k] / 8; }
+    fprintf(stderr, "dn-erf: P %d (%d levels, %d attention blocks, gn_ema %d), block %d^3, delta %g%s, window at %lld,%lld,%lld of %s\n", P, cfg->nlev, cfg->attn_blocks, cfg->gn_ema, B, delta,
+            gnf ? ", GroupNorm frozen" : "", (long long)o[0], (long long)o[1], (long long)o[2], S->name);
+    fprintf(stderr, "dn-erf: centre perturbed: self %.3e, corners mean %.3e min %.3e -> corner / centre mean %.3f min %.3f\n", r[0][0], cmean, cmin, cmean / r[0][0], cmin / r[0][0]);
+    fprintf(stderr, "dn-erf: corner perturbed: self %.3e, centre %.3e, far corner %.3e -> centre / corner %.3f, far corner / corner %.3f\n", r[1][1], r[1][0], r[1][8], r[1][0] / r[1][1], r[1][8] / r[1][1]);
+    free(base); free(gns); exit(0);
+}
 int cmd_dino_train(int argc, char **argv) {
     const char *srcf = opt(argc, argv, "--sources", nullptr), *outd = opt(argc, argv, "--out", nullptr);
     if (!srcf || !outd) {
@@ -2578,7 +2640,9 @@ int cmd_dino_train(int argc, char **argv) {
        C 288 x 4097 tokens; absent: env UFSM_ATTN_KEEP, else 0) */
     if (opt(argc, argv, "--attn-core", nullptr)) at_set_core(opt_atoi("--attn-core", opt(argc, argv, "--attn-core", "1")));
     if (opt(argc, argv, "--attn-keep", nullptr)) unet_set_attn_keep(opt_atoi("--attn-keep", opt(argc, argv, "--attn-keep", "0")));
+    cfg.gn_ema = opt_atoi("--gn-ema", opt(argc, argv, "--gn-ema", "0"));   /* 1: running GroupNorm statistics (train's --gn-ema: the embedding without window dependence) */
     unet *u = unet_create(&cfg); unet_init(u, seed); unet_head_bias_zero(u);
+    if (cfg.gn_ema) unet_set_gn_ema(u, (float)opt_atof("--gn-ema-mom", opt(argc, argv, "--gn-ema-mom", "0.01")), opt_atoi("--gn-ema-warm", opt(argc, argv, "--gn-ema-warm", "500")));
     {   /* --head-init S: the 1^3 head's initial weights x S (live and EMA): a small head lets a regression target (--ssl-distill) move the
            outputs in tens of steps instead of hundreds (Kaiming: |W| ~ 11 for 64 x 16, Muon / AdamW steps ~0.025 per step) */
         const float his = (float)opt_atof("--head-init", opt(argc, argv, "--head-init", "1"));
@@ -2630,6 +2694,7 @@ int cmd_dino_train(int argc, char **argv) {
     if (!gl || !x || !scr_dn || (HZ && !hsl)) { fprintf(stderr, "dino-train: device allocation failed\n"); return 1; }
     dn_hs HS = {.u = u, .hs = hsl, .Z = HZ, .P = P, .D = ED, .CO = ED};
     if (HZ) { nn_set_logits_h16(1); unet_set_head_ext(u, 1); unet_set_head_cb(u, dn_head_cb, &HS); unet_build(u, (shape5){1, cfg.cin, P, P, P}, 1); }
+    if (getenv("UFSM_DN_ERF")) dn_erf_probe(u, &cfg, Dd, hsl, x, cta, P);   /* (exits) */
     /* data ring */
     dn_ring *R = calloc(1, sizeof *R); R->D = Dd; R->seed = seed; R->nthreads = nthreads; pthread_mutex_init(&R->mu, nullptr); pthread_cond_init(&R->cv, nullptr);
     R->nslots = 6;

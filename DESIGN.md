@@ -486,7 +486,7 @@ the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmin
 - **Zarr mode:** writes the box's 128-aligned cover as whole 128^3 shards (q 0) into one sparse array per scroll. The CT group's zarr.json is
   copied beside it: the layout `train --aux-input` / topoloss's mini A/B reads.
 
-| check (card 1, RTX PRO 6000) | result |
+| check (card 1, RTX 5060 Ti 16 GB) | result |
 |---|---|
 | one 128^3 C10 window vs PyTorch fp32 (tests/test_atlas_mini.py) | logits max abs diff 0.0147, mean 0.00116 (range -10.7..6.3); prob max abs diff 0.0013; normal abs cos 1.000000 |
 | C10 576^3 crop, atlas-rvscore F2 (best t / t 0.5) | C 0.5885 / 0.5865, venv (bf16) 0.5885 / 0.5865: equal |
@@ -494,7 +494,7 @@ the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmin
 | zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
 | speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
 
-**Step 2 (Blackwell, desk card 1 RTX PRO 6000, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
+**Step 2 (Blackwell, desk card 1 RTX 5060 Ti 16 GB, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
 F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 port:
 
 | config | Mvox/s | F2 vs the fp16 port |
@@ -513,7 +513,7 @@ F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 p
 | + conv-stem /4 stage on MX-fp8 (UFSM_AM_STEMS=7, UFSM_AM_STEMS8=4; **default**) | 22.2 | 139-5 -0.0011, 139-2 +0.0015, HOLD +0.0020, C2 +0.0037, C10 -0.0010, C20 -0.0021, C23 0 |
 | (stems /4 on MX-fp4 instead, UFSM_AM_STEMS=7 alone: 18.1 without the later steps, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
 
-**Step 2 summary** (C10 576^3, desk card 1 RTX PRO 6000, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
+**Step 2 summary** (C10 576^3, desk card 1 RTX 5060 Ti 16 GB, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
 the venv matched the port within 0.0001):
 
 | from -> to | Mvox/s | x venv | F2 range |
