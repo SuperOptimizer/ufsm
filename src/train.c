@@ -2502,7 +2502,9 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         const int si = d->srcb[d->cur];
         if (g_S && si >= 0 && si < g_S->n && g_S->src[si].radial_sign < 0 && !d->rflip[d->cur]) {
             d->rflip[d->cur] = 1;
-            if (B != 1 || g_xc < 4 || g_verso_on) { fprintf(stderr, "radial_sign -1 sources need B 1, the direction input (4 channels) and no --verso\n"); abort(); }
+            /* (--gpu-input uploads the CT channel only, the radial channels are built later on the device: flipping here wrote past the batch, the
+               rv3 crash of 2026-11-28; until nn_input_rad takes a sign, these sources need --gpu-input 0) */
+            if (B != 1 || g_xc < 4 || g_verso_on || g_gpu_in) { fprintf(stderr, "radial_sign -1 sources need B 1, the direction input (4 channels), no --verso and --gpu-input 0\n"); abort(); }
             const size_t l3 = (size_t)xs.d * xs.h * xs.w; const int h16 = g_xfmt != 0;
             nn_flip_sign((uint8_t *)d->x + l3 * (h16 ? 2 : 4), 3 * l3, h16);
         }
