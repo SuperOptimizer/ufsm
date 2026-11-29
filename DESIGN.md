@@ -668,10 +668,26 @@ Runs: A, the coarse dev crops (inksdk/dev/crops, 7.9-9.4 um, 7 scans, 91 tiles);
   mccdecl, who is adding the double functions to microc.
 - **Audit:** cut .03 costs the coarse HP contrast 3 % and nothing in aLDA; cuts .06 / .12 cost more (aLDA −.014 at .06). The A/B uses .03.
 
-**A/B (queued, card-0 slot n3):** /vesuvius/ufsm/inkaug/ab2.sh. E2D2-avg is fine-tuned 2000 steps on inklabelfix's recipe; arm A is
-the control, F adds `--aug-fourier-p .3 --aug-fourier-cut .03`, G sets `--aug-gin-p 0`, B sets `--aug-blur-s 0.8` (G / B change the
-argv's own value: opt() takes the first occurrence). inkeval's ab.sh scores 1447 / 0841 per scroll, F − A paired by crop
-(LEVEL_0841 2, PWIN 288). Results will be added here.
+**A/B (card 1, 11-27; /vesuvius/ufsm/inkaug/ab2.sh, results in ab/rescore-*.out).** E2D2-avg was fine-tuned 2000 steps on inklabelfix's
+recipe. Arm A is the control; F adds `--aug-fourier-p .3 --aug-fourier-cut .03`; G sets `--aug-gin-p 0`; B sets `--aug-blur-s 0.8`.
+G and B change the argv's own value, because opt() takes the first occurrence. inkeval's ab.sh scored each arm − A per scroll, paired
+by crop (LEVEL_0841 2, PWIN 288; plain maps):
+
+| arm − A | 0841 (8 crops) | 1447 (28 crops) | mean of the 2 scrolls |
+|---|---|---|---|
+| F fourier .3 / .03 | +0.0007 ± 0.0064 | −0.0036 ± 0.0057 | −0.0015 ± 0.0043 |
+| G gin off | +0.0060 ± 0.0071 | −0.0189 ± 0.0064 | −0.0065 ± 0.0048 |
+| B blur s .8 | −0.0123 ± 0.0040 | −0.0036 ± 0.0059 | −0.0079 ± 0.0036 |
+
+A: 1447 .6451, 0841 .8315. **None is adopted.** Fourier ties (it stays opt-in). Removing gin costs 1447 0.019, so gin stays at p .15,
+even though the audit flagged it as the only op that lowers linear separability. Halving blur costs 0841 0.012. The current recipe
+stays. The audit's proxy did not predict any of these.
+
+**Scoring bug on the way.** The first score-F / -G / -B.out were byte-identical. ab2.sh passed the tags "off" / "on" for every arm,
+cleanscore3.sh keys its rows by tag and skipped a tag it had already scored, so G and B printed F's rows. The scorer now binds each tag
+to its checkpoint (inksdk/clean/tagckpt.tsv) and refuses a tag bound to another checkpoint. ab2.sh now uses per-arm tags (ia2-A,
+ia2-F, ...). The rescore with those tags is the table above.
+
 ## Ink ensembles and the predict CT shell: reader3 + E2D2 mean loses on 1447, ties on 0841; shell quality auto (≤ 100 GB lossless), predict --ct-shell (2026-11-27, branch shellq-20261127, inkeval)
 
 **Ensemble (lead).** reader3 and E2D2-avg probability maps, weighted mean on the pixels both maps cover (`ink-score --fuse mean
