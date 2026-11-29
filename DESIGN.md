@@ -47,6 +47,49 @@ PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone)
 PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
 count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
 
+## The collapsed core of a flattened scroll: ufsm umbilicus --core, stadium coordinates; PHerc1299 axis check (2026-11-28, branch axisfind2-20261128, axisfind)
+
+Lead 11-28: PHerc1299 u2 used the corpus axis.json (auto_axis.sh was missing from its bin copy), and in xs_z3072 that axis sits where
+the wraps' straight seam edge starts; the fragment's left half has no wraps.
+- (a) The corpus axis is the per-z CT centroid (ufsm umbilicus's own centroid column: 0.07 / 0.17 / 0.76 mm from it).
+  `ufsm umbilicus` (CT L3, uncrush 1.5) sits 5.6 / 7.0 / 7.7 mm (median / p90 / max) from it; with uncrush 0 the distance is 6.9 /
+  10.1 / 11.3 mm. On the slices (/vesuvius/ufsm/axisfind/p1299/xs_z*.jpg: white corpus, magenta vote, yellow core) the vote lands at
+  the lower end of the innermost fitted wraps (blue). Neither is right for a section this flat: 1299 at z 3072 is ~30 mm x 5 mm, and
+  at z 8448 it is L-shaped.
+- (b) The core as a curve. umb_segment fits villa's objective with each point's radial direction taken from its nearest point on a
+  segment (centre, direction, half length; L = 0 is the point model).
+  - Weight floor = the section's half extent: with 0.94 mm the inner wraps' poor normals stretched a round roll's segment to 2.7
+    pitches.
+  - Both ends kept inside the section's 5-95 % oriented box.
+  - Sign-free normals cannot place a long segment ACROSS a flat stack: on 1299 it hugged the outer edge. So umb_midline then moves 9
+    stations along it to the middle of the section's thickness. A flattened roll has as many layers on both sides of its core.
+  - The vertices are LOWESS-fitted along z, vertex by vertex.
+  - On 1299 the midline runs down the middle of the stack beside the innermost fitted wraps and follows the L bend at z 8448. Mean
+    core length 26 mm; its middle vertex is 1.6 / 4.2 / 5.0 mm from the corpus centroid.
+- Format (count-field / globwind): each control point may carry "core": [[y, x] x 9] (level-0), with y / x = its middle vertex
+  (old readers keep a point). vote_y / vote_x and the raw segment "seg" [cy, cx, theta, L] are also written. umb_axis_load /
+  umb_core_poly_at read it.
+- Stadium coordinates: umb_stadium (segment) and umb_stadium_poly (polyline) give d = the distance to the core and s = the position
+  on its ring as a fraction of the perimeter 2 len + 2 pi d. s runs counter-clockwise like theta, so dir keeps its meaning; a zero
+  length core gives exactly r and theta / 2 pi.
+  - Polyline along position: a soft minimum over the edges (tau 0.05 d + 1), because the nearest edge switches inside a bend.
+  - Limit: a sharp bend at d beyond its edge lengths lets the two caps meet (s jumps there).
+- `wrap-xsec --axis R,G,B:AXIS.json [--axis-scale F]` draws an axis point (ring + cross) and its core polyline on the slices.
+- test_umbfind: a stadium spiral (200-voxel core, 28.6 deg) gives centre 0.34 voxels off, length 200.8, direction 0.92 deg. Its
+  midline is <= 0.62 voxels from the true core, and a round roll's segment is 20.5 voxels (< 1 pitch). umb_stadium_poly equals
+  umb_stadium on a straight core and makes one turn per circuit around a 20 deg bend.
+
+Controls, distance from trusted axes in mm (median / p90 / max):
+
+| scroll | point vote | --core middle vertex | centroid |
+|---|---|---|---|
+| PHerc1667 (round, centred) | 1.04 / 2.29 / 3.15 | **0.60** / 1.38 / 6.39 | 0.87 / 2.16 / 4.65 |
+| PHercParis4 | **0.70** / 2.65 / 6.48 | 3.57 / 7.42 / 9.96 (spurious 15 mm core) | 3.75 / 6.65 / 10.61 |
+
+- --core stays opt-in for flattened sections. On a round scroll the mid-thickness midline degrades to a centroid-like point (P4).
+- Next (globwind / count-field): theta -> s and r -> d around the core for 1299. Re-run the 1299 fit with that, or with
+  the core's middle vertex as the point axis, and check whether the wraps fill the left half.
+
 ## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
 
 **Checkpoints (lead / user request).**
