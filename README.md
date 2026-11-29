@@ -16,6 +16,10 @@ cmake --preset release && cmake --build build -j 8      # build/ufsm by mcc: hos
                                                         # zlib, libjpeg, xxhash (header), OpenSSL libcrypto, an NVIDIA driver (its JIT
                                                         # compiles the PTX; libcublasLt.so). No CUDA toolkit, no clang / nvcc
 cmake --preset llvm-release && cmake --build build-llvm # clang + nvcc (cmake/llvm.cmake): kept building, for comparison
+UFSM_HOSTFS=ROOTFS cmake --preset hostfs && cmake --build build-hostfs --target ufsm   # a STATIC ufsm for the microc hostfs image
+                                                        # (microc `make hostfs`: ROOTFS = build/hostfs/rootfs or hostfs.tar unpacked):
+                                                        # its mcc, C library, ext libs and mux CUDA run time (the driver by dlopen,
+                                                        # else the CPU), x86-64-v3; hostfs-verify: the suite binaries, static
 cmake --preset verify && cmake --build build-verify --target test     # suite binaries + the fast tier (the merge gate)
 cmake --build build-verify --target test-slow           # the slow tier; test-all: both
 SUITE_FLAGS="-j 4 test_fit" cmake --build build-verify --target test # runner options (names matching a regex)

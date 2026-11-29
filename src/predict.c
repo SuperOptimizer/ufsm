@@ -1864,6 +1864,7 @@ static int predict_one(int argc, char **argv) {
         if (proto_p) snprintf(content, sizeof content, "ink-proto cosine 255 (1 + cos) / 2 (trunk level-0 features vs prototype)");
     }   /* (--fit-zarr: z-layer workers with --gpus) */   /* (--channel N: the probability volume of channel N beside the fields, e.g. --channel ink) */
     z3 *auxz = nullptr; uint8_t *auxd = nullptr, *auxh = nullptr;   /* --aux ROOT KEY: the fifth input of 5-input checkpoints (train --aux-input) */
+    z3 *auxl = nullptr;   /* --aux ROOT KEY on a latent net (cfg.aux_lat): input block 2 from the plane's window bytes (nn_auxlat_h16; auxd / auxh hold them) */
     const int aux_lv = opt_atoi("--aux-level", opt(argc, argv, "--aux-level", "-1"));   /* the aux volume's CT level (default: this level); coarser: the
                                                                                          trainer's device box path, sample_aux_byte (the cascade input) */
     const int aux_zero = opt_atoi("--aux-zero", opt(argc, argv, "--aux-zero", "0"));   /* the fifth channel all byte 0 (no aux volume: the cascade's
@@ -1877,6 +1878,11 @@ static int predict_one(int argc, char **argv) {
             auxz = z3_open(store_open(argv[ai + 1]), argv[ai + 2], opt(argc, argv, "--cache", nullptr));
             if (!auxz) { fprintf(stderr, "predict: --aux: %s\n", z3_error()); return 1; }
             if (aux_lv >= 0 && (aux_lv < level || aux_lv > level + 6)) { fprintf(stderr, "predict: --aux-level %d: the aux grid must be this level (%d) or up to 6 coarser\n", aux_lv, level); return 2; }
+        } else if (cfg.aux_lat) {   /* (2026-11-28) a latent net with the aux plane as its second input block (train --aux-input 1 --lat 4) */
+            if (ai < 0) { fprintf(stderr, "predict: %s reads an aux plane as input block 2: --aux ROOT KEY (the volume on this level's grid)\n", ckpt); return 2; }
+            if (split || ngpu > 1 || aux_lv >= 0) { fprintf(stderr, "predict: --aux on a latent net: one GPU, no --split, the aux on this level's grid (no --aux-level)\n"); return 2; }
+            auxl = z3_open(store_open(argv[ai + 1]), argv[ai + 2], opt(argc, argv, "--cache", nullptr));
+            if (!auxl) { fprintf(stderr, "predict: --aux: %s\n", z3_error()); return 1; }
         } else if (ai >= 0) { fprintf(stderr, "predict: --aux needs a checkpoint trained with --aux-input\n"); return 2; }
     }
     if (nwork > 1 && !box) { fprintf(stderr, "--gpus needs --box\n"); return 2; }
@@ -2465,6 +2471,10 @@ static int predict_one(int argc, char **argv) {
                   && (!getenv("UFSM_PRED_LAT_INPUT") || ufsm_env_on("UFSM_PRED_LAT_INPUT")); }
         if (!xd && !ct_stem && !latin) xd = nn_malloc((size_t)xs.c * w3 * (h16 ? 2 : 4));
         if (auxz || aux_zero) { auxd = nn_malloc(w3); auxh = malloc(w3); }
+        if (auxl) {
+            if (!half || hdiv != 4 || !h16 || tta > 1 || Wz != W || W % 4 || cfg.cond_ch) { fprintf(stderr, "predict: --aux on a latent net: fp16 activations, no --tta, cube windows of a multiple of 4\n"); return 2; }
+            auxd = nn_malloc(w3); auxh = malloc(w3);
+        }
         if (half && cfg.cond_ch) {   /* train --cond-fields checkpoints: the conditioning planes of every window (sample_cond.h, no symmetry) from --cond-fields DIR[,DIR..] */
             const char *cf = opt(argc, argv, "--cond-fields", nullptr);
             if (!cf) { fprintf(stderr, "predict: the checkpoint reads %d conditioning planes (train --cond-fields): --cond-fields DIR[,DIR..] (fit-field sets on this scan) or none\n", cfg.cond_ch); return 2; }
@@ -3362,6 +3372,20 @@ static int predict_one(int argc, char **argv) {
                     static const int id3[3] = {0, 1, 2}, nf3[3] = {0, 0, 0};
                     if (sample_cond_window(&cnd_src, 8, level, o, W, W, id3, nf3, nullptr, cnd_h)) { fprintf(stderr, "predict: --cond-fields: read failed\n"); return 1; }
                     nn_h2d(cnd_d, cnd_h, cnd_n); nn_cond_h16(x2, xn, cnd_d, COND_K, W / 8, W / 8, W / 8);
+                }
+                if (auxl) {   /* cfg.aux_lat: channels 32 .. 63 of the 16-bit input from the aux plane's window (level coordinates as the CT; outside 0) */
+                    const z3_meta *am = z3_meta_of(auxl); int64_t ao[3], an[3]; int inb = 1;
+                    memset(auxh, 0, w3);
+                    for (int d = 0; d < 3; d++) { ao[d] = o[d] < 0 ? 0 : o[d]; const int64_t e = o[d] + W < am->shape[d] ? o[d] + W : am->shape[d]; an[d] = e - ao[d]; if (an[d] <= 0) inb = 0; }
+                    if (inb) {
+                        uint8_t *tmp = malloc((size_t)an[0] * an[1] * an[2]);
+                        if (!tmp || z3_read(auxl, ao, an, tmp, 8)) { fprintf(stderr, "predict: --aux read failed: %s\n", z3_error()); return 1; }
+                        for (int64_t a = 0; a < an[0]; a++) for (int64_t b2 = 0; b2 < an[1]; b2++)
+                            memcpy(auxh + ((size_t)(a + ao[0] - o[0]) * W + (b2 + ao[1] - o[1])) * W + (ao[2] - o[2]), tmp + ((size_t)a * an[1] + b2) * an[2], (size_t)an[2]);
+                        free(tmp);
+                    }
+                    const float *lb_, *lg_; float ls_; const int lc_ = unet_lat_basis(u, &lb_, &lg_, &ls_);
+                    nn_h2d(auxd, auxh, w3); nn_auxlat_h16(x2, xn, auxd, lb_, lg_, lc_);
                 }
                 const float *l2 = unet_forward_x(u, x2, xn, 0, h16); nn_ptick("trunk forward");
                 if (skw) { long m_, c_; nn_skip_counts(&m_, &c_); skip_masked += m_; skip_calls += c_; nn_skip_off(); }

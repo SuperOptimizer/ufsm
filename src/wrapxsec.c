@@ -4,9 +4,12 @@
    slice: the right hand stays on one physical sheet across the theta seam, the wrong one jumps a sheet once per turn").
    Cross-section: every grid edge (row and column neighbours, both vertices valid, z >= 0) whose end points lie on both sides of the plane
    is cut at the plane by linear interpolation; the cut point is drawn as a (2 dot + 1)^2 square. CT: the slice's 1st / 99th percentiles of
-   its non-zero voxels stretched to 0..255, grey. crop: level voxels (default the whole slice). Output: RGB JPEG q90, longest side <= max-px. */
+   its non-zero voxels stretched to 0..255, grey. crop: level voxels (default the whole slice). Output: RGB JPEG q90, longest side <= max-px.
+   --axis R,G,B:AXIS.json (repeatable, 2026-11-28): an umbilicus json's point at Z as a ring + cross, its "core" polyline as a line;
+   --axis-scale F: the axis files' voxels per level-0 voxel of this frame (4: a level-2 frame and level-0 umbilicus files). */
 #include "imgops.h"
 #include "optcheck.h"
+#include "umbfind.h"
 #include "store.h"
 #include "zarr3.h"
 #include <math.h>
@@ -18,12 +21,12 @@ static const char *xs_opt(int argc, char **argv, const char *name, const char *d
     for (int i = 2; i + 1 < argc; i++) if (!strcmp(argv[i], opt_n(name))) return argv[i + 1];
     return dflt;
 }
-static int xs_is_opt(const char *a) { return !strcmp(a, opt_n("--ct")) || !strcmp(a, opt_n("--level")) || !strcmp(a, opt_n("--z")) || !strcmp(a, opt_n("--crop")) || !strcmp(a, opt_n("--max-px")) || !strcmp(a, opt_n("--dot")); }
+static int xs_is_opt(const char *a) { return !strcmp(a, opt_n("--ct")) || !strcmp(a, opt_n("--level")) || !strcmp(a, opt_n("--z")) || !strcmp(a, opt_n("--crop")) || !strcmp(a, opt_n("--max-px")) || !strcmp(a, opt_n("--dot")) || !strcmp(a, opt_n("--axis")) || !strcmp(a, opt_n("--axis-scale")); }
 
 
 int cmd_wrap_xsec(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: ufsm wrap-xsec <out.jpg> --ct ROOT KEY --level L --z Z (level-0) [--crop y,x,h,w (level voxels)] [--max-px 4000] [--dot 1] R,G,B:TIFXYZ ...\n");
+        fprintf(stderr, "usage: ufsm wrap-xsec <out.jpg> --ct ROOT KEY --level L --z Z (level-0) [--crop y,x,h,w (level voxels)] [--max-px 4000] [--dot 1] [--axis R,G,B:AXIS.json ... [--axis-scale F]] R,G,B:TIFXYZ ...\n");
         return 2;
     }
     const char *out = argv[2], *root = nullptr, *key = nullptr;
@@ -52,6 +55,7 @@ int cmd_wrap_xsec(int argc, char **argv) {
     for (int a = 3; a < argc; a++) {
         if (xs_is_opt(argv[a])) { a += !strcmp(argv[a], opt_n("--ct")) ? 2 : 1; continue; }
         int col[3]; char dir[2048];
+        if (a > 3 && !strcmp(argv[a - 1], opt_n("--axis"))) continue;   /* (an --axis value, drawn below) */
         if (sscanf(argv[a], "%d,%d,%d:%2047s", &col[0], &col[1], &col[2], dir) != 4) { fprintf(stderr, "wrap-xsec: mesh spec R,G,B:DIR, got %s\n", argv[a]); return 2; }
         char p[2100]; int w[3], h[3]; float *X[3]; const char *nmx[3] = {"x", "y", "z"};
         for (int c = 0; c < 3; c++) { snprintf(p, sizeof p, "%s/%s.tif", dir, nmx[c]); if (!(X[c] = img_read_f32(p, &w[c], &h[c]))) { fprintf(stderr, "wrap-xsec: cannot read %s\n", p); return 1; } }
@@ -73,6 +77,33 @@ int cmd_wrap_xsec(int argc, char **argv) {
         fprintf(stderr, "wrap-xsec: %s: %zu edge cuts at z %.1f\n", dir, cuts, Z0);
         for (int c = 0; c < 3; c++) free(X[c]);
         nm++;
+    }
+    /* --axis R,G,B:FILE (repeatable): the umbilicus json's point at Z as a ring + cross, its "core" segment (if any) as a line */
+    for (int a = 3; a + 1 < argc; a++) {
+        if (strcmp(argv[a], opt_n("--axis"))) continue;
+        int col[3]; char fn[2048];
+        if (sscanf(argv[a + 1], "%d,%d,%d:%2047s", &col[0], &col[1], &col[2], fn) != 4) { fprintf(stderr, "wrap-xsec: --axis R,G,B:FILE, got %s\n", argv[a + 1]); return 2; }
+        umb_axis ax; if (umb_axis_load(&ax, fn)) { fprintf(stderr, "wrap-xsec: cannot load axis %s\n", fn); return 1; }
+        const double as = atof(xs_opt(argc, argv, "--axis-scale", "1")), fa = f / as;   /* axis-file voxels per voxel of this frame */
+        double y, x; umb_axis_at(&ax, Z0 * as, &y, &x);
+        const double py = y * fa - cy, px = x * fa - cx, rr = 6.0 * (dot + 1);
+#define XS_PUT(QX, QY) do { const int qx_ = (int)lround(QX), qy_ = (int)lround(QY); \
+            if (qx_ >= 0 && qy_ >= 0 && qx_ < W && qy_ < H) { uint8_t *q_ = rgb + 3 * ((size_t)qy_ * W + qx_); q_[0] = (uint8_t)col[0]; q_[1] = (uint8_t)col[1]; q_[2] = (uint8_t)col[2]; } } while (0)
+        for (int k = 0; k < 720; k++) for (int w = -dot; w <= dot; w++) { const double ph = k * M_PI / 360; XS_PUT(px + (rr + w) * cos(ph), py + (rr + w) * sin(ph)); }
+        for (int t = -(int)(2 * rr); t <= (int)(2 * rr); t++) for (int w = -dot; w <= dot; w++) { XS_PUT(px + t, py + w); XS_PUT(px + w, py + t); }
+        if (ax.has_core) {   /* the core polyline, vertex to vertex */
+            double (*cv)[2] = malloc((size_t)ax.nv * sizeof *cv); umb_core_poly_at(&ax, Z0 * as, cv);
+            for (int k = 0; k + 1 < ax.nv; k++) {
+                const double ay = cv[k][0] * fa - cy, axx = cv[k][1] * fa - cx, by = cv[k + 1][0] * fa - cy, bx = cv[k + 1][1] * fa - cx, len = hypot(by - ay, bx - axx);
+                for (int t = 0; t <= (int)(2 * len) + 1; t++) for (int w = -dot; w <= dot; w++) for (int q = -dot; q <= dot; q++) {
+                    const double u = len > 0 ? t / (2 * len) : 0; XS_PUT(axx + u * (bx - axx) + w, ay + u * (by - ay) + q);
+                }
+            }
+            free(cv);
+        }
+#undef XS_PUT
+        fprintf(stderr, "wrap-xsec: axis %s at its z %.1f: y %.1f x %.1f (its voxels; here y %.1f x %.1f)%s\n", fn, Z0 * as, y, x, y / as, x / as, ax.has_core ? ", with its core polyline" : "");
+        umb_axis_free(&ax);
     }
     int ow = W, oh = H;
     if (img_fit_rgb(&rgb, &ow, &oh, maxpx, 8) || jpeg_write_rgb(out, ow, oh, rgb, 90)) { fprintf(stderr, "wrap-xsec: cannot write %s\n", out); return 1; }

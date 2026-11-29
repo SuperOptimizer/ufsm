@@ -670,6 +670,26 @@ int cmd_count_field(int argc, char **argv) {
     }
     fit_fields_buf g; if (fit_fields_load(in, 0, 0, 0, &g)) { fprintf(stderr, "count-field: cannot load %s\n", in); return 1; }   /* geometry + the axis table */
     const int D = g.shape[0], H = g.shape[1], W = g.shape[2], na = (int)(D * g.h) + 1; const size_t n = (size_t)D * H * W, HW = (size_t)H * W;
+    if (*cf_opt(argc, argv, "--axis-fix", "")) {
+        /* --axis-fix F (ufsm annot-import's axisfix.txt: z y x box-local native per hand-placed umbilicus point): the axis table moved
+           onto those points, the offsets interpolated linearly in z between them and faded to 0 over --axis-fix-taper native voxels
+           (default 512) beyond the first / last; the ref model (--model) carries the moved table */
+        FILE *af = fopen(cf_opt(argc, argv, "--axis-fix", ""), "r"); if (!af) { fprintf(stderr, "count-field: cannot read --axis-fix %s\n", cf_opt(argc, argv, "--axis-fix", "")); return 1; }
+        enum { AFN = 1024 }; double az[AFN], ady[AFN], adx[AFN]; int nf = 0; double zz, yy, xx;
+        while (nf < AFN && fscanf(af, "%lf %lf %lf", &zz, &yy, &xx) == 3) { az[nf] = zz; ady[nf] = yy - cf_axis_at(g.cy, na, zz); adx[nf] = xx - cf_axis_at(g.cx, na, zz); nf++; }
+        fclose(af);
+        for (int i = 1; i < nf; i++) for (int k = i; k > 0 && az[k] < az[k - 1]; k--) {   /* (by z) */
+            double t = az[k]; az[k] = az[k - 1]; az[k - 1] = t; t = ady[k]; ady[k] = ady[k - 1]; ady[k - 1] = t; t = adx[k]; adx[k] = adx[k - 1]; adx[k - 1] = t; }
+        const double tap = opt_atof("--axis-fix-taper", cf_opt(argc, argv, "--axis-fix-taper", "512")); double dmax = 0;
+        for (int i = 0; nf && i < na; i++) {
+            double dy, dx, f = 1;
+            if (i <= az[0]) { dy = ady[0]; dx = adx[0]; f = tap > 0 ? fmax(0, 1 - (az[0] - i) / tap) : i == az[0]; }
+            else if (i >= az[nf - 1]) { dy = ady[nf - 1]; dx = adx[nf - 1]; f = tap > 0 ? fmax(0, 1 - (i - az[nf - 1]) / tap) : i == az[nf - 1]; }
+            else { int k = 0; while (az[k + 1] < i) k++; const double t = (i - az[k]) / (az[k + 1] - az[k]); dy = ady[k] + t * (ady[k + 1] - ady[k]); dx = adx[k] + t * (adx[k + 1] - adx[k]); }
+            g.cy[i] += (float)(f * dy); g.cx[i] += (float)(f * dx); dmax = fmax(dmax, f * hypot(dy, dx));
+        }
+        fprintf(stderr, "count-field: --axis-fix: %d umbilicus points, the axis moved by up to %.1f native voxels (%.3f mm), taper %g\n", nf, dmax, dmax * g.um / 1000, tap);
+    }
     const double h = g.h;
     int P = opt_atoi("--pool", cf_opt(argc, argv, "--pool", "0"));
     if (P <= 0) { P = 1; while ((size_t)((D + P - 1) / P) * ((H + P - 1) / P) * ((W + P - 1) / P) > 48000000ull) P *= 2; if (P < 2 && n > 4000000) P = 2; }
@@ -1486,6 +1506,55 @@ static void cf_cmp_run(void *a_, long r0, long r1, int t) {
         } }
 }
 static double cf_hq(const uint64_t *h, uint64_t n, double q) { uint64_t s = 0; for (int k = 0; k < CF_NH; k++) { s += h[k]; if (s >= q * n) return k ? 1e-6 * pow(10, k / 512.0) : 0; } return INFINITY; }
+/* ufsm annot-check PAIRS.f32 MODEL [BASE]: how well a count-field model meets the --anchor-pairs records (ufsm annot-import: hand rays,
+   traces, links): per record the residual W(b) - W(a) + dir (theta_b - theta_a - dtheta) / 2 pi - dW (dtheta wrapped to (-pi, pi]: the
+   U difference along the short way, as count-field's rows), the share within 0.5 turn and the mean |residual| by dW; with BASE (the
+   same solve without the marks) the move: W - W_base minus its median, on a 32-voxel grid, the share moved by > 0.5 turn by the
+   distance in z from the nearest mark (native voxels) */
+static double ac_U(const fit_model *m, double z, double y, double x, double *th) {
+    const int na = (int)(m->D * m->h) + 1; const double cy = cf_axis_at(m->cy, na, z), cx = cf_axis_at(m->cx, na, z); *th = atan2(y - cy, x - cx);
+    return fit_W(m, z, y, x);
+}
+static int ac_cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+int cmd_annot_check(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: ufsm annot-check PAIRS.f32 MODEL [BASE-MODEL]\n"); return 2; }
+    FILE *f = fopen(argv[2], "rb"); if (!f) { fprintf(stderr, "annot-check: cannot read %s\n", argv[2]); return 1; }
+    float *r = nullptr; size_t n = 0, cap = 0; float rec[8];
+    while (fread(rec, 4, 8, f) == 8) { if (n == cap) { cap = cap ? 2 * cap : 256; r = realloc(r, cap * 8 * sizeof(float)); } memcpy(r + 8 * n++, rec, sizeof rec); }
+    fclose(f);
+    for (int mi = 3; mi < argc && mi < 5; mi++) {
+        fit_model *m = fit_load(argv[mi]); if (!m) { fprintf(stderr, "annot-check: cannot load %s\n", argv[mi]); return 1; }
+        int nk[3] = {0, 0, 0}, ok[3] = {0, 0, 0}; double sa[3] = {0, 0, 0}, ss[3] = {0, 0, 0};
+        for (size_t i = 0; i < n; i++) {
+            const float *q = r + 8 * i; double ta, tb; const double wa = ac_U(m, q[0], q[1], q[2], &ta), wb = ac_U(m, q[3], q[4], q[5], &tb);
+            double dt = tb - ta; dt -= 2 * M_PI * floor((dt + M_PI) / (2 * M_PI));
+            const double res = wb - wa + m->dir * (tb - ta - dt) / (2 * M_PI) - q[6]; const int k = q[6] == 1 ? 0 : q[6] == 0 ? 1 : 2;
+            nk[k]++; ok[k] += fabs(res) < 0.5; sa[k] += fabs(res); ss[k] += res;
+            if (getenv("UFSM_ANNOT_CHECK_V")) printf("  rec %zu dW %g res %+.3f\n", i, q[6], res);
+        }
+        printf("annot-check %s (dir %d): ray steps (dW 1) %d/%d within 0.5 turn (mean |res| %.3f, mean res %+.3f: < 0 the model counts fewer sheets), dW 0 %d/%d (%.3f), other dk %d/%d (%.3f)\n", argv[mi], m->dir,
+               ok[0], nk[0], nk[0] ? sa[0] / nk[0] : 0, nk[0] ? ss[0] / nk[0] : 0, ok[1], nk[1], nk[1] ? sa[1] / nk[1] : 0, ok[2], nk[2], nk[2] ? sa[2] / nk[2] : 0);
+        if (mi == 4) {
+            fit_model *a = fit_load(argv[3]); const int S = 32; size_t nd = 0, ndc = 0;
+            for (double z = S / 2; z < m->D * m->h; z += S) for (double y = S / 2; y < m->H * m->h; y += S) for (double x = S / 2; x < m->W * m->h; x += S) ndc++;
+            double *d = malloc(ndc * sizeof(double)), *zz = malloc(ndc * sizeof(double));
+            for (double z = S / 2; z < m->D * m->h; z += S) for (double y = S / 2; y < m->H * m->h; y += S) for (double x = S / 2; x < m->W * m->h; x += S) {
+                const double v = fit_W(a, z, y, x) - fit_W(m, z, y, x); if (!(v == v)) continue; d[nd] = v; zz[nd] = z; nd++; }
+            double *srt = malloc((nd ? nd : 1) * sizeof(double)); memcpy(srt, d, nd * sizeof(double)); qsort(srt, nd, sizeof(double), ac_cmpd); const double med = nd ? srt[nd / 2] : 0;
+            enum { NB = 5 }; const double be[NB] = {64, 256, 1024, 4096, 1e30}; size_t bn[NB] = {0}, bm[NB] = {0};
+            for (size_t i = 0; i < nd; i++) {
+                double dz = 1e30; for (size_t k = 0; k < n; k++) dz = fmin(dz, fabs(zz[i] - r[8 * k]));
+                int b = 0; while (dz > be[b]) b++; bn[b]++; bm[b] += fabs(d[i] - med) > 0.5;
+            }
+            printf("annot-check: %s vs base %s: median W - W_base %+.3f; moved > 0.5 turn by |z - nearest mark| (native):", argv[3], argv[4], med);
+            const char *bl[NB] = {"<=64", "<=256", "<=1024", "<=4096", ">4096"};
+            for (int b = 0; b < NB; b++) printf(" %s %zu/%zu (%.4f)", bl[b], bm[b], bn[b], bn[b] ? (double)bm[b] / bn[b] : 0);
+            printf("\n"); free(d); free(zz); free(srt); fit_free(a);
+        }
+        fit_free(m);
+    }
+    free(r); return 0;
+}
 int cmd_cf_compare(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: ufsm cf-compare <model-a> <model-b> [fields] [--step 4] [--threads 8]\n"); return 2; }
     fit_model *a = fit_load(argv[2]), *b = fit_load(argv[3]); if (!a || !b) { fprintf(stderr, "cf-compare: cannot load the models\n"); return 1; }

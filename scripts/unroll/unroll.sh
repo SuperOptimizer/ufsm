@@ -57,7 +57,8 @@
 #   INKPX (extra ink predict args, e.g. "--channel ink" for a v2 universal checkpoint as INKCK),
 #   INKSEAM (the predict ink pass: 2 = --seamless 2, the default since 11-27; 4 / 8; 0 = one --feather INKF pass),
 #   CTROOT / CTKEY (replace the table's CT root / key), ZCACHE_GB (auto) / ZCACHE_ADMIT (0.6): the decoded-CT cache of the render stages,
-#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), STRIPARGS / ZR / BOX (override scrolls.tsv).
+#   TAG (output dir suffix), ITH / PTH (ink / fields predict threads), FACES, SPAR (4 per-wrap jobs), CLEAN (1: fields + slab fits deleted once the wraps exist; the mf plane kept), MFLAG (1: merge-flag mask) / MFTHR (179), FLATALL (0; 1: per-wrap flatten keeps every connected piece, not the largest: flattened /
+#   folded scrolls whose wrap grids split, PHerc1299 kept 34 % without it), STRIPARGS / ZR / BOX (override scrolls.tsv).
 set -u
 S=${1:?usage: unroll.sh SCROLL}
 H=$(cd "$(dirname "$0")" && pwd)
@@ -281,7 +282,7 @@ mstart() {
   elif [ -n "${INKCMD:-}" ]; then mset inkcmd "$INKCMD"; mset ink_ck "${LATINK_CK:-the default of INKCMD}"; [ -n "${LATINK_CK:-}" ] && mset ink_ck_sha "$(fsha $LATINK_CK)"
   else mset ink_ck "$(readlink -f $INKCK)"; mset ink_ck_sha "$(fsha $INKCK)"; fi
   mset box "${BOX:-mask}"; mset zr "${ZR:--}"; mset stripargs_env "${STRIPARGS:-}"
-  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
+  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX FLATALL SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
 }
 mstage() {
   [ "$DRY" = 1 ] && return 0
@@ -754,12 +755,16 @@ check() {
   X $O/logs/unrollqa.log $U unroll-qa --fields $F --model $O/joined --ct $R $K/$LV --out $O/qa/unroll-qa --threads $TH --tiles ${UQTILES:-48} "${uqs[@]}" & uqp=$!
   [ "${DRIFT:-1}" = 1 ] && { X $O/logs/drift.log $U cf-demod $REF $F --step ${DRIFTSTEP:-8} --band 128 --cz 16 --threads $TH ${DRIFTMAX:+--drift-max $DRIFTMAX} & drp=$!; }
   ckill() { wait $uqp $drp 2> /dev/null; }   # (a failed wrap-check: let the side jobs end with the stage; a kill would reach only the X subshells, not ufsm)
-  X $O/logs/check.log $U wrap-check $O/joined $F --ct $R $K/$LV --ct-um $LUM --tsv $O/wrapcheck.tsv.tmp --threads $TH || { ckill; return 1; }
+  X $O/logs/check.log $U wrap-check $O/joined $F --ct $R $K/$LV --ct-um $LUM --tsv $O/wrapcheck.tsv.tmp --intervals $O/qa/intervals.tsv --threads $TH || { ckill; return 1; }
   [ -s $O/wrapcheck.tsv.tmp ] && [ $(awk -F'\t' 'NR > 1 && $NF != ""' $O/wrapcheck.tsv.tmp | wc -l) -gt 0 ] || { ckill; log "check: wrap-check wrote no verdicts"; return 1; }
   awk -F'\t' 'NR > 1 { n++; e += $3 } END { exit !(n > 0 && e / n < 0.999) }' $O/wrapcheck.tsv.tmp ||
     { ckill; log "check: wrap-check found no CT peaks (empty share ~1 on every wrap): wrong --ct-um $LUM or CT level $K/$LV?"; return 1; }
   mv $O/wrapcheck.tsv.tmp $O/wrapcheck.tsv
   log "check: $(grep -E '^wrap-check: verdicts' $O/logs/check.log | tail -1)"
+  # the layer-spacing QC (physics.md #2, DESIGN 2026-11-27): intervals with a fitted gap < SPACEMIN um (150) -> qa/spacing.tsv (flag column);
+  # on 1667 arm C the small gap predicts the GT-scored errors (interval AUC 0.89, patch 0.91; recall 0.83 at 4x the base rate). QC only.
+  X $O/logs/spacing.log $U wrap-spacing $O/qa/intervals.tsv --gap-min ${SPACEMIN:-150} --out $O/qa/spacing.tsv &&
+    log "check: $(grep -E '^wrap-spacing: flagged' $O/logs/spacing.log | tail -1)" || log "check: wrap-spacing failed (logs/spacing.log); QC only, continuing"
   wait $uqp || uqrc=1
   if [ $uqrc = 1 ]; then
     [ "${UQSTRICT:-0}" = 1 ] && { [ -n "$drp" ] && wait $drp 2> /dev/null; log "check: unroll-qa failed or a gate failed (UQSTRICT=1; logs/unrollqa.log)"; return 1; }
@@ -998,7 +1003,7 @@ pw_one() {   # pw_one WRAP GPU (a background subshell: the cache env stays in it
   if [ ! -e $O/flat/$w/x.tif ]; then
     nice -n 10 $U tifxyz-scale $WD $O/orig 1 --wraps $w > $L.scale.log 2>&1 || return 1
     rm -rf $O/flat/$w
-    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 > $L.flat.log 2>&1 || return 1
+    CUDA_VISIBLE_DEVICES=$gpu nice -n 10 $U flatten $O/orig $O/flat --wraps $w --decim $dc --threads ${FTH:-4} --crop none --gpu 1 --all-components ${FLATALL:-0} > $L.flat.log 2>&1 || return 1
   fi
   nice -n 10 $U tifxyz-scale $O/flat $O/up 1 --wraps $w --flip-rows 1 > /dev/null 2>&1 || return 1
   r3geo_add $w   # (the early residual's watcher takes the wrap now, not after every render)

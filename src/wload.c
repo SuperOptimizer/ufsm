@@ -393,3 +393,16 @@ wl_dict *wl_load(const char *path, const char *sub) {
     if (got == 4 && m[0] == 'P' && m[1] == 'K') return load_pth(path, sub);
     return load_safetensors(path);
 }
+
+wl_dict *wl_new(void) { return calloc(1, sizeof(wl_dict)); }
+int wl_overlay(wl_dict *d, wl_dict *o, const char *pfx) {
+    int rep = 0; char nm[1024];
+    for (int i = 0; i < o->n; i++) {
+        wl_tensor *s = &o->t[i]; snprintf(nm, sizeof nm, "%s%s", pfx ? pfx : "", s->name);
+        wl_tensor *t = nullptr; for (int j = 0; j < d->n; j++) if (!strcmp(d->t[j].name, nm)) { t = &d->t[j]; break; }
+        if (t) { free(t->data); t->ndim = s->ndim; t->numel = s->numel; memcpy(t->shape, s->shape, sizeof t->shape); t->data = s->data; rep++; }
+        else if (dict_push(d, nm, s->ndim, s->shape, s->data)) return -1;
+        s->data = nullptr;
+    }
+    return rep;
+}

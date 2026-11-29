@@ -2919,6 +2919,7 @@ const float *unet_forward_x(unet *u, const void *xv, shape5 xs, int train, int x
         if (u->rad && u->cfg.half_res == 2) nn_input_rad_pack(x, xs, u->rad, u->xin);   /* --half-res pack: x is the full-resolution CT channel */
         else if (u->rad && u->cfg.half_res == 3 && u->lat_C) { nn_input_latc(x, xs, u->rad, u->lat_bas, u->lat_gain, u->lat_C, u->lat_run_step > 0.f ? u->lat_run_step : u->lat_step, u->xin);
                                                                         if (u->cfg.cond_ch) nn_cond_mx(u->xin, xs, u->cond_d, u->cfg.cond_ch, u->cond_g[0], u->cond_g[1], u->cond_g[2]);
+                                                                        if (u->cfg.aux_lat) nn_auxlat_mx(x, xs, u->rad, u->rad_aux, u->lat_bas, u->lat_gain, u->lat_C, u->xin);
                                                                         if (u->in_hook) u->in_hook(u->in_hook_ctx, u->xin, xs, x, u->rad, u->lat_gain, u->lat_C); nn_ptick("input pool"); }   /* --lat-basis: the learned cell channels */
         else if (u->rad && u->cfg.half_res == 3) { nn_input_lat(x, xs, u->rad, u->xin); nn_ptick("input pool"); }   /* train --lat 4: the 4^3 cell means, x the full-resolution CT channel */
         else if (u->rad && u->l0rx) { u->l0x_ct = x; for (int k = 0; k < 16; k++) u->l0x_held[k] = -1; }   /* (stage S4: per slab in the stream, l0x_need) */
@@ -5598,6 +5599,7 @@ int unet_save(const unet *u, const char *path, int step, const char *extra) {
       if (any) { fputs(",\"enc_blocks\":[", f); for (int i = 0; i < u->cfg.nlev; i++) fprintf(f, "%s%d", i ? "," : "", u->cfg.enc_blocks[i]); fputc(']', f); } }
     if (u->cfg.half_res) fprintf(f, ",\"half_res\":%d", u->cfg.half_res);
     if (u->cfg.cond_ch) fprintf(f, ",\"cond_ch\":%d", u->cfg.cond_ch);   /* (only when on: older readers see the old header) */
+    if (u->cfg.aux_lat) fprintf(f, ",\"aux_lat\":%d", u->cfg.aux_lat);
     if (u->cfg.lat_guide) fprintf(f, ",\"lat_guide\":%d", u->cfg.lat_guide);
     if (u->cfg.lat_nsub) { fputs(",\"lat_sub\":[", f); for (int k = 0; k < u->cfg.lat_nsub; k++) fprintf(f, "%s%d", k ? "," : "", u->cfg.lat_sub[k]); fputc(']', f); }   /* (only when set: older readers see the old header) */
     if (u->lat_C) {   /* the cell transform: rows of 64 weights, the gains, the step */
@@ -5729,6 +5731,7 @@ static int read_header(FILE *f, unet_cfg *cfg, int *step, size_t *np) {
     cfg->emb_ch = (p = strstr(line, "\"emb_ch\":")) ? atoi(p + 9) : 0;
     cfg->film = (p = strstr(line, "\"film\":")) ? atoi(p + 7) : 0;
     cfg->cond_ch = (p = strstr(line, "\"cond_ch\":")) ? atoi(p + 10) : 0;
+    cfg->aux_lat = (p = strstr(line, "\"aux_lat\":")) ? atoi(p + 10) : 0;
     cfg->lat_dec = cfg->lat_dec_raw = cfg->lat_dec_ng = cfg->lat_dec_wq = 0; if ((p = strstr(line, "\"lat_dec\":["))) sscanf(p + 11, "%d,%d,%d,%d", &cfg->lat_dec, &cfg->lat_dec_raw, &cfg->lat_dec_ng, &cfg->lat_dec_wq);
     cfg->fstem = cfg->fstem_out = 0; if ((p = strstr(line, "\"fstem\":["))) { cfg->fstem = atoi(p + 9); const char *q = strchr(p + 9, ','); cfg->fstem_out = q ? atoi(q + 1) : 0; }
     if ((p = strstr(line, "\"attn_blocks\":"))) cfg->attn_blocks = atoi(p + 14);

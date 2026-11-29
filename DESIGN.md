@@ -68,6 +68,374 @@ The (a) labels sit on the GT verso face more precisely than the ATLAS patches si
   direction reversed, the recto face is a negative). Recto / verso weight 0.5 / 0.5.
 - CPU sampler-only: rc 0, 0 DEFAULTED, twins drawn. 2 workers fit the 16 GB dev slice; 4 do not (rv2 alone peaked at 10.2 GB).
 
+## A static ufsm for the microc hostfs image: `cmake --preset hostfs` (2026-11-28, branch hostfs-20261128, mccdecl)
+
+User: a RunPod template with our rootfs from microc, working end to end (podink owns the image and the RunPod side). microc
+39d1452's `make hostfs` now builds natively on the desk (x86-64 Linux). Its rootfs is about 12 MB, and everything in it is
+static and built by mcc: the shell and tools, mcc, our C library, libcurl / zstd / blosc / zlib / libcrypto / jpeg, and the CUDA
+run time. That run time is mcuda's mux: it dlopens the driver's libcuda by its full name, as NVIDIA's container run time mounts
+it, and runs on the CPU when there is no driver.
+
+The new preset:
+- `UFSM_HOSTFS=ROOTFS cmake --preset hostfs` (cmake/hostfs.cmake) builds ufsm with the rootfs's mcc against the rootfs's
+  /usr/linux-x64 and its pkg-config, with -static and -march=x86-64-v3.
+- The result is one 75 MB static binary that runs in the image and on any x86-64 Linux.
+- `hostfs-verify` builds the suite binaries the same way.
+
+What it took (microc side; docs/x64-host-round-20261128.md there):
+- `mcc --hosted` on Linux, mkulibs built with -mno-glibc, a pkg-config that answers CMake.
+- The call-save list of x64.c sorted stably, so the image's mcc rebuilds itself to its own bytes.
+- libc: ftw, posix_spawn, FICLONE, sinpi / cospi declared, and scanf of nan / inf / hex floats. ufsm's own TSV rows carry "nan";
+  test_wraprays and test_atlas read them.
+- mbox: truncate, find -regex, diff -r / -x, du -B.
+
+ufsm side:
+- phase_onfly_open left its context's c1 uninitialised. Under our malloc, test_label_versions crashed with SIGSEGV; glibc's fresh
+  zeroed pages had hidden it. It is now calloc.
+
+| tier (microc 39d1452 rootfs, ufsm master 3c281e7d + this branch) | result |
+|---|---|
+| CPU fast tier, suite-binary tests inside the rootfs (bwrap, the image's sh, no host library) | 140 / 140 PASS |
+| CPU fast tier, python / bash tests (no python in the image) on the host with the same static binaries | 49 PASS, 1 SKIP (test_zarr, as on glibc), test_mgpu_lint FAIL (master's nn_dinovol statics, 8dc45720) |
+| GPU fast tier inside the rootfs on desk card 1 (RTX 5060 Ti), the driver bound in by its full name | 192 / 192 PASS in 9.5 min (MCUDA_VERBOSE: "the GPU run time") |
+| GPU fast tier, python / bash tests on the host, card 1 | 40 / 40 PASS |
+
+`ufsm get URL OUT [--bearer TOKEN]` (src/get.c, 11-28) downloads where there is no curl, e.g. fetchsegs-type kits in the image:
+- it reads one object over store.c's HTTP path in 64 MB ranges into OUT.part, then renames it to OUT;
+- it does not use the UFSM_HTTP_CACHE chunk cache;
+- tests/test_get.sh covers a 70 MB object (2 ranges, byte-identical), a missing object (status 1, no file left), a local copy and a
+  usage error;
+- HTTPS from inside the image works (dl.ash2txt meta.json, through the image's bearssl and CA list).
+
+Two things in the image's environment matter for runs:
+- The suite exports UFSM_PRED_NO_AXIS=1 and UFSM_STARTUP_TIMES=0. A runner inside the image has to set them too.
+- The JIT cache is $HOME/.cache/mcudahw, so pods should give it a persistent HOME.
+
+## mcc pin 14f8d76 -> cde3b96: microc main fixes, A/B even, mcc built by mcc writes cc-built mcc's output (2026-11-28, branch mccpin-20261128, mccdecl)
+
+microc main moved 83 commits (cba6278) and five fix rounds went in on top (microc docs/x64-host-round-20261128.md):
+- x64 sel_vec: 64-bit-lane EQ / NE read past a 3-entry opcode table. A cc-built mcc picked paddb (right but always scalar); an
+  mcc-built one picked pcmpgtb, so search loops over longs / pointers skipped matches (tests/c/vsrch64: 1286 of 16340 wrong).
+  Kill switch: MCC_NOV64EQ.
+- C leaves argument order open, and calls with two IR-making or register-naming arguments depended on it: opt_vec, parse, ir,
+  ptx.c's reg() inside P(), x64 / arm64 reg_of(). These now evaluate in the cc-built order. Result:
+  - mcc-built mcc writes the same output as cc-built mcc for all 178 ufsm .cu PTX texts (174 differed before) and 529 host objects
+    (171 differed);
+  - cc-built output is unchanged (ufsm's PTX and host code are byte-identical to 14f8d76's successor 28c9e0f).
+- x64 cs_list was sorted by qsort on the instruction alone, so the order of equal keys was up to the C library's qsort. It is now
+  a stable sort, and the hostfs image's mcc rebuilds itself to its own bytes.
+- `make hostfs` builds natively on x86-64 Linux, and the libc gained what the static ufsm needs (ftw, posix_spawn, FICLONE,
+  scanf nan / inf); see the hostfs section.
+
+ufsm suite with the new pin:
+- CPU half: 192 PASS (1 SKIP test_zarr).
+- GPU fast tier (gpuslot at ad470712): 237 PASS.
+- 2-GPU tests: test_predict_gpus2 and test_grad_ar~2gpu pass.
+- At cde3b96 on master e823869e, test_mgpu_lint fails on master's own nn_dinovol.cu:742-790 statics (8dc45720), not on the pin.
+
+A/B on card 0: A = pin 14f8d76, B = 89a297a (whose ufsm output equals cde3b96's), same ufsm source bd458e61, interleaved pairs.
+
+| part | A | B | outputs |
+|---|---|---|---|
+| train replay (w24, P 640), samp/s | 0.3127 / 0.3633 / 0.3627 | 0.3447 / 0.3547 / 0.3647 | losses identical, 19 / 19 windows x 3 |
+| predict try9cool 384^3, Mvox/s (fields) | 13.7 / 13.7 / 13.8 | 13.5 / 13.5 / 14.2 | identical but the provenance json (binary path) |
+| ink-ext reader3, 3 crops, s | 2.92 / 2.87 / 2.93 | 4.56 / 2.98 / 2.88 | identical |
+| count-field 1299-u2m, s | 245 / 244 / 246 | 252 / 243 / 242 | identical |
+| fit, 4 slabs, s | 12.76 / 12.94 / 12.92 | 13.19 / 12.74 / 13.10 | delta.f32 differs: mean 0.01 vox, max 1.3; losses 0.57028 / 0.62741 / 0.60334 / 0.52192 vs 0.57031 / 0.62739 / 0.60334 / 0.52196 |
+
+Why fit's output moved:
+- fit is deterministic: A vs A and B vs B are byte-identical, 16 / 16 files.
+- The move is codegen. From 14f8d76 to 89a297a, all 136 release PTX texts and 661 of 722 host objects change, because the 83
+  upstream commits are microc's sm_120 round: unroll rules, registers in place, if-conversion, edge sinking.
+- In nn_fit.ptx: 28974 -> 29473 lines, fma.rn.ftz.f32 375 -> 686, mul.ftz.f32 696 -> 1045. That is more unrolled code, with
+  more of it contracted under --cuda-fast-math.
+- The fixes themselves (28c9e0f .. cde3b96) change 0 ufsm objects, and neither does unrollamp a27f479.
+- This is an intended optimisation round, and the losses agree within 4e-5, so the pin stays. Under the contraction-pin rule, an
+  unexplained output move would have been pinned back.
+- dinovol's C10 difference compared two source trees, not two pins.
+
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 22.2 Mvox/s (step 2, 13x the venv) (2026-11-28, branch atlasmini-20261128, dinovol)
+
+Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
+@ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
+It is the g256 DINOvol backbone, with its last 4 blocks and final norm fine-tuned, plus a ~2M-parameter 3-D U-Net decoder over three inputs:
+the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmini.c`:
+- **Backbone:** `wl_overlay` (new in wload) puts the released backbone tensors (70: blocks 6-9 and the norm, every one replacing a base tensor) over the base
+  safetensors, and dv_load_dict builds it. Compass RoPE per block is converted as before.
+- **Decoder:** xnet fp16 ops (conv, GN8 + SiLU epilogues, ConvTranspose3d, concat). block0's 65-channel input becomes 72 channels: the CT
+  rides in an 8-channel unfold whose weights are zero. The band head uses xhead (fp32 logits).
+- **Input:** standardise() = (x - mean) / max(std_unbiased, 1) per window, as the backbone's input normalisation.
+- **Tiling:** run_pred.py's 128^3 windows, stride 96, ramp min(1, d/32) per axis. The weight sum is the separable product of the per-axis
+  sums. The accumulator is a 256-plane ring, so the memory per cover stays flat.
+- **Empty windows:** a window with no nonzero CT voxel (outside a masked scan) is not run and counts as p = 0.
+- **Zarr mode:** writes the box's 128-aligned cover as whole 128^3 shards (q 0) into one sparse array per scroll. The CT group's zarr.json is
+  copied beside it: the layout `train --aux-input` / topoloss's mini A/B reads.
+
+| check (card 1, RTX PRO 6000) | result |
+|---|---|
+| one 128^3 C10 window vs PyTorch fp32 (tests/test_atlas_mini.py) | logits max abs diff 0.0147, mean 0.00116 (range -10.7..6.3); prob max abs diff 0.0013; normal abs cos 1.000000 |
+| C10 576^3 crop, atlas-rvscore F2 (best t / t 0.5) | C 0.5885 / 0.5865, venv (bf16) 0.5885 / 0.5865: equal |
+| C10 uint8 vs venv | mean abs diff 0.10, p99.9 2, max 7 |
+| zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
+| speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
+
+**Step 2 (Blackwell, desk card 1 RTX PRO 6000, sm_120a).** Speeds are the median of 3 runs on an idle card, C10 576^3 crop, 216 windows.
+F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 port:
+
+| config | Mvox/s | F2 vs the fp16 port |
+|---|---|---|
+| venv (atlas run_pred.py, bf16 autocast) | 1.7 | the port = venv within 0.0001 on all 7 |
+| topoloss's Python bf16, batch 8 | 4.25 | |
+| fp16 port, blend on the host | 7.8 | 0 |
+| + the blend on the device (CT sliding window, ring accumulator) | 10.4 | 0 (uint8 max abs diff 1 on 251 voxels) |
+| + full-res decoder tail (block0 + refine + band) on MX-fp4 | 13.5 | -0.0013..+0.0017 |
+| + conv-stem full-res blocks on MX-fp4 (UFSM_AM_LP=4) | 14.6 (14.75 after the 11-28 race fix) | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
+| + ViT linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; SwiGLU fused into fc2's quantiser; UFSM_AM_GEMM8) | 16.5 | 139-5 -0.0012, 139-2 +0.0006, HOLD +0.0008, C2 +0.0022, C10 -0.0019, C20 +0.0007, C23 0 |
+| + conv-stem /2 stage on MX-fp4 too (UFSM_AM_STEMS=3; stride-2 blocks: conv1 + pooled skip fp16, conv2 MX) | 17.5 | 139-5 -0.0004, 139-2 +0.0012, HOLD +0.0019, C2 +0.0031, C10 -0.0006, C20 -0.0012, C23 -0.0011 |
+| + up0 and skip0 (1x1 + GN + SiLU) fused into the MX tail's input kernel, fp32 (UFSM_AM_FUSEIN) | 19.4 | the same to 4 decimals (C10 uint8 mean abs diff 0.48 vs unfused) |
+| + the /2 decoder block (block1) on MX-fp4, 56 -> 64 channels (UFSM_AM_MID=1) | 20.5 | 139-5 -0.0006, 139-2 +0.0016, HOLD +0.0020, C2 +0.0036, C10 -0.0015, C20 -0.0013, C23 -0.0001 |
+| + xnet GN finalisation as a block per group (byte-identical) and the /4 decoder block (block2) on MX-fp4, 88 -> 96 (UFSM_AM_MID=3) | 21.4 | 139-5 -0.0010, 139-2 +0.0014, HOLD +0.0018, C2 +0.0036, C10 -0.0013, C20 -0.0021, C23 -0.0010 |
+| + conv-stem /4 stage on MX-fp8 (UFSM_AM_STEMS=7, UFSM_AM_STEMS8=4; **default**) | 22.2 | 139-5 -0.0011, 139-2 +0.0015, HOLD +0.0020, C2 +0.0037, C10 -0.0010, C20 -0.0021, C23 0 |
+| (stems /4 on MX-fp4 instead, UFSM_AM_STEMS=7 alone: 18.1 without the later steps, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
+
+**Step 2 summary** (C10 576^3, desk card 1 RTX PRO 6000, median of 3; F2 range = best-threshold F2 minus the fp16 port's over the 7 boxes;
+the venv matched the port within 0.0001):
+
+| from -> to | Mvox/s | x venv | F2 range |
+|---|---|---|---|
+| venv bf16 (run_pred.py) | 1.7 | 1 | (reference = port) |
+| fp16 C port | 7.8 | 4.6 | 0 |
+| + device blend | 10.4 | 6.1 | 0 |
+| + MX-fp4 full-res tail, stem /1 on MX (race fixed) | 14.75 | 8.7 | -0.0023..+0.0023 |
+| + MXFP8 ViT linears | 16.5 | 9.7 | -0.0019..+0.0022 |
+| + stem /2 on MX, up0 / skip0 fused | 19.4 | 11.4 | -0.0012..+0.0031 |
+| + decoder /2 and /4 blocks on MX, GN finalise | 21.4 | 12.6 | -0.0021..+0.0036 |
+| + stem /4 on MX-fp8 (**final default**) | 22.2 | 13.1 | -0.0021..+0.0037 |
+
+topoloss's Python bf16 batch 8 ran 4.25 on the same card. **Where the rest goes** (nsys, 39.5 ms of kernels per 128^3 window):
+
+| part | ms | share |
+|---|---|---|
+| MX conv kernels (full-res block0 / refine, stem, decoder blocks) | 9.9 | 25 % |
+| MX glue: input build, GN + residual out, LN, head (memory-bound passes over 2M voxels x 32-96 ch) | 8.0 | 20 % |
+| fp16 xnet convs left: stride-2 stem conv1s, /8 stage, bottom / tokens, transposed convs | 6.9 | 18 % |
+| ViT linears: MXFP8 GEMMs 4.3, activation quantisers 1.5, fp32 residual adds 0.6 | 6.6 | 17 % |
+| attention (k_flash48, fp16 accumulation; the fp8 core is no faster) | 5.6 | 14 % |
+| ViT norms, RoPE, rest | 2.4 | 6 % |
+
+Further gains would need a new attention kernel (~58 TFLOP/s now), the MX glue folded into the conv epilogues / prologues (the trainer
+kernels' GN epilogue only gives statistics), or the stride-2 / transposed convs on MX. Each is worth a few percent; none is cheap.
+
+How the MX steps work:
+- **The MX path:** the trainer's level-0 kernels via nn_conv3d_fwd_x on MX storage, with the GN statistics in the epilogue and GN + SiLU
+  in staging. Fused kernels (src/nn_atlasmini.cu) build the 96-channel MX input from the xnet tensors (u, s, CT; channels 65..95
+  zero), apply silu(GN(y) + res) and the band head, and do the stem blocks' channel LayerNorm + residual + ReLU.
+- **MX-fp8** (UFSM_AM_LP=8) is within 0.0003 everywhere but 7 % slower.
+- **MXFP8 GEMMs** (dv_gemm8, src/nn_dinovol.cu): activations quantised per call into cuBLASLt's VEC32_UE8M0 block-scale layout (128-row x
+  4-block tiles), weights once per pointer. bench_fp8lt on the g256 shapes (M 4101): fp16 45-49, MXFP8 74-146 TFLOP/s. sm_120 has no
+  MXFP8 kernel with fp32 output (heuristic status 15), so proj / fc2 write an fp16 product that is added into the fp32 residual stream.
+  The trainer's lp_mx_gemm_ex (64 x 64 tiles, fp32 operands) reaches only 22-38 TFLOP/s on these shapes (bench_mxgemm).
+  **Trainer pointer:** every plain GEMM of the trainer's MX linear path goes through at_gemm / at_gemm_ex (src/nn_attn.cu) into
+  lp_mx_gemm_ex when UFSM_LINEAR_MX is 4 / 8: the transformer blocks' qkv / oa / vl / o / w1 / w2 forward GEMMs and their weight / input
+  gradient GEMMs (nn_attn.cu, 22 sites), nn_dinor.cu (18), nn_vwt.cu (6), surfeval.c (6) and the U-Net view embedding (unet.c, 2). These
+  are the candidates for the cuBLASLt VEC32_UE8M0 kernels (2-4x here). Caveats: fp32 output is unsupported on sm_120 (fp16 D + an add),
+  and the operands must first be packed into cuBLASLt's 128 x 4 scale-tile layout, which costs a pass that lp_mx_gemm_ex fuses.
+- **Fused tail input** (k_am_in_mx2): per voxel, up0's 2x2x2 transposed conv (56 -> 32) from the /2 output and the 1x1 skip0 from the
+  stem skip, in fp32, written straight as the 96-channel MX rows. A first stats pass gives skip0's GN sums. One block = 4 x-row segments
+  of one z / y parity, so only 2 octants' weights sit in shared memory; each lane does 4 voxels. It replaces the xnet tconv + shuffle +
+  1x1 conv + 3 GN passes at full resolution: 4.9 ms -> 2.2 ms per window.
+- **/2 block on MX:** GroupNorm(8) over 56 channels is 8 groups of 7, so each group gets one zero channel (c = 8 g + j, j < 7 real),
+  giving 64 / 128-wide MX tensors whose 8 epilogue GN groups are the real groups plus a zero. am_gnfix rescales the statistics to the
+  7 real channels: m7 = 8/7 m8, E7[x^2] = 8/7 E8[x^2].
+- **No gain (11-28 evening):** split-K attention (2 / 3 key splits + a join: same speed), RoPE + qknorm in one pass (byte-identical,
+  noise-level), the refine residual as fp16 planes (< 1 %).
+- **Attention:** the MX-fp8 core (at_fa8_fwd, k_a8_fwd 5.64 ms per window) is no faster than k_flash48 (5.53, fp16 accumulation; the
+  one-m-tile variant is slower), so fusing RoPE / qknorm into an fp8 pack can save at most the pack + RoPE + qknorm passes (1.9 ms).
+- **Race (fixed 11-28, ff4601bb):** the stem's nn_zero ran on the nn stream on a fresh xnet-cache block before xnet_sync, so multi-window
+  outputs differed between runs. test_atlas_mini now runs a 27-window crop twice and requires byte-identical output.
+- **One 128^3 window vs fp32 PyTorch:** the MX-fp4 logits are off by mean 0.24 (fp16: 0.0012). The F2 gate is what decides.
+
+Tried, no gain:
+- xnet MX-fp4 convs (UFSM_XNET_MX 5 / 6): slower, 4.4-5.6.
+- F16ACC; other conv tile configs.
+- cuBLASLt autotune over the top 16 heuristics (dv_gemm_tune, UFSM_AM_LTTUNE).
+- Every ViT linear on cuBLAS (UFSM_DV_CUBLAS=2).
+- MX-fp8 attention (dv_set_attn8, UFSM_AM_ATTN8: pack + sync, 14.1 vs 14.6).
+
+Kernel time per window, 56 ms (nsys):
+- ViT ~21 ms: fc1 / proj as xconv GEMMs, flash48 5.5.
+- /2 and /4 decoder and stem convs ~10.
+- xnet GN ~3.5, tconv shuffles 2.
+- MX tail ~9.
+
+## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
+
+Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
+constraints on the global count. `ufsm annot-import DB SCROLL FIELDS OUT` reads them and writes count-field's existing GT-anchor
+records in the fields' box-local native frame. The voxel size comes from each mark's volume name, x um / fields um.
+- `pairs.f32`: ray steps (dW +1), trace steps (dW 0), links (dk). Unsure marks get n 0.5.
+- `pins.f32`, opt-in (`--pins 1 --dir D --w-off O`): the annotator's absolute w. The two r3 rays both start at w 1, at radii
+  4.5 and 3.0 mm, so that w is a start label, not a global turn number.
+- `axisfix.txt`: the hand umbilicus points, for count-field `--axis-fix` (interpolated in z, tapered over 512 native voxels).
+
+`ufsm annot-check PAIRS MODEL [BASE]` gives each record's residual W(b) - W(a) + dir dtheta / 2 pi - dW. Given BASE, it also gives
+the share of a 32-voxel grid that moves by > 0.5 turn, binned by z distance from the marks. Tests: test_annotimport (records,
+frame, weights, pins, umbilicus offset). test_countfield: the band under-count is fixed by 24 imported hand rays (0.000 of
+sector cells off, vs > 0.3 without).
+
+PHerc1667 r3-z33365: 2 rays, 38 steps. Fields: u1 lat, 9.6 um (q2fields is gone). Recipe: the u1 cf-ref plus `--dir -1`, CPU,
+6 threads, 10 min, 6.7 GB per solve. GT check: 5 ray spans whose ends lie on GT segments (codes 4.798, z 16682).
+
+| ref | hand steps met (\|res\| < 0.5) | mean res / step | GT spans met (mean \|res\|) | moved > 0.5 turn, \|dz\| <= 64 / 256 / 1024 / > 4096 |
+|---|---|---|---|---|
+| base | 22/38 | +0.38 | 5/5 (0.11) | - |
+| anchors w 10 | 22/38 | +0.37 | 5/5 (0.17) | 0.0011 / 0.0006 / 0.0003 / 0.0002 |
+| anchors w 100 | 25/38 | +0.34 | 3/5 (0.37) | 0.0064 / 0.0049 / 0.0031 / 0.0014 |
+| w 10 + axis-fix | 22/38 | +0.37 | 5/5 (0.17) | 0.123 / 0.110 / 0.062 / 0.0005 |
+| gated (22 of 38 steps), w 100 | 22/38 | +0.38 | 5/5 (0.06) | 0.0005 / 0.0003 / 0.0001 / 0.0001 |
+
+- **The hand rays undercount.** Over the 5 GT spans the rays mark 27 turns where the GT has 34 (12 vs 9, 5 vs 3, 9 vs 7, 3 vs
+  2; one span has 6 vs 5). The base ref matches the GT on every span to within 0.18 turn. The tiles are level 1 (4.8 um), so
+  packed sheets merge on screen.
+- **Imposing the rays makes the ref worse.** At w 100 the ref meets more of the marks (25/38) but loses 2 of the 5 GT spans.
+  At w 10 the 38 rows barely move the solve.
+- **The axis-fix moves include a gauge change.** The hand umbilicus is 1.65 mm from umbilicus-full-resolution.json at that z.
+  Its "moves" near the marks are largely W re-measured around another axis (W carries -dir theta / 2 pi), not count changes.
+  The GT spans are unchanged.
+- **Far-z moves are solver noise.** The moves beyond 4096 voxels (0.0002-0.0014) come from CG convergence noise of the changed
+  system.
+- **The gate is now annot-import's default** (lead 11-28). `--ref MODEL` is the current ref of FIELDS. A ray step whose ref
+  turns differ from 1 by >= `--gate-thr` (0.5) is held out of pairs.f32 and listed in OUT/review.json (mark, slice, step,
+  ref_turns, hand_turns) for the annotator to show the user. `--no-gate 1` imposes everything; traces and links are never gated.
+  - On r3 the gate holds 16 of the 38 steps: 15 where the ref counts 1.5-2.6 sheets, and one at 0.495.
+  - Gated at w 100: all 5 GT spans, mean error 0.06 vs the base's 0.11; ungated w 100: 3/5 (0.37).
+  - Its limit, from test_countfield's band case: where the ref under-counts by >= 0.5 per step, true marks are held too (48 of
+    171 there). The review list is the way back: the user confirms them, then they go in with `--no-gate 1` or as links.
+- **Which axis the data favours: neither.** With the user's umbilicus (axis-fix) vs the published one: hand steps 22/38 vs
+  22/38, GT spans 5/5 at 0.165 vs 0.166 turn. One slice cannot separate the two axes; no claim about the published axis.
+
+PHerc1299 has no marks yet. The recipe for when they arrive: annot-import against PHerc1299-u2/fields/rsp, then the u2
+count-field line with `--anchor-pairs`, then annot-check against ref-cf. Scripts and data: /vesuvius/ufsm/annotcf/.
+
+## The collapsed core of a flattened scroll: ufsm umbilicus --core, stadium coordinates; PHerc1299 axis check (2026-11-28, branch axisfind2-20261128, axisfind)
+
+Lead 11-28: PHerc1299 u2 used the corpus axis.json (auto_axis.sh was missing from its bin copy), and in xs_z3072 that axis sits where
+the wraps' straight seam edge starts; the fragment's left half has no wraps.
+- (a) The corpus axis is the per-z CT centroid (ufsm umbilicus's own centroid column: 0.07 / 0.17 / 0.76 mm from it).
+  `ufsm umbilicus` (CT L3, uncrush 1.5) sits 5.6 / 7.0 / 7.7 mm (median / p90 / max) from it; with uncrush 0 the distance is 6.9 /
+  10.1 / 11.3 mm. On the slices (/vesuvius/ufsm/axisfind/p1299/xs_z*.jpg: white corpus, magenta vote, yellow core) the vote lands at
+  the lower end of the innermost fitted wraps (blue). Neither is right for a section this flat: 1299 at z 3072 is ~30 mm x 5 mm, and
+  at z 8448 it is L-shaped.
+- (b) The core as a curve. umb_segment fits villa's objective with each point's radial direction taken from its nearest point on a
+  segment (centre, direction, half length; L = 0 is the point model).
+  - Weight floor = the section's half extent: with 0.94 mm the inner wraps' poor normals stretched a round roll's segment to 2.7
+    pitches.
+  - Both ends kept inside the section's 5-95 % oriented box.
+  - Sign-free normals cannot place a long segment ACROSS a flat stack: on 1299 it hugged the outer edge. So umb_midline then moves 9
+    stations along it to the middle of the section's thickness. A flattened roll has as many layers on both sides of its core.
+  - The vertices are LOWESS-fitted along z, vertex by vertex.
+  - On 1299 the midline runs down the middle of the stack beside the innermost fitted wraps and follows the L bend at z 8448. Mean
+    core length 26 mm; its middle vertex is 1.6 / 4.2 / 5.0 mm from the corpus centroid.
+- Format (count-field / globwind): each control point may carry "core": [[y, x] x 9] (level-0), with y / x = its middle vertex
+  (old readers keep a point). vote_y / vote_x and the raw segment "seg" [cy, cx, theta, L] are also written. umb_axis_load /
+  umb_core_poly_at read it.
+- Stadium coordinates: umb_stadium (segment) and umb_stadium_poly (polyline) give d = the distance to the core and s = the position
+  on its ring as a fraction of the perimeter 2 len + 2 pi d. s runs counter-clockwise like theta, so dir keeps its meaning; a zero
+  length core gives exactly r and theta / 2 pi.
+  - Polyline along position: a soft minimum over the edges (tau 0.05 d + 1), because the nearest edge switches inside a bend.
+  - Limit: a sharp bend at d beyond its edge lengths lets the two caps meet (s jumps there).
+- `wrap-xsec --axis R,G,B:AXIS.json [--axis-scale F]` draws an axis point (ring + cross) and its core polyline on the slices.
+- test_umbfind: a stadium spiral (200-voxel core, 28.6 deg) gives centre 0.34 voxels off, length 200.8, direction 0.92 deg. Its
+  midline is <= 0.62 voxels from the true core, and a round roll's segment is 20.5 voxels (< 1 pitch). umb_stadium_poly equals
+  umb_stadium on a straight core and makes one turn per circuit around a 20 deg bend.
+
+Controls, distance from trusted axes in mm (median / p90 / max):
+
+| scroll | point vote | --core middle vertex | centroid |
+|---|---|---|---|
+| PHerc1667 (round, centred) | 1.04 / 2.29 / 3.15 | **0.60** / 1.38 / 6.39 | 0.87 / 2.16 / 4.65 |
+| PHercParis4 | **0.70** / 2.65 / 6.48 | 3.57 / 7.42 / 9.96 (spurious 15 mm core) | 3.75 / 6.65 / 10.61 |
+
+- --core stays opt-in for flattened sections. On a round scroll the mid-thickness midline degrades to a centroid-like point (P4).
+- Next (globwind / count-field): theta -> s and r -> d around the core for 1299. Re-run the 1299 fit with that, or with
+  the core's middle vertex as the point axis, and check whether the wraps fill the left half.
+
+## Reader V4 and ScribblePU Reader-PU vs reader3: no win, reader3 stays the default; 0841 surfaces at 2.403 um since 43a419ee (2026-11-28, inksdk)
+
+**Checkpoints (lead / user request).**
+- Reader V4: hf domenicor046/reader-v4 @56c942fe, MIT, sha256 d3bf96b9... (matches). The README calls it Reader V3's koine_machines
+  network, PU-trained from scratch on 3-px centrelines.
+  - It loads as V3: 508 tensors, 0 key or shape differences.
+  - Its config differs from V3's only in loss and optimiser: BrierNNPU + 0.25 BCE, adamw. Patch 17 x 384, robust_mad p1 / p99, and the
+    same 99 training segments.
+- ScribblePU (hf domenicor046/scribble-pu @5990815f, MIT): reader-pu-deconly-soup50 and reader-pu-bhand, both V3 retunes. They load as
+  reader3 (508 tensors, same shapes) and run as `--model reader3`.
+- `ink-ext --model reader4`: reader3's spec, opt-in. test_ink_ext_inksdk_koine has a V4 case against the torch reference (max |dprob|
+  .005). Weights are in /vesuvius/ufsm/inksdk/weights/ink_9um@reader-v4 and @reader-pu-*.
+
+**Clean sets.** The ctx2d protocol: source segment + ~512 px context, TTA 8 median, lossless CT (pullct rootm). Paired by crop against
+reader3 on the same binary (rv4-r3):
+
+| model | 0841 AUC (8) | vs reader3 (crops up) | 1447 AUC (28) | vs reader3 (crops up) |
+|---|---|---|---|---|
+| reader3 | .8832 | | .8057 | |
+| reader4 | .8619 | -.0213 ± .0110 (1/8) | .8094 | +.0038 ± .0140 (11/28) |
+| pu-deconly-soup50 | .8524 | -.0308 ± .0106 (0/8) | .7970 | -.0087 ± .0055 (10/28) |
+| pu-bhand | .8462 | -.0370 ± .0102 (1/8) | .7813 | -.0243 ± .0079 (8/28) |
+
+- None wins on both clean scrolls, so the unroll default ink stays reader3.
+- Rows: clean/picks2.tsv (tags rv4-*). Drivers: /vesuvius/ufsm/inksdk/r4/{go.sh, table.sh}. The dev-set rows (99 crops) come in a
+  later addendum.
+
+**0841 reader3 maps changed between binaries (930f6f44 → master): explained, by design.**
+- The 1447 maps were byte-identical to the 11-25 reader3-ctx-m8-ll baseline. All 8 0841 maps differed (max |d| 23-43 LSB).
+- The 0841 clean crops are w00_transformed (originally traced on the 4.681 um scan). Their meta has no voxel_size_um.
+- Before 43a419ee (11-26) such a surface was read at a silent 2.399 um. Now ink-ext takes the explicit --ct-um, here 2.403, the scan's
+  voxel size: a 0.17 % scale change.
+- Master with `--surf-um 2.399` reproduces all 8 11-25 maps byte for byte, so 43a419ee is the whole change.
+- The AUC shift is -.0075 ± .0062 over 8 crops (n.s.), mostly one crop: w00_11 at -.049.
+- Not affected:
+  - every 1447 crop and every dev crop, which carry voxel_size_um;
+  - every unroll, whose wraps always carry voxel_size_um (wraps refuses a meta without it) and whose logs show no fallback line.
+
+## Research checks on the 1667 arm-C unroll: SLIM flattening (already ours), the layer-spacing diagnostic -> wrap-spacing QC (2026-11-27, branch physdiag-20261127, unrollperf)
+
+Two CPU validations from /vesuvius/ufsm/research (lead 11-27), on /vesuvius/ufsm/unrollrun/cmp (1667, the comparison unrolls).
+
+**flatten.md #1, SLIM vs our flatten: nothing to compare, ours is SLIM.** src/flatten.h is Rabinovich et al. 2017: symmetric
+Dirichlet energy, local / global steps, a line search capped before the first inversion (locally injective), multilevel on the
+wrap's grid (the grid map is the flip-free start, so no BFF / Tutte init is needed). strip-flatten runs it per chunk and blends the
+chunks. Arm A (arm C stopped at UPTO=strip): 254.7 cm2, aniso (s1 / s2) p50 / p95 / p99 1.062 / 1.153 / 1.240, area ratio p50 0.9995,
+flips 2842 = 0.0123 % of the area, all from the blend (the per-chunk SLIM has 0 flips: "Unroll audit fixes #7b, #13-#17", 2026-11-14); the per-wrap whole-mesh
+SLIM inks worse than the chunked strip (reader3 0.8633 vs 0.8666 at 20 um, same section). Left open from the note: #3 a fibre-
+alignment term, #4 cuts at tears.
+
+**physics.md #2, layer spacing along the wraps: the small gap predicts the GT errors, the jump prior does not add much.** wrap-check of
+arm C's joined fit with the GT codes (64 z x 360 rays: 869531 intervals, 191359 with GT at both ends, 3848 = 2.0 % wrong: 3254 span 2+
+GT sheets, 594 share one), then the new `ufsm wrap-spacing` (src/wrapspacing.c): per interval |ln| of its normal gap against the same
+wrap pair on +-3 neighbouring rays (st), on the adjacent z levels (sz), the pairs k +- 1 on the same ray (sr), the CT peak spacing (sct).
+
+| score | interval AUC | patch AUC (k x 10 deg x 4 z) |
+|---|---|---|
+| st, along-sheet jump, same z | 0.677 | 0.797 |
+| sz, adjacent z | 0.565 | 0.598 |
+| sr, radial (k +- 1) | 0.349 | 0.220 |
+| sct, gap / CT spacing | 0.410 | 0.388 |
+| wrap-check's CT flag npk != 1 | 0.484 | 0.486 |
+| -gap (small fitted gap) | **0.891** | **0.905** |
+
+- st is stable over --win 1..6 (patch 0.76-0.80) and patch sizes (0.78-0.83), but among gaps < 150 um its AUC is 0.585: it mostly
+  restates the small gap. Wrong intervals have a mean gap of 123 um (2+ GT sheets) / 93 um (one sheet), right ones 233 um: the errors
+  sit in the packed regions, where neighbouring layers are compressed alike (hence sr < 0.5: no radial contrast).
+- Wrong share by gap decile: 0.12 below 120 um, 0.04 at 120-147, 0.02 at 147-171, under 0.001 above 268 um.
+- Thickness along the wrap is not measured here (no thickness in the intervals); the CT peak spacing (sct) does not predict.
+
+QC output: `wrap-spacing` flags intervals with gap < --gap-min um (150; optional --thr for the jump). On arm C it flags 0.27 of all
+intervals, recall 0.83 at precision 0.079 (4x the 0.020 base rate); 120 um: 0.15 flagged, recall 0.59, precision 0.12; 180 um: 0.40,
+0.93, 0.056. unroll.sh check now writes qa/intervals.tsv (wrap-check --intervals) and qa/spacing.tsv (SPACEMIN, default 150) and logs
+the flagged share; QC only, never a gate (a coarse packed-region map, not a per-error detector). test_wrap_spacing (synthetic rings:
+the packed run flagged exactly, the jump's st = ln(400 / 220), sr of the packed run = ln(2.2)). Files: /vesuvius/ufsm/unrollperf/phys.
+
 ## microc MCC_MVPHI (moves-before-branch gate): opt-in, no SASS gain, not timed (2026-11-28, microc 9cd6a55, mccdecl)
 
 microc main 9cd6a55 has `MCC_MVPHI=N` (default 0 = off): a many-way join keeps its early moves unless it has ≥ N used phis. Off: all
@@ -743,6 +1111,77 @@ Gate (card 1, the 2000-step snapshot, 1667 level 0, a 1024^3 box at the C10 corn
 Time, 1024 x 2048^2 box, window seconds: master 640 18 s; branch 640 17, 1152 20, 1280 26. The box is small: at 1152 / 1280 the 4 windows
 mostly compute halo.
 
+### Training memory for w24 at P > 640 (planner numbers, UFSM_MEM_DRY=1 / UFSM_MEM_REPORT=2)
+
+w24's args (init try9, unwrap2 + rv + ink + fib heads, lat 4, lat_guide 64, fstem 16), mode 4 (MX gradients, chunked, lean 2, a1 offloaded).
+Free for the plan: 7.83 GB, after buffers allocated outside it: gpudec 1.57, onfly slot 3.10 (--onfly-mb 3072), mesh stamp 0.81, ink-mil 0.33.
+
+| P | network | task (head slabs, aug staging, lat batch, label slabs, margins) | ws + fixed | plan GB |
+|---|---|---|---|---|
+| 640 | 2.47 | 4.56 | 0.70 | 7.74 |
+| 768 | 4.25 | 6.41 | 0.82 | 11.49 |
+| 896 | 6.73 | 8.78 | 1.00 | 16.51 |
+| 1024 | 10.02 | 11.78 | 1.24 | 23.05 |
+
+At P 1024, four level-0 tensors (256 ch MX-fp4 = 136 B/cell: enc a2, enc a1/down, dec a2, gout) make 9.1 of the network's 10.0 GB.
+
+| lever | free / plan at P 768 | changes results? |
+|---|---|---|
+| --ct-gpu-decode 0 (only ~2 % of w24's requests decoded on the GPU) | free 7.83 -> 9.41 | no (same bytes, CPU decode) |
+| + --onfly-mb 1536 | free 10.82 | no (the slot is a cache) |
+| + head slab z 16 (UFSM_HEAD_SLAB_Z) | plan 11.49 -> 10.19: fits; P 896 14.74: does not | no (per-slab sums in the same order; step cost: q7 below) |
+
+Ideas weighed (estimates from the planner's terms):
+- (#4) the lat batch's full-resolution fp16 input rebuilt per head slab from a kept uint8 post-scan copy (aug_write_k over the slab's voxels):
+  1 B/vox instead of 2 = 1.07 GB at P 1024, 0.72 at 896, 0.45 at 768. The gpu-aug staging buffer cannot be that copy: the label warp, ink
+  bits and label stream reuse it after the CT write.
+- (#5) the input inside a level-0 network buffer: dropped. Only l3b (three level-0 buffers) leaves one free, and l3b exists only for
+  8/16-wide level 0 and excludes head_ext with half_res.
+- One card at P 1024 is out of reach (~8.7 GB short of 12.6 even with all of the above); P 896 needs hs_z 8 + #4. P 1024 is the 2-GPU split's.
+
+Head slab z 8 (UFSM_HEAD_SLAB_Z=8, gpudec off, onfly 1536, 10.81 GB free): plan 9.54 GB at P 768 (fits), 13.85 at 896, 19.57 at 1024
+(z 32: 11.49 / 16.51 / 23.05). The 2-GPU split at P 1024: 12.04 GB per card at z 8 (15.52 at z 32) against ~10.3 free on a real card
+(the planner's --gpus 0,0 run on one card printed 7.68 "free per GPU": both ranks on one card). Slabs --Pz 128: 13.47 GB at P 1152,
+16.58 at 1280, 24.45 at 1536 (the task term).
+
+#4 built as UFSM_LAT_XSLAB=1 (opt-in): the full-resolution CT channel lives in the level-0 gradient buffer (lean 2 with the split upload:
+the input goes up after the backward, upload_tail, and is read only by the skip tiles and the input conversion); nn_aug_ct also copies the
+scanned source bytes, record and z-score aside (nn_aug_keep, 1 B/vox), and every head slab writes its planes plus a one-plane halo again
+(nn_aug_rewrite: aug_write_k over the slab's voxels) for the fine stem / guide kernels. Validation's host-built windows read the whole channel
+(no backward overwrites it); a host-built training window stops the run. test_lat_xslab (P 128, level 0 256 wide, scanner + geometry aug, fstem,
+rv / ink / fibre heads, 8-plane slabs, --det): 7 steps + 21 validation lines equal to the run without it; UFSM_LAT_XSLAB=check: 0 of 140 M
+rewritten slab bytes differ from the uploaded channel. Plan: -1.07 GB at P 1024, -0.70 at 896, -0.45 at 768.
+
+Card-0 timing (11-27/28, w24 args, init try9, seed 3, 200 steps; smi peak includes the planner's spare, which greedy users fill):
+
+| arm | Mvox/s (last log) | device peak |
+|---|---|---|
+| P 640, head slab z 32 (as run: gpudec, 3 GB slot) | 64.5 | 14.92 GB |
+| P 640, z 16 | 66.0 | 14.59 GB |
+| P 640, z 8 | 61.9 | 14.26 GB |
+| P 768 recipe (gpudec off, 1.5 GB slot, z 8) | 75.2 | 13.45 GB (plan 9.54) |
+| same + UFSM_LAT_XSLAB=1 | 73.8 | 13.74 GB (plan 9.06) |
+
+All arms waited 17-28 % on the sampler: z 8 costs <= ~4 %, inside the noise. Replay of w24's windows (last.ckpt, --det 1, lr 0,
+20 steps, P 640) at z 32 vs z 8: 19 of 19 windows with identical logged losses on every head. The first P 768 run died at a 64 GB
+host memcap (memcg OOM at 66 GB: 38 anon + 28 shmem), not on the GPU; rerun at 96 GB. XSLAB's 0.48 GB plan saving went to the
+planner's spare (more device-kept label planes / workspace), so the smi peak rose 0.3 GB.
+
+Open --det leak (not chased; for a later agent): two runs WITHOUT UFSM_LAT_XSLAB, same command (test_lat_xslab's C array: --det 1, lat 4,
+lat-guide 3, fstem 16, rv / ink / fib heads, muon, gpu-aug 3, lean 2 via UFSM_MEM_FREE_GB=0.05, UFSM_HEAD_SLAB_Z=8), UFSM_DET_TRACE=1: the
+step-1 start hashes (x, labels, params) agree; at step 2's start x and labels agree and the params hash differs (8afeb7f4.. vs abcd2cfb..),
+so step 1's update is not deterministic. The logged losses (4 decimals) stayed equal for 7 steps. Which tensor: not localised (the
+trace hashes the whole parameter vector; a per-tensor hash at step 2 is the next step). topoloss saw a last-digit loss wobble on the
+plain head under --det (gpuslot 7695db25). Logs: /vesuvius/ufsm/vramperf/xdet/off.log, off2.log.
+
+2-GPU split (--split z with --lat 4, g_lsplit): scratch2 ran P 1024 at 11.59 GB/card with hs_z 8 and onfly 768; halo +3-6 % compute,
+GPUs ~92 % busy, staged peer copies 14-17 GB/s.
+
+Slab windows (--Pz 128, P 1152-1536), parked: with --lat, Pz must be a multiple of 128; the sampler refuses slabs with --echo-max, gpu-aug
+(CPU fallback, DEFAULTED), geometry augmentation and scanner augmentation, so a slab run is not w24's recipe. The CPU sampler-only check at
+P 1536 was OOM-killed (rc 137) at a 30 GB memcap, and the split's sampler-only check at P 1024 filled the 40 GB dev slice (rc 137, it
+also killed a neighbour's job): host batch slots grow with the window x slots; size sampler-only checks at these P in the train slice.
+
 ## Wrap-count (topology) loss `--topo-lambda` and the phase-near component filter (2026-11-27, branch topoloss-20261127, topoloss)
 
 **Why.** w24 puts confident extra sheets into packed 1667 boxes: at phase-near conf > 0.6, C10 pred → GT is 19.8 um vs 4.8 for try9, with
@@ -783,12 +1222,46 @@ mostly compute halo.
 
 **phase-near `--min-comp N[,N..]`.** The survey's first pick (topo.md #6) is a no-retraining post-filter. This option drops predicted sheet
 components (26-connected) smaller than N voxels before the distances. `--conf` takes a list too, giving one row per pair from one GT read.
-test_phase_near covers it: a spurious blob is counted, then dropped exactly. Numbers on C10 / C12 / C19 / C2: pending (the CPU pair rule
-for the GT exceeded 1 h per box; it reruns on a card).
+test_phase_near covers it: a spurious blob is counted, then dropped exactly.
 
-**A/B** (card-0 slot n2; /vesuvius/ufsm/topoloss/ab): the arms resume w24 snap/4000 → 5000 with w24's command and seed, UFSM_LAT_FUSE=0:
-A control, B `--topo-lambda 1`, C / D densvar's density arms, E hardspot's hard-spot sampling. Scoring: phase-near on C10 / C12 / C19 / C2
-and wb24's wbench ids. Pending.
+The post-filter fails on w24: its extra sheets are large connected surfaces, not fragments. Fields of w24 snap/2000 and try9; pred → GT
+p50 um (predicted sheet voxels), conf 0.3, centre 512^3:
+
+| box | w24 | w24, drop < 10k vox | w24, drop < 50k vox | try9 | try9, drop < 50k |
+|---|---|---|---|---|---|
+| C10 | 21.6 (611k) | 19.6 (549k) | 19.3 (539k) | 7.2 (259k) | 7.2 (255k) |
+| C12 | 28.0 (523k) | 27.5 (512k) | 25.2 (452k) | 12.0 (224k) | 12.0 (223k) |
+| C19 | 5.4 (6k) | - | - (0) | 5.4 (105k) | 2.4 (9k) |
+| C2 | 15.9 (556k) | - | 15.4 (378k) | 12.0 (731k) | 10.7 (522k) |
+
+- On C10 / C12, w24 has ~2.5k components and 99 % are small, yet dropping all under 50k voxels removes only 6-18 % of the sheet voxels.
+- On C19 / C2 the filter removes real sheets too (try9 C19 loses 92 %): it is not usable as a default.
+
+**A/B on w24** (card-0 slot n2, 11-27; /vesuvius/ufsm/topoloss/ab). Each arm resumes w24 snap/4000 → 5000 with w24's command and seed,
+UFSM_LAT_FUSE=0; replay gates rc 0 for densvar's and hardspot's binaries. w24 is undertrained (stopped at 6000), so this reads relative to A
+only. wbench, the 20 clean boxes (wb24: DLV -2), **arm − A**, paired, 10000 bootstrap:
+
+| arm | ids, all 20 | packed 4 | control 16 | ids0, all | p05x, all |
+|---|---|---|---|---|---|
+| B `--topo-lambda 1` | +0.000 [−0.025, +0.026] | +0.012 [−0.015, +0.031] | −0.003 [−0.034, +0.028] | **+0.022 [+0.004, +0.046]** | +0.004 [−0.007, +0.016] |
+| C `--density-nll 1` | **−0.183 [−0.262, −0.112]** | −0.279 | −0.159 | −0.166 | −0.178 |
+| D `--density-min-gap-um 38.4 --density-packed 0` | −0.014 [−0.037, +0.007] | −0.039 [−0.092, +0.013] | −0.008 | −0.010 | +0.002 |
+| E hard-spot sampling | −0.004 [−0.023, +0.012] | −0.013 [−0.040, +0.016] | −0.002 | −0.002 | −0.004 [−0.012, +0.005] |
+
+phase-near (conf 0, all sheets), A → B: pred → GT p50 um, GT → pred p50 um, predicted sheet voxels:
+
+| box | pred → GT | GT → pred | pred sheet voxels |
+|---|---|---|---|
+| C10 | 21.0 → 16.1 | 12.2 → 12.9 | 1.01M → 0.77M (−23 %) |
+| C12 | 38.2 → 33.7 | 19.9 → 19.5 | 0.84M → 0.68M (−19 %) |
+| C19 | 8.7 → 5.4 | 8.0 → 22.6 | 0.38M → 0.13M (−65 %) |
+| C2 | 18.9 → 18.1 | 18.7 → 24.0 | 1.65M → 1.08M (−35 %) |
+
+- B's topo term on its training windows fell from 0.146 (count errors 0.22, dT +0.27 turn) at step 4050 to 0.034 (0.06) at 5000.
+- On holdouts, B removes extra sheets on C10 / C12 (pred → GT −4.5 to −5 um), but it also drops real ones where the field is weak
+  (C19 / C2 GT → pred +5 to +15 um). ids is flat, ids0 is +0.022.
+- C is clearly worse. D and E are within noise, both slightly below A.
+- Next: the same arms on try9 (the 9.6 um production net, lead 11-28; C dropped), below.
 
 ## w24 eval at step 2000, phase-near, and the w11 (1.1 um) prep (2026-11-27, branches phasenear-20261127 / w11prep-20261127, unrollperf)
 
