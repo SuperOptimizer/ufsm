@@ -6,7 +6,7 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
-## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 19.4 Mvox/s (step 2a-c) (2026-11-28, branch atlasmini-20261128, dinovol)
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, fp16 port at venv parity (step 1), MX-fp4 + MXFP8 default at 20.5 Mvox/s (step 2a-d) (2026-11-28, branch atlasmini-20261128, dinovol)
 
 Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
 @ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
@@ -44,7 +44,8 @@ F2 is the best-threshold atlas-rvscore F2 on the 7 GT boxes, against this fp16 p
 | + conv-stem full-res blocks on MX-fp4 (UFSM_AM_LP=4) | 14.6 (14.75 after the 11-28 race fix) | 139-5 -0.0011, 139-2 +0.0005, HOLD +0.0008, C2 +0.0023, C10 -0.0023, C20 +0.0008, C23 +0.0007 |
 | + ViT linears on cuBLASLt MXFP8 (e4m3, ue8m0 per 32 K; SwiGLU fused into fc2's quantiser; UFSM_AM_GEMM8) | 16.5 | 139-5 -0.0012, 139-2 +0.0006, HOLD +0.0008, C2 +0.0022, C10 -0.0019, C20 +0.0007, C23 0 |
 | + conv-stem /2 stage on MX-fp4 too (UFSM_AM_STEMS=3; stride-2 blocks: conv1 + pooled skip fp16, conv2 MX) | 17.5 | 139-5 -0.0004, 139-2 +0.0012, HOLD +0.0019, C2 +0.0031, C10 -0.0006, C20 -0.0012, C23 -0.0011 |
-| + up0 and skip0 (1x1 + GN + SiLU) fused into the MX tail's input kernel, fp32 (UFSM_AM_FUSEIN; **default**) | 19.4 | the same to 4 decimals (C10 uint8 mean abs diff 0.48 vs unfused) |
+| + up0 and skip0 (1x1 + GN + SiLU) fused into the MX tail's input kernel, fp32 (UFSM_AM_FUSEIN) | 19.4 | the same to 4 decimals (C10 uint8 mean abs diff 0.48 vs unfused) |
+| + the /2 decoder block (block1) on MX-fp4, 56 -> 64 channels (UFSM_AM_MID; **default**) | 20.5 | 139-5 -0.0006, 139-2 +0.0016, HOLD +0.0020, C2 +0.0036, C10 -0.0015, C20 -0.0013, C23 -0.0001 |
 | (stems /4 too, UFSM_AM_STEMS=7: 18.1 without fusion, not taken) | | C2 +0.0050 (at the gate), C23 +0.0026 |
 
 How the MX steps work:
@@ -60,6 +61,11 @@ How the MX steps work:
   stem skip, in fp32, written straight as the 96-channel MX rows. A first stats pass gives skip0's GN sums. One block = 4 x-row segments
   of one z / y parity, so only 2 octants' weights sit in shared memory; each lane does 4 voxels. It replaces the xnet tconv + shuffle +
   1x1 conv + 3 GN passes at full resolution: 4.9 ms -> 2.2 ms per window.
+- **/2 block on MX:** GroupNorm(8) over 56 channels is 8 groups of 7, so each group gets one zero channel (c = 8 g + j, j < 7 real),
+  giving 64 / 128-wide MX tensors whose 8 epilogue GN groups are the real groups plus a zero. am_gnfix rescales the statistics to the
+  7 real channels: m7 = 8/7 m8, E7[x^2] = 8/7 E8[x^2].
+- **Attention:** the MX-fp8 core (at_fa8_fwd, k_a8_fwd 5.64 ms per window) is no faster than k_flash48 (5.53, fp16 accumulation; the
+  one-m-tile variant is slower), so fusing RoPE / qknorm into an fp8 pack can save at most the pack + RoPE + qknorm passes (1.9 ms).
 - **Race (fixed 11-28, ff4601bb):** the stem's nn_zero ran on the nn stream on a fresh xnet-cache block before xnet_sync, so multi-window
   outputs differed between runs. test_atlas_mini now runs a 27-window crop twice and requires byte-identical output.
 - **One 128^3 window vs fp32 PyTorch:** the MX-fp4 logits are off by mean 0.24 (fp16: 0.0012). The F2 gate is what decides.

@@ -168,7 +168,7 @@ static am_net *am_load(const char *hf, const char *base_pt) {
                 n->fuw = xdev_floats(t, (size_t)8 * 56 * 32); n->fub = xdev_floats(ub->data, 32); n->fkw = xdev_floats(kw->data, 1024); free(t);
                 fprintf(stderr, "atlas-mini: up0 + skip0 fused into the MX tail input (UFSM_AM_FUSEIN)\n");
             } else n->fusein = 0;
-            { const char *e = getenv("UFSM_AM_MID"); n->mid = e ? atoi(e) : 0; }
+            { const char *e = getenv("UFSM_AM_MID"); n->mid = e ? atoi(e) : 1; }
             const wl_tensor *m1 = need(d, "decoder.block1.first.weight"), *m2 = need(d, "decoder.block1.second.weight"), *mk = need(d, "decoder.block1.skip.weight"),
                             *g1 = need(d, "decoder.block1.norm_first.weight"), *b1 = need(d, "decoder.block1.norm_first.bias");
             if (n->mid && m1 && m2 && mk && g1 && b1 && m1->shape[0] == 56 && m1->shape[1] == 112) {
