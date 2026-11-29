@@ -52,8 +52,8 @@ int main(void) {
     snprintf(t, sizeof t, "{\"kind\": \"ray\", \"scroll\": \"T\", \"slice\": \"s1\", \"volume\": \"%s\", \"z\": 4, \"w\": null, \"pts\": [[1, 1], [2, 2]]}\n", vol);
     snprintf(p, sizeof p, "%s/marks/d-other.json", db); put(p, t);
 
-    char *av[] = {"ufsm", "annot-import", db, "S", fl, out, "--pins", "1", "--dir", "-1", "--w-off", "0.5", nullptr};
-    CHECK(cmd_annot_import(12, av) == 0, "annot-import failed");
+    char *av[] = {"ufsm", "annot-import", db, "S", fl, out, "--pins", "1", "--dir", "-1", "--w-off", "0.5", "--no-gate", "1", nullptr};
+    CHECK(cmd_annot_import(14, av) == 0, "annot-import failed");
     size_t n; snprintf(p, sizeof p, "%s/pairs.f32", out); float *pr = rd(p, &n);
     CHECK(pr && n == 5 * 8, "pairs: %zu floats, want 5 records (2 ray steps, 2 trace steps, 1 link)", n);
     if (pr && n == 40) {
@@ -81,8 +81,10 @@ int main(void) {
     snprintf(p, sizeof p, "%s/annot.json", out); f = fopen(p, "r"); size_t m = f ? fread(t, 1, sizeof t - 1, f) : 0; t[m] = 0; if (f) fclose(f);
     CHECK(strstr(t, "\"offset_vox\": 5.00") && strstr(t, "\"other_scroll\": 1") && strstr(t, "\"dropped_outside\": 1"), "annot.json: %s", t);
     /* --pins without --dir: refused */
-    char *bv[] = {"ufsm", "annot-import", db, "S", fl, out, "--pins", "1", nullptr};
-    CHECK(cmd_annot_import(8, bv) != 0, "--pins 1 without --dir accepted");
+    char *bv[] = {"ufsm", "annot-import", db, "S", fl, out, "--pins", "1", "--no-gate", "1", nullptr};
+    CHECK(cmd_annot_import(10, bv) != 0, "--pins 1 without --dir accepted");
+    char *cv[] = {"ufsm", "annot-import", db, "S", fl, out, nullptr};
+    CHECK(cmd_annot_import(6, cv) != 0, "no --ref and no --no-gate accepted");
     if (!fails) { char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir); if (system(cmd)) {} }
     printf("test_annotimport: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

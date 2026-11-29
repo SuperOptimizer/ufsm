@@ -485,8 +485,25 @@ int main(void) {
                 fprintf(fm, "]}\n"); fclose(fm); nray++;
             }
         }
-        char *ai[] = {"ufsm", "annot-import", db, "S", in3, ad, nullptr};
-        CHECK(cmd_annot_import(6, ai) == 0, "annot-import (band) failed");
+        int nwrong = 0;   /* a ray that skips every other sheet (lower half, where the solve is right): its steps should be held out */
+        {   snprintf(q, sizeof q, "%s/marks/wrong.json", db); FILE *fm = fopen(q, "w");
+            if (fm) { const double th = -1.5; fprintf(fm, "{\"kind\": \"ray\", \"scroll\": \"S\", \"slice\": \"z2\", \"volume\": \"S/volumes/x-2.4um-y.zarr\", \"z\": %.2f, \"w\": null, \"pts\": [", 2.5 * 4);
+                int np = 0; for (int k = 2; k < 12; k += 2) { const double r = p * (k + th / (2 * M_PI)); if (r < 12 * h || r > 42 * h) continue;
+                    fprintf(fm, "%s[%.2f, %.2f]", np++ ? ", " : "", (cx0 + r * cos(th)) * 4, (cy0 + r * sin(th)) * 4); }
+                fprintf(fm, "]}\n"); fclose(fm); nwrong = np - 1; } }
+        char mb[800]; snprintf(mb, sizeof mb, "%s/annot_base_model", dir); snprintf(o, sizeof o, "%s/out_annot_base", dir);
+        char *ab[] = {"ufsm", "count-field", in3, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--model", mb, nullptr};
+        CHECK(cmd_count_field(18, ab) == 0, "count-field (band, the ref for the gate) failed");
+        char *ai[] = {"ufsm", "annot-import", db, "S", in3, ad, "--ref", mb, nullptr};
+        CHECK(cmd_annot_import(8, ai) == 0, "annot-import (band) failed");
+        {   char rv[800], t[16384]; snprintf(rv, sizeof rv, "%s/review.json", ad); FILE *fr = fopen(rv, "r"); const size_t m = fr ? fread(t, 1, sizeof t - 1, fr) : 0; t[m] = 0; if (fr) fclose(fr);
+            int held = 0, heldw = 0; for (const char *c = strstr(t, "\"mark\""); c; c = strstr(c + 1, "\"mark\"")) { held++; heldw += !strncmp(c, "\"mark\": \"wrong\"", 15); }
+            printf("annot-import gate: %d ray steps held for review (%d of the %d steps of the sheet-skipping ray)\n", held, heldw, nwrong);
+            /* (the band's own true steps are held too where the ref under-counts them by >= 0.5 per step: the review list's job) */
+            CHECK(nwrong >= 2 && heldw == nwrong, "the gate should hold the skipping ray's %d steps (held %d, %d of them its)", nwrong, held, heldw); }
+        {   /* after the review: the skipping ray deleted, the band rays kept (--no-gate) */
+            snprintf(q, sizeof q, "%s/marks/wrong.json", db); unlink(q);
+            char *ac[] = {"ufsm", "annot-import", db, "S", in3, ad, "--no-gate", "1", nullptr}; CHECK(cmd_annot_import(8, ac) == 0, "annot-import --no-gate (band) failed"); }
         char pf[800], af[800]; snprintf(pf, sizeof pf, "%s/pairs.f32", ad); snprintf(af, sizeof af, "%s/axisfix.txt", ad);
         double err = 1; snprintf(o, sizeof o, "%s/out_annot", dir);
         char *av[] = {"ufsm", "count-field", in3, o, "--R", "0", "--dir", "1", "--pool", "1", "--threads", "4", "--rmin-um", "0", "--cf-gpu", "0", "--anchor-pairs", pf, "--anchor-w", "10",
