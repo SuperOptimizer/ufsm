@@ -332,10 +332,11 @@ static int attn8(const void *qkv, void *out, int N, int H) {
     if (need > pkn) { if (pk) xfree_dev(pk); pk = xmalloc_dev(need); pkn = need; }
     if (onb > on) { if (o32) { xfree_dev(o32); xfree_dev(lse); } o32 = (float *)xmalloc_dev(onb); lse = (float *)xmalloc_dev((size_t)H * Tp * 4 * 2); on = onb; }
     k_qkv_pack<<<nb_of(3LL * H * Tp * 48, 256), 256, 0, ST>>>((const __half *)qkv, (__half *)pk, N, H, Tp);
-    cudaStreamSynchronize(ST);
+    static cudaEvent_t ea, eb; if (!ea) { cudaEventCreateWithFlags(&ea, cudaEventDisableTiming); cudaEventCreateWithFlags(&eb, cudaEventDisableTiming); }
+    cudaEventRecord(ea, ST); cudaStreamWaitEvent((cudaStream_t)0, ea, 0);   /* at_fa8_fwd runs on the legacy stream: event order, no host waits */
     at_geom g = {0}; g.nseq = 1; g.S = N;
     if (at_fa8_fwd(pk, o32, lse, &g, H, H * 48)) return -1;
-    cudaDeviceSynchronize();
+    cudaEventRecord(eb, (cudaStream_t)0); cudaStreamWaitEvent(ST, eb, 0);
     k_f2h<<<(N * H * 48 + 255) / 256, 256, 0, ST>>>(o32, (__half *)out, N * H * 48);
     return 0;
 }
