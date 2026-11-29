@@ -12,7 +12,7 @@ M=${UFSM_MCC:-$(command -v mcc || true)}
 [ -z "$M" ] && [ -x "$HOME/.local/mcc/mcc" ] && M=$HOME/.local/mcc/mcc   # (install_mcc.sh's place, CMake's default: without it the test skipped on the desk)
 if [ -z "$M" ] || [ ! -x "$M" ]; then echo "SKIP: mcc_compile: no mcc (set UFSM_MCC or MCC_HOME, or put mcc on PATH)"; exit 77; fi
 # (the microc hostfs image: its mcc builds every unit of the hostfs preset already, with that layout's flags; these are the glibc ones)
-if [ -z "${UFSM_MCC_CUDA:-}" ] && [ -f /usr/cuda/include/mcuda_device.h ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
+if [ -z "${UFSM_MCC_CUDA:-}" ] && [ -f /usr/cuda/include/mcuda_device.h ] && [ -f /usr/mcc ] && [ -d /usr/linux-x64 ]; then   # (not "no ld.so": v3 ships one for nvidia-smi)
   echo "SKIP: mcc_compile: the hostfs image (its own build compiles every unit with mcc; this test checks the glibc flags)"; exit 77; fi
 H=${UFSM_MCC_CUDA:-$(dirname "$M")/cudahw}/include
 if [ ! -f "$H/mcuda_device.h" ]; then echo "mcc_compile: no mcudahw headers at $H (microc: sh mkcuda.sh MCC DIR hw; or UFSM_MCC_CUDA)"; exit 1; fi
