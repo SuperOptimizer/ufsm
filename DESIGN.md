@@ -62,6 +62,27 @@ On 3 boxes, the other inputs (ids0 C10 / C12 / C19; try9 0.938 / 0.992 / 0.683, 
   a monotone W moves real sheets, and C19's integers changed on 41 % of the box (recount 0.41).
 - Verdict: no gain over try9 or condnet's fusion. Merged as an opt-in command only (no other path changed); not for the unroll.
   Rows: /vesuvius/ufsm/diffeo/res/, stats inputs st/.
+## Image v2: a static CMake in the hostfs image, both build paths byte-identical (2026-11-29, branch hostfsv2-20261129)
+
+ghcr.io/superoptimizer/ufsm-hostfs:v2 (public, 684 MB; v1 kept; template rf87mmy5a7 now points at v2) = microc f72ff06 hostfs (tar -z)
++ CMake 4.5.0 (/usr/bin/cmake, /usr/share/cmake-4.5 without Help/; Kitware release, sha256-checked, bootstrap with g++ -static, every
+library bundled, curl without TLS / idn2: the image's one program not built by mcc) + ufsm f46ccae4 built in the image + the kernel cache.
+Changes for it: the hostfs preset uses Unix Makefiles (the image has gmake, no ninja; the link order is the generator's: Makefiles put
+the target's own objects (main.c, sysinfo_cli.c, opt_names.c) first, Ninja last, which moves the entry point, so one generator for
+desk and image; hostfs-make.sh follows it); UFSM_HOSTFS defaults to / inside the image (paths /usr/..., as hostfs-make.sh writes them)
+else /vesuvius/ufsm/hostfs/rootfs (the desk's copy, refreshed by the image staging); mcc stands in for the missing C++ compiler;
+test_hostfs_make now runs on the desk (7 s; was 47 s: optnames by cmake -P, not a full build) instead of skipping.
+
+| build of f46ccae4 (GitHub tarball by `ufsm get`, in /workspace/build) | time | sha256 (16) |
+|---|---|---|
+| desk, bwrap in the v2 rootfs: cmake --preset hostfs / hostfs-make.sh, -j 6 | 50 / 50 s | 31826beb11236f49 both |
+| desk, podman v2 image, -j 32 | 35 / 32 s | 31826beb11236f49 both |
+| RTX PRO 4000 pod, -j 11 (cpu.max 10.2), /workspace = MooseFS FUSE | 854 / 78 s | 31826beb11236f49 both |
+
+All identical to the binary in the image. On the pod CMake's generate step (thousands of small files, a temp file + rename each) and
+make's recursive stat calls crawl on the network volume; hostfs-make.sh writes 400 rules into one file. Build on the container disk
+(/root), not /workspace. Pod podcheck 8/8 with the fresh binary; cost $0.207 (1307 s).
+
 ## Building ufsm on a pod without CMake: scripts/toolchain/hostfs-make.sh (2026-11-29, branch podbuild-20261129)
 
 The microc hostfs image (RunPod template rf87mmy5a7) has mcc, its libc, make, ar / ld, sh / awk / sed, but no CMake (C++).
