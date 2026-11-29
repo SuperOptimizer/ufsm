@@ -733,7 +733,8 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
             for (int z = 0; z < P; z++) { int64_t gz = o[0] + z; gz = gz < 0 ? 0 : gz >= nzv ? nzv - 1 : gz; ayh[2 * z] = axz[2 * gz] - (float)o[1]; ayh[2 * z + 1] = axz[2 * gz + 1] - (float)o[2]; }
             nn_h2d(ayd, ayh, (size_t)P * 8); dn_input_axis(x + p3, P, g0, ayd, ars);
         }
-        const void *lg = unet_forward(u, x, xs, 0);
+        const void *lg = unet_forward(u, x, xs, unet_head_ext_on(u));   /* (head slabs: a training forward keeps dec[0]'s output for unet_head_fwd_z, as in
+                                                                             training; EMA weights / past the gn-ema warm-up: no running-statistics update) */
         const int nz = (int)(box[3] - tz < in ? box[3] - tz : in), ny = (int)(box[4] - ty < in ? box[4] - ty : in), nx = (int)(box[5] - tx < in ? box[5] - tx : in);
         if (lg) dn_tile_out(lg, unet_logits_h16(u), P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
         else {   /* a head-slab training build (dino-train --head-slab): the head per z-slab */
@@ -2563,7 +2564,8 @@ static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, fl
         dn_input(ctd, x, P, g0, S->center, S->scale, 1.f, 0.f, 0.f, 0, 0, 0.f, 0, 0.f);
         if (cfg->cin > 1) nn_zero(x + p3, p3 * 4 * (cfg->cin - 1));
         unet_gn_freeze(u, nullptr);
-        unet_forward(u, x, xs, 0);
+        unet_forward(u, x, xs, 1);   /* (a training forward: with head slabs only it leaves dec[0]'s output for unet_head_fwd_z; an inference forward of a
+                                        lean-2 build at P 768 left it clobbered: every head output equal, ERF 0 / 0, pod 11-29) */
         if (gnf) { free(gns); gns = malloc(unet_gn_nstats(u) * sizeof(float)); if (unet_gn_stats_get(u, gns)) { fprintf(stderr, "UFSM_ERF_GNFROZEN: no GroupNorm statistics\n"); exit(2); } }
         dn_erf_block(u, hs, P, CO, rd, 9, B, base, nullptr);
         const int64_t *pb = rd[dir ? 1 : 0]; float *row = malloc(sizeof(float) * B);   /* x += delta on the block (channel 0) */
@@ -2571,7 +2573,7 @@ static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, fl
             nn_sync(); nn_d2h(row, x + q, sizeof(float) * B); for (int k = 0; k < B; k++) row[k] += delta; nn_h2d(x + q, row, sizeof(float) * B); }
         free(row);
         if (gnf) unet_gn_freeze(u, gns);
-        unet_forward(u, x, xs, 0);
+        unet_forward(u, x, xs, 1);
         dn_erf_block(u, hs, P, CO, rd, 9, B, base, r[dir]);
     }
     double cmin = 1e30, cmean = 0; for (int k = 1; k < 9; k++) { cmin = fmin(cmin, r[0][k]); cmean += r[0][k] / 8; }
