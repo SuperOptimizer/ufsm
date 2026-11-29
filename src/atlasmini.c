@@ -20,6 +20,8 @@
    DIR holds base_backbone.safetensors (the base backbone without the "backbone." prefix, or --base PT: the g256 checkpoint) and
    atlas-mini-h.safetensors. */
 #include "dinovol.h"
+#include "nn.h"
+#include "nn_lp.h"
 #include "optcheck.h"
 #include "sysinfo.h"
 #include "wload.h"
@@ -49,6 +51,8 @@ typedef struct {
     ablock bottom, b2, b1, b0, refine;
     xconv up2, up1, up0, nrm1;
     float *band_w; float band_b;
+    int lp;                                                    /* UFSM_AM_LP: 4 / 8 the full-resolution tail on MX-fp4 / MX-fp8 storage, 0 xnet fp16 */
+    float *lw0f, *lw0s, *lw0k, *lwr1, *lwr2, *lzero;           /* its fp32 weights: block0 first [32][96][27] (u 0..31, s 32..63, CT 64), second, skip [32][96], refine */
 } am_net;
 
 static const wl_tensor *need(const wl_dict *d, const char *name) {
@@ -104,6 +108,7 @@ static void am_free(am_net *n) {
         if (bs[i]->has_skip) xconv_free(&bs[i]->skip);
     }
     xconv_free(&n->up2); xconv_free(&n->up1); xconv_free(&n->up0); xconv_free(&n->nrm1); xfree_dev(n->band_w);
+    float *lw[] = {n->lw0f, n->lw0s, n->lw0k, n->lwr1, n->lwr2, n->lzero}; for (int i = 0; i < 6; i++) if (lw[i]) xfree_dev(lw[i]);
     free(n);
 }
 
@@ -137,6 +142,21 @@ static am_net *am_load(const char *hf, const char *base_pt) {
         const wl_tensor *bw = need(d, "decoder.band.weight"), *bb = need(d, "decoder.band.bias");
         if (!bw || !bb || bw->numel != 32) rc = -1; else { n->band_w = xdev_floats(bw->data, 32); n->band_b = bb->data[0]; }
     }
+    { const char *e = getenv("UFSM_AM_LP"); n->lp = e ? atoi(e) : 0; }
+    if (!rc && n->lp) {
+        if (n->lp != 4 && n->lp != 8) { fprintf(stderr, "atlas-mini: UFSM_AM_LP 4 or 8\n"); rc = -1; }
+        const wl_tensor *f = need(d, "decoder.block0.first.weight"), *k = need(d, "decoder.block0.skip.weight"), *s2 = need(d, "decoder.block0.second.weight"),
+                        *r1 = need(d, "decoder.refine.first.weight"), *r2 = need(d, "decoder.refine.second.weight");
+        if (!f || !k || !s2 || !r1 || !r2 || f->shape[1] != 65 || f->shape[0] != 32) rc = -1;
+        else {
+            float *wf = calloc((size_t)32 * 96 * 27, 4), *wk = calloc((size_t)32 * 96, 4), z[32] = {0};
+            for (int o = 0; o < 32; o++) for (int i = 0; i < 65; i++) { memcpy(wf + ((size_t)o * 96 + i) * 27, f->data + ((size_t)o * 65 + i) * 27, 27 * 4); wk[o * 96 + i] = k->data[o * 65 + i]; }
+            n->lw0f = xdev_floats(wf, (size_t)32 * 96 * 27); n->lw0k = xdev_floats(wk, 32 * 96); free(wf); free(wk);
+            n->lw0s = xdev_floats(s2->data, s2->numel); n->lwr1 = xdev_floats(r1->data, r1->numel); n->lwr2 = xdev_floats(r2->data, r2->numel); n->lzero = xdev_floats(z, 32);
+            nn_set_prec(n->lp == 4 ? 3 : 2);
+            fprintf(stderr, "atlas-mini: full-resolution decoder tail on MX-fp%d storage (UFSM_AM_LP)\n", n->lp);
+        }
+    }
     wl_free(d);
     if (rc || xnet_check("atlas-mini load")) { am_free(n); return nullptr; }
     return n;
@@ -159,9 +179,66 @@ static xt skip_xt(const dv_net *bb, int k) {
     int e, c; const void *p = dv_skip(bb, k, &e, &c);
     return (xt){.p = (void *)p, .n = 1, .d = e, .h = e, .w = e, .c = c};
 }
+void am_planar(const void *x_h16, int C, size_t S, float *y, int c0);   /* src/nn_atlasmini.cu */
+void am_gn_res_silu(const float *y, size_t S, int C, int G, const float *g, const float *b, const float *m, const float *r, const float *res, float *out);
+void am_head(const float *a, size_t S, int C, const float *w, float b, float *o);
+void am_zero(void *p, size_t bytes);
+/* block0 + refine + band head at full resolution on the MX conv kernels (the trainer's level-0 fp4 / fp8 kernels, GN statistics in their
+   epilogue, GN + SiLU of the input in their staging). u: up0 output, s: reduce(skip /1), ct: the standardised CT (fp16 NDHWC xnet) */
+static int g_prof = -1; static double g_pt[16];   /* mgpu: single-device. UFSM_AM_PROF=1: synchronised stage times (backbone, decoder /8../2, tail) */
+static void prof_mark(int k) { static double t; if (g_prof <= 0) return; xnet_sync(); nn_sync(); const double u = am_now(); if (k >= 0) g_pt[k] += u - t; t = u; }
+static int am_tail_lp(am_net *n, xt u, xt s, xt ct, float *band_dev) {
+    const int T = u.d, dt = n->lp == 4 ? 4 : 3; const size_t S = (size_t)T * T * T;
+    const shape5 x96 = {1, 96, T, T, T}, x32 = {1, 32, T, T, T};
+    float *xf = xmalloc_dev(S * 96 * 4), *skf = xmalloc_dev(S * 32 * 4), *yf = xmalloc_dev(S * 32 * 4), *a0 = xmalloc_dev(S * 32 * 4), *st = xmalloc_dev(4 * 8 * 4);
+    const size_t b96 = dt == 4 ? lp_mx4_bytes(1, 96, S) : lp_mx8_bytes(1, 96, S), b32 = dt == 4 ? lp_mx4_bytes(1, 32, S) : lp_mx8_bytes(1, 32, S);
+    void *xm = xmalloc_dev(b96), *y1 = xmalloc_dev(b32), *y2 = xmalloc_dev(b32);
+    am_zero(xf, S * 96 * 4); am_planar(u.p, 32, S, xf, 0); am_planar(s.p, 32, S, xf, 32); am_planar(ct.p, 1, S, xf, 64);
+    prof_mark(-1); xnet_sync();
+    const int sdt = n->lp;   /* nn storage codes: 4 MX-fp4, 8 MX-fp8 */
+    nn_set_storage(xm, b96, sdt); nn_set_storage(y1, b32, sdt); nn_set_storage(y2, b32, sdt);
+    if (dt == 4) lp_f32_to_mx4(xf, 1, 96, S, xm); else lp_f32_to_mx8(xf, 1, 96, S, xm);
+    prof_mark(3);
+    float *m1 = st, *r1 = st + 8, *m2 = st + 16, *r2 = st + 24; int rc = 0;
+    const ablock *B = &n->b0, *R = &n->refine;
+    nn_set_layer(0);   /* distinct layer ids: the fp4 kernels' prepared-weight memo keys */
+    rc |= nn_conv3d_fwd_x((float *)xm, nullptr, nullptr, nullptr, 0, 0, x96, n->lw0f, n->lzero, 32, 3, 1, (float *)y1, AM_G, 1e-5f, m1, r1);
+    nn_gn_t g1 = {B->first.g, B->first.b, m1, r1, AM_G};
+    nn_set_layer(1);
+    rc |= nn_conv3d_fwd_x((float *)y1, &g1, nullptr, nullptr, 0, 0, x32, n->lw0s, n->lzero, 32, 3, 1, (float *)y2, AM_G, 1e-5f, m2, r2);
+    nn_set_layer(2);
+    rc |= nn_conv3d_fwd_x((float *)xm, nullptr, nullptr, nullptr, 0, 0, x96, n->lw0k, n->lzero, 32, 1, 1, skf, 0, 0.f, nullptr, nullptr);
+    prof_mark(4);
+    nn_sync();
+    if (dt == 4) lp_mx4_to_f32(y2, 1, 32, S, yf); else lp_mx8_to_f32(y2, 1, 32, S, yf);
+    nn_sync();
+    am_gn_res_silu(yf, S, 32, AM_G, B->second.g, B->second.b, m2, r2, skf, a0);   /* block0 out (fp32, the refine residual) */
+    xnet_sync();
+    if (dt == 4) lp_f32_to_mx4(a0, 1, 32, S, xm); else lp_f32_to_mx8(a0, 1, 32, S, xm);   /* (xm reused: 32 of its 96 channels) */
+    nn_set_storage(xm, b32, sdt);
+    prof_mark(5);
+    nn_set_layer(3);
+    rc |= nn_conv3d_fwd_x((float *)xm, nullptr, nullptr, nullptr, 0, 0, x32, n->lwr1, n->lzero, 32, 3, 1, (float *)y1, AM_G, 1e-5f, m1, r1);
+    nn_gn_t g2 = {R->first.g, R->first.b, m1, r1, AM_G};
+    nn_set_layer(4);
+    rc |= nn_conv3d_fwd_x((float *)y1, &g2, nullptr, nullptr, 0, 0, x32, n->lwr2, n->lzero, 32, 3, 1, (float *)y2, AM_G, 1e-5f, m2, r2);
+    if (dt == 4) lp_mx4_to_f32(y2, 1, 32, S, yf); else lp_mx8_to_f32(y2, 1, 32, S, yf);
+    nn_sync();
+    prof_mark(6);
+    am_gn_res_silu(yf, S, 32, AM_G, R->second.g, R->second.b, m2, r2, a0, skf);
+    am_head(skf, S, 32, n->band_w, n->band_b, band_dev);
+    prof_mark(7);
+    nn_storage_forget(xm); nn_storage_forget(y1); nn_storage_forget(y2);
+    xfree_dev(xf); xfree_dev(skf); xfree_dev(yf); xfree_dev(a0); xfree_dev(st); xfree_dev(xm); xfree_dev(y1); xfree_dev(y2);
+    if (rc) { fprintf(stderr, "atlas-mini: an MX conv was not available\n"); return -1; }
+    return xnet_check("atlas-mini MX tail");
+}
 /* one window: u8 [T][T][T] on the device -> band logits [T^3] fp32 (device) and, with nrm_dev, the unit normals [3][T^3] fp32 (device) */
 static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float sd, float *band_dev, float *nrm_dev) {
+    if (g_prof < 0) g_prof = getenv("UFSM_AM_PROF") ? atoi(getenv("UFSM_AM_PROF")) : 0;
+    prof_mark(-1);
     if (dv_forward_norm(n->bb, u8_dev, T, -1e30f, 1e30f, mean, sd)) return -1;
+    prof_mark(0);
     const int e = T / 8;
     xt tok = {.p = (void *)dv_tokens(n->bb), .n = 1, .d = e, .h = e, .w = e, .c = 480};
     xt a = cgn_fwd(&n->tok, tok, nullptr), x = block_fwd(&n->bottom, a); xt_free(&a);
@@ -169,6 +246,13 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
     for (int l = 0; l < 3; l++) {
         xt u = xconv_fwd(up[l], x, nullptr, XA_NONE); xt_free(&x);
         xt s = cgn_fwd(sk[l], skip_xt(n->bb, 2 - l), nullptr);
+        if (l == 2) prof_mark(1);
+        if (l == 2 && n->lp && !nrm_dev) {   /* the MX tail (the normal head stays on the xnet path) */
+            const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
+            xt ct = xinput_u8(u8_dev, 1, T, T, T, &lo, &hi, &sa, &sb);
+            const int r = am_tail_lp(n, u, s, ct, band_dev); xt_free(&ct); xt_free(&u); xt_free(&s);
+            prof_mark(2); return r;
+        }
         xt c = xconcat(u, s); xt_free(&u); xt_free(&s);
         if (l == 2) {   /* ++ the standardised CT (channel 0 of an 8-channel unfold; the padded weights of channels 65..71 are zero) */
             const float lo = -1e30f, hi = 1e30f, sa = 1.f / sd, sb = -mean / sd;
@@ -179,6 +263,7 @@ static int am_forward(am_net *n, const uint8_t *u8_dev, int T, float mean, float
     }
     xt r = block_fwd(&n->refine, x); xt_free(&x);
     xhead(r, n->band_w, n->band_b, band_dev);
+    prof_mark(2);
     if (nrm_dev) {
         xt h = cgn_fwd(&n->nrm0, r, nullptr), v = xconv_fwd(&n->nrm1, h, nullptr, XA_NONE); xt_free(&h);
         const size_t nv = (size_t)T * T * T; uint16_t *hb = malloc(nv * 16); float *f = malloc(nv * 12);
@@ -308,6 +393,7 @@ int cmd_atlas_mini(int argc, char **argv) {
         return 2;
     }
     if (xnet_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
+    if (getenv("UFSM_AM_LP") && nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
     double t0 = am_now();
     am_net *n = am_load(hf, opt(argc, argv, "--base", nullptr)); if (!n) return 1;
     fprintf(stderr, "atlas-mini: model loaded in %.1f s\n", am_now() - t0);
@@ -319,7 +405,8 @@ int cmd_atlas_mini(int argc, char **argv) {
         fclose(f); mkdir(od, 0755);
         float mean, sd; int any; win_stats(u, nv, &mean, &sd, &any);
         uint8_t *ud = xmalloc_dev(nv); float *bd = xmalloc_dev(nv * 4), *nd = xmalloc_dev(nv * 12), *h = malloc(nv * 12); xh2d(ud, u, nv);
-        if (!(rc = am_forward(n, ud, AM_W, mean, sd, bd, nd))) {
+        if (n->lp) am_zero(nd, nv * 12);   /* UFSM_AM_LP: the band on the MX tail, no normals */
+        if (!(rc = am_forward(n, ud, AM_W, mean, sd, bd, n->lp ? nullptr : nd))) {
             char p[1200];
             xd2h(h, bd, nv * 4); snprintf(p, sizeof p, "%s/band.f32", od); f = fopen(p, "wb"); rc |= !f || fwrite(h, 4, nv, f) != nv; if (f) fclose(f);
             xd2h(h, nd, nv * 12); snprintf(p, sizeof p, "%s/normal.f32", od); f = fopen(p, "wb"); rc |= !f || fwrite(h, 4, 3 * nv, f) != 3 * nv; if (f) fclose(f);
@@ -346,6 +433,8 @@ int cmd_atlas_mini(int argc, char **argv) {
         if (fclose(c.f)) rc = -1;
         const double dt = am_now() - t0;
         fprintf(stderr, "atlas-mini: %dx%dx%d, %d windows run, %d empty, %.1f s, %.2f Mvox/s\n", Z, Y, X, nrun, nskip, dt, nb / dt / 1e6);
+        if (g_prof > 0) dv_prof_report(nrun);
+        if (g_prof > 0) fprintf(stderr, "atlas-mini: per window ms: backbone %.1f, decoder /8../2 %.1f, full-res tail %.1f (MX: in %.1f, block0 convs %.1f, block0 out %.1f, refine convs %.1f, out + head %.1f)\n", 1e3 * g_pt[0] / nrun, 1e3 * g_pt[1] / nrun, 1e3 * g_pt[2] / nrun, 1e3 * g_pt[3] / nrun, 1e3 * g_pt[4] / nrun, 1e3 * g_pt[5] / nrun, 1e3 * g_pt[6] / nrun, 1e3 * g_pt[7] / nrun);
         free(v); am_free(n); return rc ? 1 : 0;
     }
     const char *root = argv[2], *key = argv[3], *oarr = argv[4], *box = opt(argc, argv, "--box", nullptr);

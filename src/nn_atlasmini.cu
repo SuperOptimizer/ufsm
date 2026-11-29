@@ -45,3 +45,36 @@ extern "C" void am_finish(float *plane, float wz, const float *wy, const float *
 }
 extern "C" void am_zero(void *p, size_t bytes) { cudaMemsetAsync(p, 0, bytes, (cudaStream_t)xnet_stream()); }
 extern "C" void am_d2d(void *dst, const void *src, size_t bytes) { cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)xnet_stream()); }
+
+/* ---- the full-resolution decoder tail on the MX conv kernels (UFSM_AM_LP=4 / 8): fp16 NDHWC xnet tensors <-> fp32 planes ---- */
+#include <cuda_fp16.h>
+__global__ void k_am_planar(const __half *x, int C, size_t S, float *y, int c0) {
+    const size_t total = S * C;   /* output-major: coalesced writes, the strided reads hit L2 (a voxel's C values share sectors) */
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int c = (int)(i / S); const size_t v = i % S;
+        y[(size_t)(c0 + c) * S + v] = __half2float(x[v * C + c]);
+    }
+}
+__global__ void k_am_gn_res_silu(const float *y, size_t S, int C, int G, const float *g, const float *b, const float *m, const float *r, const float *res, float *out) {
+    const size_t total = S * C;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int c = (int)(i / S), q = c / (C / G);
+        const float v = (y[i] - m[q]) * r[q] * g[c] + b[c] + res[i];
+        out[i] = v / (1.f + expf(-v));
+    }
+}
+__global__ void k_am_head(const float *a, size_t S, int C, const float *w, float b, float *o) {
+    for (size_t v = blockIdx.x * (size_t)blockDim.x + threadIdx.x; v < S; v += (size_t)gridDim.x * blockDim.x) {
+        float s = b; for (int c = 0; c < C; c++) s += a[(size_t)c * S + v] * w[c];
+        o[v] = s;
+    }
+}
+extern "C" void am_planar(const void *x_h16, int C, size_t S, float *y, int c0) {
+    k_am_planar<<<am_nblk(S * C, 256), 256, 0, (cudaStream_t)xnet_stream()>>>((const __half *)x_h16, C, S, y, c0);
+}
+extern "C" void am_gn_res_silu(const float *y, size_t S, int C, int G, const float *g, const float *b, const float *m, const float *r, const float *res, float *out) {
+    k_am_gn_res_silu<<<am_nblk(S * C, 256), 256, 0, (cudaStream_t)xnet_stream()>>>(y, S, C, G, g, b, m, r, res, out);
+}
+extern "C" void am_head(const float *a, size_t S, int C, const float *w, float b, float *o) {
+    k_am_head<<<am_nblk(S, 256), 256, 0, (cudaStream_t)xnet_stream()>>>(a, S, C, w, b, o);
+}
