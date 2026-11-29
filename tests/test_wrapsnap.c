@@ -24,6 +24,42 @@ static float *rd(const char *dir, const char *ax, int *w, int *h) {   /* a .sfc 
     char p[600]; snprintf(p, sizeof p, "%s/%s.tif", dir, ax);
     return tfx_axis_read(p, w, h, none);
 }
+/* a NZ x NY x NX uint8 array (4 shards of 128^3) from fn(z, r, th) */
+typedef double (*vfn)(double z, double r, double th);
+static int wvol(const char *path, vfn fn) {
+    const int64_t sh[3] = {NZ, NY, NX}; z3w *w = z3w_create(path, sh, 128, 0, 0, nullptr); if (!w) return 1;
+    uint8_t *d = malloc(128 * 128 * 128);
+    for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
+        for (int z = 0; z < 128; z++) for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++) {
+            const double Y = sy * 128 + y - C0, X = sx * 128 + x - C0; double v = fn(z, sqrt(X * X + Y * Y), atan2(Y, X));
+            d[((size_t)z * 128 + y) * 128 + x] = (uint8_t)lround(fmax(0, fmin(255, v)));
+        }
+        if (z3w_write_shard(w, 0, sy, sx, d, 2)) { free(d); return 1; }
+    }
+    free(d); return z3w_close(w) ? 1 : 0;
+}
+/* --target prob (2026-11-28, atlas-mini recto): a true recto ridge at r_k + 1 (strength 180) and a stronger spurious one in the gap at
+   r_k + 6.5 (230: the mini overcount). The fields' phase 2 pi (r - r_k) / 12 puts the spurious ridge at ~0.54 turn (gap), the true one
+   at 0.08 (sheet): the gate drops the spurious one */
+static double sheet_k(double r, double th, double z, double *e) {   /* the nearest sheet's signed offset e = r - r_k (k 0..8) */
+    double best = 1e9; for (int k = 0; k < 9; k++) { const double d = r - sheet_r(k, th, z); if (fabs(d) < fabs(best)) best = d; } *e = best; return best; }
+static double f_prob(double z, double r, double th) {
+    double v = 0; for (int k = 0; k < 9; k++) { const double s = sheet_r(k, th, z), a = r - (s + 1), b = r - (s + 6.5);
+        v += 180 * exp(-a * a / (2 * 1.2 * 1.2)) + 230 * exp(-b * b / (2 * 1.2 * 1.2)); }
+    return v; }
+static double f_pc(double z, double r, double th) { double e; sheet_k(r, th, z, &e); if (e > 6) e -= 12; return 128 + 127 * cos(2 * M_PI * e / 12); }
+static double f_ps(double z, double r, double th) { double e; sheet_k(r, th, z, &e); if (e > 6) e -= 12; return 128 + 127 * sin(2 * M_PI * e / 12); }
+static double mean_dev(const char *root, const char *dir, double off) {   /* mean |r - (r_k + off)| over the snapped wraps (wedge excluded) */
+    double s = 0; long n = 0;
+    for (int k = 1; k <= 6; k++) {
+        int w, h; char d1[400]; snprintf(d1, sizeof d1, "%s/%s/w%03d.sfc", root, dir, k);
+        float *x = rd(d1, "x", &w, &h), *y = rd(d1, "y", &w, &h), *z = rd(d1, "z", &w, &h);
+        if (x && y && z) for (int i = 0; i < w * h; i++) { const double X = x[i] - C0, Y = y[i] - C0, th = atan2(Y, X); if (th > 0.8 && th < 1.6) continue;
+            s += fabs(hypot(X, Y) - (sheet_r(k, th, z[i]) + off)); n++; }
+        free(x); free(y); free(z);
+    }
+    return n ? s / n : 1e9;
+}
 int main(void) {
     char root[256]; snprintf(root, sizeof root, "%s/test_wrapsnap_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     char cmd[1400], p[600]; snprintf(cmd, sizeof cmd, "rm -rf %s && mkdir -p %s/in", root, root); if (system(cmd)) return 1;
@@ -104,6 +140,26 @@ int main(void) {
     CHECK(nmask > 0 && maskmoved == 0, "vertices on masked CT moved");
     CHECK(order == 0, "wrap order not kept");
     CHECK(zmoved == 0 && angmoved == 0, "vertices left their rays (z or angle changed)");
+    {   /* --target prob: gated (default --phase-tol 0.25) lands on the true recto ridge; ungated (0.5) the stronger spurious one wins */
+        char pr[300], fd[300]; snprintf(pr, sizeof pr, "%s/prob/0", root); snprintf(fd, sizeof fd, "%s/f", root);
+        char pcp[320], psp[320]; snprintf(pcp, sizeof pcp, "%s/pc", fd); snprintf(psp, sizeof psp, "%s/ps", fd);
+        CHECK(!wvol(pr, f_prob) && !wvol(pcp, f_pc) && !wvol(psp, f_ps), "prob / fields arrays not written");
+        snprintf(p, sizeof p, "%s/fields.json", fd); FILE *ff = fopen(p, "w");
+        if (ff) { fprintf(ff, "{\"origin\": [0, 0, 0], \"um\": 9.6, \"h\": 1}\n"); fclose(ff); } else CHECK(0, "fields.json");
+        char in[300], ax[300], ct[300], pro[300]; snprintf(in, sizeof in, "%s/in", root); snprintf(ax, sizeof ax, "%s/axis.json", root);
+        snprintf(ct, sizeof ct, "%s/ct", root); snprintf(pro, sizeof pro, "%s/prob", root);
+        for (int t = 0; t < 2; t++) {
+            char out[300]; snprintf(out, sizeof out, "%s/outp%d", root, t);
+            char *av[] = {"ufsm", "wrap-snap", in, out, "--axis", ax, "--axis-um", "9.6", "--ct", ct, "0", "--ct-um", "9.6", "--range", "60",
+                          "--sigma", "120,60,30", "--tau", "40,25,15", "--sfc", "0.01", "--band", "16", "--threads", "2",
+                          "--target", "prob", "--prob", pro, "0", "9.6", "--fields", fd, "--phase-tol", t ? "0.5" : "0.25"};
+            CHECK(!cmd_wrap_snap((int)(sizeof av / sizeof *av), av), "wrap-snap --target prob failed");
+        }
+        const double g1 = mean_dev(root, "outp0", 1), g6 = mean_dev(root, "outp0", 6.5), u1 = mean_dev(root, "outp1", 1), u6 = mean_dev(root, "outp1", 6.5);
+        printf("test_wrapsnap: prob gated: |r - true| %.3f, |r - spurious| %.3f; ungated: %.3f / %.3f\n", g1, g6, u1, u6);
+        CHECK(g1 < 0.5, "prob snap (phase gate) not on the true recto ridge");
+        CHECK(u6 < 0.5, "ungated prob snap should take the stronger spurious ridge (the test's premise)");
+    }
     if (!fails) { snprintf(cmd, sizeof cmd, "rm -rf %s", root); if (system(cmd)) {} }
     printf("test_wrapsnap: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

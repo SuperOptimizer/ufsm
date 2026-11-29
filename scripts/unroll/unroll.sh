@@ -282,7 +282,7 @@ mstart() {
   elif [ -n "${INKCMD:-}" ]; then mset inkcmd "$INKCMD"; mset ink_ck "${LATINK_CK:-the default of INKCMD}"; [ -n "${LATINK_CK:-}" ] && mset ink_ck_sha "$(fsha $LATINK_CK)"
   else mset ink_ck "$(readlink -f $INKCK)"; mset ink_ck_sha "$(fsha $INKCK)"; fi
   mset box "${BOX:-mask}"; mset zr "${ZR:--}"; mset stripargs_env "${STRIPARGS:-}"
-  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX FLATALL SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT FWIN LWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
+  mset env "$(for v in CK FEMA FPX FGRID INKCK INKSEAM INKCMD LATINK_CK R3W R3GATE R3PWGATE FILLX FLATX FLATALL SLABFIT SLABI SLABOV REFX CFROBUST REFCMD RECTOSP TRIM PAPMIN RNETMIN DISTGATE DISTP95 DISTFOLD MINCM2W SNAP SNAPT SNAPPROB FWINLWIN LHALO FSKIP FBLEND ONEPASS OPWIN FCTR FCTK FILLCT LATWROUND INKGATE INKMODE; do [ -n "${!v+x}" ] && printf '%s=%s; ' $v "${!v}"; done)"
 }
 mstage() {
   [ "$DRY" = 1 ] && return 0
@@ -893,7 +893,10 @@ trim() {
 wrapsdir() { if [ "${SNAP:-1}" = 1 ] && { [ "$DRY" = 1 ] || [ -e $O/state/snap.done ]; }; then echo $O/wraps_snap; else echo $O/wraps; fi; }
 snap() {
   if [ "${SNAP:-1}" = 1 ]; then
-    local t=${SNAPT:-mix}
+    local t=${SNAPT:-mix} pa=
+    # SNAPT=mini (2026-11-28): the wraps onto atlas-mini-h's recto ridges, SNAPPROB="ROOT KEY UM" (a uint8 recto probability array in
+    # this scroll's frame; --prob-org via SNAPX), ridges off the fields' sheet phase dropped (wrap-snap --target prob, its overcount guard)
+    if [ "$t" = mini ]; then [ -n "${SNAPPROB:-}" ] || { log "snap: SNAPT=mini needs SNAPPROB=\"ROOT KEY UM\""; return 1; }; t=prob; pa="--prob $SNAPPROB"; fi
     [ "$DRY" = 1 ] || rm -rf $O/wraps_snap
     # (a run whose fields were already cleaned: the CT target)
     [ "$DRY" != 1 ] && [ "$t" != ct ] && [ ! -e $F/pc/zarr.json ] && { log "snap: no field planes in $F (cleaned): --target ct"; t=ct; }
@@ -904,7 +907,7 @@ snap() {
     # there (UFSM_GPU_DECODE, byte-identical to the CPU's; ~45% of wrap-snap's CPU time was the volcomp decode)
     local sg=${SNAPGPU-$(for g in $FITGPUS; do [ "$g" != "$INKGPU" ] && { echo $g; break; }; done)}
     X $O/logs/snap.log env ${sg:+UFSM_GPU_DECODE=1 UFSM_GPU_DECODE_DEV=$sg} $U wrap-snap $O/wraps $O/wraps_snap --target $t --axis $O/axis.json --axis-um $UM --ct $R $K/$LV --ct-um $LUM \
-      --fields $F --threads $TH $sel ${MASKMAX:+--masked-max $MASKMAX} ${SNAPX:-} || return 1
+      --fields $F --threads $TH $sel ${MASKMAX:+--masked-max $MASKMAX} $pa ${SNAPX:-} || return 1
     [ "$DRY" = 1 ] || log "snap: $(grep '^wrap-snap: solve' $O/logs/snap.log | tail -1)"
     # (the masked-CT / no-data alarm in progress.log is geoouter-20261114's wraps --fields line; wrap-snap keeps its WARNING print, MASKMAX
     # passes --masked-max: fail above that share of the wrap vertices on masked CT, off by default)

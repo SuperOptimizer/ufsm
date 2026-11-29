@@ -306,6 +306,7 @@ static int usage(void) {
         "  ufsm surf-near <query-tifxyz> <wraps-dir> [--radius 40] [--out PREFIX] [--matched DIR]   a foreign surface vs our wraps: plane distance, wraps followed\n"
         "  ufsm wrap-w <fit-model-dir> <tifxyz>... [--zr z0,z1]   a fit model's winding W on wrap meshes (level-set check: W = k flat on the model's own wraps)\n"
         "  ufsm model-slice <out.jpg> <model-or-set> --ct ROOT KEY --z Z [--crop y,x,h,w] [--mask FIELDS] [--mark Y,X]   a model's W bands over one CT slice\n"
+        "  ufsm wrap-front <wraps-dir> --box z,y,x,nz,ny,nx --phase ROOT KEY --ct ROOT KEY --axis A   wrap vertices' distance to the GT recto face (median / p90)\n"
         "  ufsm unroll-qa --fields DIR --model SET [--ct ROOT KEY] [--fibres F.fib] [--box ..]... [--out DIR] [--strict]   label-free sheet-identity gates (phase confidence, phase-unwrap witness, wind4, fibres)\n"
         "  ufsm surf-snap <wraps-in> <wraps-out> --volume ROOT KEY --vol-um U   tifxyz vertices onto the nearest papyrus ridge\n"
         "  ufsm wrap-snap <wraps-in> <wraps-out> --axis F --axis-um U0 --ct ROOT KEY --ct-um U   .sfc wraps moved along their rays onto the sheets (smooth, order-kept)\n"
@@ -5007,6 +5008,7 @@ int cmd_wrap_align(int argc, char **argv);   /* src/wrapxsec.c */
 int cmd_wrap_rays(int argc, char **argv);    /* src/wraprays.c */
 int cmd_wrap_w(int argc, char **argv);       /* src/wraprays.c */
 int cmd_model_slice(int argc, char **argv);  /* src/modelslice.c */
+int cmd_wrap_front(int argc, char **argv);   /* src/wrapfront.c */
 int cmd_surf_near(int argc, char **argv);    /* src/surfnear.c */
 int cmd_atlas_import(int argc, char **argv); /* src/atlas.c */
 int cmd_atlas_audit(int argc, char **argv);  /* src/atlas.c */
@@ -5106,6 +5108,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "wrap-rays")) return cmd_wrap_rays(argc, argv);
     if (!strcmp(cmd, "wrap-w")) return cmd_wrap_w(argc, argv);
     if (!strcmp(cmd, "model-slice")) return cmd_model_slice(argc, argv);
+    if (!strcmp(cmd, "wrap-front")) return cmd_wrap_front(argc, argv);
     if (!strcmp(cmd, "surf-near")) return cmd_surf_near(argc, argv);
     if (!strcmp(cmd, "atlas-import")) return cmd_atlas_import(argc, argv);
     if (!strcmp(cmd, "atlas-audit")) return cmd_atlas_audit(argc, argv);
