@@ -2549,6 +2549,8 @@ static void dn_erf_probe(unet *u, const unet_cfg *cfg, dn_data *Dd, void *hs, fl
     const float delta = (float)atof(getenv("UFSM_DN_ERF")); const int gnf = ufsm_env_on("UFSM_ERF_GNFROZEN"), B = getenv("UFSM_DN_ERF_B") ? atoi(getenv("UFSM_DN_ERF_B")) : 16, CO = cfg->cout;
     if (!hs) { fprintf(stderr, "UFSM_DN_ERF: needs --head-slab\n"); exit(2); }
     if (B < 1 || B > P / 4 || P % B) { fprintf(stderr, "UFSM_DN_ERF_B: 1 .. P / 4, dividing P\n"); exit(2); }
+    hs = nn_malloc((size_t)CO * B * P * P * 2);   /* (B planes: the trainer's slab buffer holds --head-slab planes only; B 48 > 16 overran it, pod 11-29) */
+    if (!hs) { fprintf(stderr, "UFSM_DN_ERF: no room for %d head planes\n", B); exit(2); }
     if (ufsm_env_on("UFSM_DN_ERF_EMA")) unet_use_ema(u, 1);
     unet_set_head_cb(u, nullptr, nullptr);
     const dn_src *S = &Dd->src[0]; const int64_t *bx = S->box[0]; int64_t o[3];
