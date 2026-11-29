@@ -6,6 +6,33 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## atlas-mini-h in C / CUDA: `ufsm atlas-mini`, step 1 (fp16 port) at venv parity (2026-11-28, branch atlasmini-20261128, dinovol)
+
+Lead 16:00 (user: "port all of it to C", then "optimize it fully for Blackwell"). The model is atlas-mini-h: github.com/Qualzz/atlas-mini-h
+@ df3666d7, weights HF Qualzz20/atlas-mini-h rev 2d915385, CC BY-NC 4.0, so **research use only** (pins: /vesuvius/ufsm/atlas/mini/PINS.txt).
+It is the g256 DINOvol backbone, with its last 4 blocks and final norm fine-tuned, plus a ~2M-parameter 3-D U-Net decoder over three inputs:
+the tokens, the conv-stem skips /4 /2 /1, and the standardised CT. `src/atlasmini.c`:
+- **Backbone:** `wl_overlay` (new in wload) puts the released backbone tensors (70: blocks 6-9 and the norm, every one replacing a base tensor) over the base
+  safetensors, and dv_load_dict builds it. Compass RoPE per block is converted as before.
+- **Decoder:** xnet fp16 ops (conv, GN8 + SiLU epilogues, ConvTranspose3d, concat). block0's 65-channel input becomes 72 channels: the CT
+  rides in an 8-channel unfold whose weights are zero. The band head uses xhead (fp32 logits).
+- **Input:** standardise() = (x - mean) / max(std_unbiased, 1) per window, as the backbone's input normalisation.
+- **Tiling:** run_pred.py's 128^3 windows, stride 96, ramp min(1, d/32) per axis. The weight sum is the separable product of the per-axis
+  sums. The accumulator is a 256-plane ring, so the memory per cover stays flat.
+- **Empty windows:** a window with no nonzero CT voxel (outside a masked scan) is not run and counts as p = 0.
+- **Zarr mode:** writes the box's 128-aligned cover as whole 128^3 shards (q 0) into one sparse array per scroll. The CT group's zarr.json is
+  copied beside it: the layout `train --aux-input` / topoloss's mini A/B reads.
+
+| check (card 1, RTX PRO 6000) | result |
+|---|---|
+| one 128^3 C10 window vs PyTorch fp32 (tests/test_atlas_mini.py) | logits max abs diff 0.0147, mean 0.00116 (range -10.7..6.3); prob max abs diff 0.0013; normal abs cos 1.000000 |
+| C10 576^3 crop, atlas-rvscore F2 (best t / t 0.5) | C 0.5885 / 0.5865, venv (bf16) 0.5885 / 0.5865: equal |
+| C10 uint8 vs venv | mean abs diff 0.10, p99.9 2, max 7 |
+| zarr mode (C10 box from v2/ct) vs the raw mode on the crop | byte-identical over the cover |
+| speed, 576^3 crop | 216 windows in 24.5 s = 7.8 Mvox/s (C2: 35 empty windows skipped, 9.9 Mvox/s) |
+
+Next (step 2): MX-fp8 / fp4 ViT linears and attention, MX decoder convs, batched windows, CUDA graphs. Gate: F2 within 0.005 of this
+fp16 port on the 7 GT boxes; Mvox/s for the venv, this port and the final; nsys.
 ## Hand winding marks as count-field constraints: annot-import / annot-check / --axis-fix; the first 1667 rays skip sheets (2026-11-28, levelsolve)
 
 Plan item 4 of the warped-scroll work: the marks from the winding-annotator artifact (db exported to /vesuvius/ufsm/annot/db) become
