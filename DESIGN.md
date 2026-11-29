@@ -6,6 +6,42 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## try9-conditioned 2.4 um net (train --cond-fields): null, stays opt-in / not adopted (2026-11-29, runs 11-27, condnet)
+
+The test: does w24 (native 2.4 um, 1.5 mm field of view) improve when try9's 9.6 um fit fields (the wide-view sheet count) are fed in as a
+second input block (DESIGN 2026-11-27 "try9 + w24 at fit time ... train --cond-fields")?
+
+- **Setup.** Two arms from w24 snap/4000, PHerc1667 only, w24's flags, the same seed, 800 steps each (~55 min on card 0, 5060 Ti):
+  - base: no conditioning;
+  - cond: `--cond-fields 1 --cond-drop 0.5`, try9 fields of the labelled cells + 128 margin (4023 tiles, 320 s, 1.4 GB).
+  Kit: /vesuvius/ufsm/condnet/ft/ (ft.sh, ftrun2.sh). The first base launch was OOM-killed at step ~400 under a 32 GB cap; the w24 recipe
+  needs memcap -t 120G.
+- **Coverage.** CPU sampler-only on the cond arm: conditioning planes on 83 % of the cells and 83 % of the windows (6 batches, dropout 0.5),
+  0 DEFAULTED.
+- **In-sample caveat.** try9 trained on parts of 1667 (J*, C25-C70), so its fields there are more confident than on a new scroll. The
+  scored boxes C2-C24 are clean for both nets.
+- **wbench**, 16 clean 1667 C boxes, DLV -2, cond - base (paired box bootstrap, 95 % CI):
+
+  | metric | cond - base |
+  |---|---|
+  | ids | +0.004 [-0.043, +0.044] |
+  | ids0 | -0.005 [-0.073, +0.042] |
+  | p05x | +0.013 [-0.001, +0.029] |
+  | ids, ref-snap fit (the box's count-field ref, --ref-snap 1) | +0.028 [-0.042, +0.102], 11 of 16 boxes up |
+
+- **phase-near**, pn1's centre 512^3 crops at --fit-h 1. The cond arm places the GT sheets worse on all four crops:
+
+  | crop | pred sheet voxels base / cond | GT -> pred p50 um base / cond | GT -> pred within 4 voxels base / cond |
+  |---|---|---|---|
+  | C19 | 680k / 525k | 5.4 / 6.8 | 0.68 / 0.65 |
+  | C10 | 1042k / 1013k | 12.2 / 15.4 | 0.40 / 0.32 |
+  | C12 | 818k / 932k | 16.8 / 24.1 | 0.29 / 0.18 |
+  | C2 | 2566k / 1685k | 13.8 / 18.7 | 0.35 / 0.25 |
+
+- **Verdict: null.** No wbench gain that clears zero, and worse sheet placement in phase-near. `--cond-fields` stays opt-in (the off
+  path is byte-identical, test_cond_net); not adopted. 0814 / 0139 / Paris4 cond fields were not computed. An 800-step fine-tune may be
+  too short for the zero-initialised block to learn; a longer run would need the lead's go (no long trainers for now).
+
 ## Snapping wraps to the sheet fronts with atlas-mini-h: `wrap-snap --target prob`, unroll SNAPT=mini (opt-in) (2026-11-29, branch minisnap-20261128, unroll)
 
 The user asked (11-28) how to "snap the windings to the fronts of sheets" with atlas-mini-h's recto map, which looks good but
