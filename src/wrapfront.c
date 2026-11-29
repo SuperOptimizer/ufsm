@@ -43,9 +43,9 @@ static uint8_t *wf_load(const char *root, const char *key, const int64_t o[3], c
 }
 
 int cmd_wrap_front(int argc, char **argv) {
-    const int pi = wf_idx(argc, argv, "--phase"), ci = wf_idx(argc, argv, "--ct"), qi = wf_idx(argc, argv, "--codes");
+    const int pi = wf_idx(argc, argv, "--phase"), ci = wf_idx(argc, argv, "--ct");
     const char *bs = wf_opt(argc, argv, "--box", nullptr), *axp = wf_opt(argc, argv, "--axis", nullptr);
-    if (argc < 3 || ((pi < 0 || pi + 2 >= argc) && (qi < 0 || qi + 2 >= argc)) || ci < 0 || ci + 2 >= argc || !bs || !axp) {
+    if (argc < 3 || pi < 0 || pi + 2 >= argc || ci < 0 || ci + 2 >= argc || !bs || !axp) {
         fprintf(stderr, "usage: ufsm wrap-front <wraps-dir> --box z,y,x,nz,ny,nx --phase ROOT KEY [--phase-div S] --ct ROOT KEY --axis A.json [--axis-div D] [--iso 64] [--face-d 2] [--tag T] [--out F.tsv] [--per 1]\n");
         return 2;
     }
@@ -56,34 +56,8 @@ int cmd_wrap_front(int argc, char **argv) {
     axis ax = {0}; if (axis_load(&ax, axp)) { fprintf(stderr, "wrap-front: cannot load the axis %s\n", axp); return 1; }
     const int64_t MG = 16, ro[3] = {b[0] - MG, b[1] - MG, b[2] - MG}, rn[3] = {b[3] + 2 * MG, b[4] + 2 * MG, b[5] + 2 * MG};
     const int64_t po[3] = {ro[0] / S, ro[1] / S, ro[2] / S}, pn[3] = {(ro[0] + rn[0] + S - 1) / S - ro[0] / S + 1, (ro[1] + rn[1] + S - 1) / S - ro[1] / S + 1, (ro[2] + rn[2] + S - 1) / S - ro[2] / S + 1};
-    uint8_t *ct = wf_load(argv[ci + 1], argv[ci + 2], ro, rn), *ph = pi >= 0 ? wf_load(argv[pi + 1], argv[pi + 2], po, pn) : nullptr;
-    if (!ct || (pi >= 0 && !ph)) return 1;
-    if (qi >= 0) {
-        /* --codes ROOT KEY [--codes-up U] --dir D: the GT phase from the winding codes (wraps --winding-mod14: q = round(18 U) mod 252, U = W +
-           dir theta / 2 pi, 255 unknown), for scrolls without a phase raster (PHerc1667: only the atlas boxes have one): W = q / 18 - dir
-           theta / 2 pi, phase = round(252 frac(W)) (the phase raster's coding: sheet centre 0, recto half-turn < 126). Code voxel = box
-           voxel x U (--codes-up, e.g. 2 for 4.8 um codes on a 9.6 um box). With --phase too: the agreement with the raster is printed
-           (a check of the derivation) and the raster is used. */
-        const int up = opt_atoi("--codes-up", wf_opt(argc, argv, "--codes-up", "1")), dir = opt_atoi("--dir", wf_opt(argc, argv, "--dir", "0"));
-        if (up < 1 || (dir != 1 && dir != -1)) { fprintf(stderr, "wrap-front: --codes needs --dir 1|-1 and --codes-up >= 1\n"); return 2; }
-        if (S != 1) { fprintf(stderr, "wrap-front: --codes with --phase-div 1 only\n"); return 2; }
-        const int64_t qo[3] = {ro[0] * up, ro[1] * up, ro[2] * up}, qn[3] = {pn[0] * up, pn[1] * up, pn[2] * up};
-        uint8_t *q = wf_load(argv[qi + 1], argv[qi + 2], qo, qn); if (!q) return 1;
-        uint8_t *cp = malloc((size_t)pn[0] * pn[1] * pn[2]); long agree = 0, both = 0;
-        for (int64_t z = 0; z < pn[0]; z++) {
-            double ay, axx; axis_at(&ax, (ro[0] + z) * adiv, &ay, &axx); ay /= adiv; axx /= adiv;
-            for (int64_t y = 0; y < pn[1]; y++) for (int64_t x = 0; x < pn[2]; x++) {
-                const size_t i = ((size_t)z * pn[1] + y) * pn[2] + x; const int c = q[((size_t)(z * up) * qn[1] + y * up) * qn[2] + x * up];
-                if (c >= 252) { cp[i] = 255; continue; }
-                const double th = atan2(ro[1] + y - ay, ro[2] + x - axx), W = c / 18.0 - dir * th / (2 * M_PI);
-                cp[i] = (uint8_t)(((long)lround(252 * (W - floor(W)))) % 252);
-                if (ph && ph[i] != 255) { both++; const int d = abs((int)cp[i] - ph[i]); agree += (d < 126 ? d : 252 - d) <= 14; }
-            }
-        }
-        free(q);
-        if (ph) { fprintf(stderr, "wrap-front: codes-derived phase vs the --phase raster: %.4f within 1/18 turn (%ld voxels known in both)\n", both ? (double)agree / both : 0, both); free(cp); }
-        else ph = cp;
-    }
+    uint8_t *ct = wf_load(argv[ci + 1], argv[ci + 2], ro, rn), *ph = wf_load(argv[pi + 1], argv[pi + 2], po, pn);
+    if (!ct || !ph) return 1;
     const size_t nv = (size_t)rn[0] * rn[1] * rn[2];
     uint8_t *G = calloc(nv, 1), *K = calloc(nv, 1); float *dg = malloc(nv * sizeof *dg);
     if (!G || !K || !dg) { fprintf(stderr, "wrap-front: out of memory\n"); return 1; }
