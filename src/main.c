@@ -109,6 +109,7 @@ int cmd_ink_ext(int argc, char **argv);   /* src/inkext.c */
 int cmd_ink_ensemble(int argc, char **argv);
 int cmd_wl_dump(int argc, char **argv);
 int cmd_dinovol_embed(int argc, char **argv);   /* src/dinovol.c */
+int cmd_atlas_mini(int argc, char **argv);      /* src/atlasmini.c */
 int cmd_hercuvit(int argc, char **argv);   /* src/hercuvit.c */
 int cmd_surfrecto_predict(int argc, char **argv);   /* src/surfrecto.c */
 int cmd_villawind(int argc, char **argv);   /* src/villawind.c */
@@ -256,6 +257,7 @@ static int usage(void) {
         "  ufsm ink-atlas-check SURF-DIR MESH-DIR --ref WRAP:MAP.tif:DU ..   atlas reader-v3 forward / reverse vs our +N reader3 map where the meshes meet\n"
         "  ufsm ct-resample ROOT KEY OUT --um U0 --to U [--level L] --box z,y,x,nz,ny,nx [--box ..]   a CT level trilinear to U um over boxes (one-level OME group)\n"
         "  ufsm wl-dump <weights> [key]   the tensors of a safetensors / torch zip weight file\n"
+        "  ufsm atlas-mini ROOT KEY OUTARR --hf DIR --box z,y,x,nz,ny,nx   atlas-mini-h recto band probability (CC BY-NC) into a uint8 array\n"
         "  ufsm dinovol-embed ROOT KEY OUT --ckpt PT --box z,y,x,nz,ny,nx   scrollprize dinovol tokens / dense / ink embeddings (zarr v3)\n"
         "  ufsm hercuvit ROOT KEY OUT --ckpt PTH --box z,y,x,nz,ny,nx   HercuViT v0 sheet surface probability + per-window instance ids\n"
         "  ufsm surfrecto-predict CKPT ROOT KEY OUT --box z0,y0,x0,z1,y1,x1   scrollprize/surface_recto_3dunet recto probability (2.4 um CT) -> uint8 zarr\n"
@@ -5207,6 +5209,7 @@ static int ufsm_main(int argc, char **argv) {
     if (!strcmp(cmd, "ink-ensemble")) return cmd_ink_ensemble(argc, argv);
     if (!strcmp(cmd, "wl-dump")) return cmd_wl_dump(argc, argv);
     if (!strcmp(cmd, "dinovol-embed")) return cmd_dinovol_embed(argc, argv);
+    if (!strcmp(cmd, "atlas-mini")) return cmd_atlas_mini(argc, argv);
     if (!strcmp(cmd, "hercuvit")) return cmd_hercuvit(argc, argv);
     if (!strcmp(cmd, "surfrecto-predict")) return cmd_surfrecto_predict(argc, argv);
     if (!strcmp(cmd, "villawind")) return cmd_villawind(argc, argv);
