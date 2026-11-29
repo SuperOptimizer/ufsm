@@ -108,7 +108,17 @@ static inline void ufsm_mem_scan(ufsm_mem_ctx *m) {
     char p[700]; long long v1; snprintf(p, sizeof p, "%s/memory/memory.limit_in_bytes", ufsm_cg_root());   /* cgroup v1 */
     if (ufsm_read_ll2(p, &v1, nullptr) && v1 > 0 && v1 < (1ll << 60) && (!c.lim || (size_t)v1 < c.lim)) {
         c.lim = (size_t)v1; long long u; snprintf(p, sizeof p, "%s/memory/memory.usage_in_bytes", ufsm_cg_root());
-        if (ufsm_read_ll2(p, &u, nullptr) && u < v1 && (size_t)(v1 - u) < c.avail) c.avail = (size_t)(v1 - u);
+        if (ufsm_read_ll2(p, &u, nullptr)) {   /* (usage includes the page cache: reclaimable as in v2, total_* = the subtree) */
+            snprintf(p, sizeof p, "%s/memory/memory.stat", ufsm_cg_root());
+            FILE *f = fopen(p, "r");
+            if (f) { char k[64]; long long v, ia = -1, ac = -1, tia = -1, tac = -1;
+                     while (fscanf(f, "%63s %lld", k, &v) == 2) {
+                         if (!strcmp(k, "inactive_file")) ia = v; else if (!strcmp(k, "active_file")) ac = v;
+                         else if (!strcmp(k, "total_inactive_file")) tia = v; else if (!strcmp(k, "total_active_file")) tac = v; }
+                     fclose(f); if (tia >= 0) ia = tia; if (tac >= 0) ac = tac;
+                     const long long rec = (ia > 0 ? ia : 0) + (ac > 0 ? ac : 0) / 2; u = u > rec ? u - rec : 0; }
+            if (u < v1 && (size_t)(v1 - u) < c.avail) c.avail = (size_t)(v1 - u);
+        }
     }
     if (c.lim && (!m->lim || c.lim < m->lim)) m->lim = c.lim;
     m->avail = c.avail == (size_t)-1 ? 0 : c.avail;

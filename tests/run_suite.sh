@@ -58,7 +58,7 @@ while getopts "t:c:j:T:B:o:g:G:x:W:J:X:K:FIPlh" o; do case $o in
 shift $((OPTIND - 1)); FILTERS=("$@")
 case $TIER in fast|slow|all|smoke) ;; *) echo "run_suite: tier $TIER (fast|slow|all|smoke)" >&2; exit 2;; esac
 
-# CPUs this process may use: UFSM_NCPU, else min(nproc (affinity), every cgroup v2 cpu.max quota on the path to the root)
+# CPUs this process may use: UFSM_NCPU, else min(nproc (affinity), every cgroup v2 cpu.max quota on the path to the root, the v1 cfs quota)
 ncpu() {
   [ -n "${UFSM_NCPU:-}" ] && { echo "$UFSM_NCPU"; return; }
   local n q p d cg; n=$(nproc 2> /dev/null || echo 1)
@@ -67,6 +67,10 @@ ncpu() {
     if [ -r "$d/cpu.max" ] && read -r q p < "$d/cpu.max" && [ "$q" != max ] && [ "${p:-0}" -gt 0 ]; then
       q=$((q / p)); [ $q -lt 1 ] && q=1; [ $q -lt $n ] && n=$q; fi
     [ "$d" = /sys/fs/cgroup ] || [ -z "$d" ] && break; d=${d%/*}; [ -z "$d" ] && d=/sys/fs/cgroup
+  done
+  for d in cpu cpu,cpuacct cpuacct,cpu; do   # (cgroup v1: cfs_quota_us / cfs_period_us, -1 = none)
+    if [ -r "/sys/fs/cgroup/$d/cpu.cfs_quota_us" ] && q=$(cat "/sys/fs/cgroup/$d/cpu.cfs_quota_us") && p=$(cat "/sys/fs/cgroup/$d/cpu.cfs_period_us" 2> /dev/null) &&
+       [ "${q:-0}" -gt 0 ] && [ "${p:-0}" -gt 0 ]; then q=$((q / p)); [ $q -lt 1 ] && q=1; [ $q -lt $n ] && n=$q; fi
   done
   echo "$n"
 }

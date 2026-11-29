@@ -54,6 +54,9 @@ int main(void) {
     put("cg/memory/memory.limit_in_bytes", "4294967296\n"); put("cg/memory/memory.usage_in_bytes", "1073741824\n");
     assert(near(ufsm_cpu_quota(), 3.5)); assert(ufsm_ncpu() == (host < 3 ? host : 3));
     assert(ufsm_mem_limit() == 4294967296ull && ufsm_mem_available() == 3221225472ull);
+    /* 4b. v1 with page cache in the usage (memory.stat): 512 MB inactive + half of 256 MB active file pages count as free */
+    put("cg/memory/memory.stat", "cache 805306368\ntotal_inactive_file 536870912\ntotal_active_file 268435456\n");
+    assert(ufsm_mem_available() == 3221225472ull + 536870912ull + 134217728ull);
     /* 5. quota below one CPU still gives one thread; UFSM_NCPU overrides */
     setup("ufsm_test_sysinfo_tiny");
     put("proc/self/cgroup", "0::/\n"); put("cg/cpu.max", "50000 100000\n");
