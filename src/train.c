@@ -2396,6 +2396,7 @@ static void gc_report(gpu_state *d, int step) {   /* the tasks' cosines at the h
    not convolution reach), then exits. UFSM_ERF_REPEAT=1 forwards the unperturbed window twice instead (the noise floor: 0 if the forward
    is deterministic); UFSM_ERF_GNFROZEN=1 normalises the perturbed forward with the base forward's GroupNorm statistics (the convolution
    reach alone, no window-statistics coupling) */
+static float g_dmask; static int g_dmask_bv = 128;   /* mgpu: config -- --distill-mask / --distill-block (see run_batch) */
 static int g_erf_every, g_erf_step, g_erf_done = -1;   /* mgpu: main -- --erf-every N (config), the main loop's step, the last probed step (the probe runs on the first GPU only); --erf-every N (base model v0, 2026-11-29): the probe every N steps on the first GPU, logged, training goes on */
 static void erf_probe(gpu_state *d, shape5 ls, int P, int ret) {
     const int vox = !g_lat_hs && g_head_slab && d->hs_lg;   /* a voxel net with head slabs (base model v0, 2026-11-29): cells = 4^3 voxel blocks, each read at
@@ -2626,6 +2627,9 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
     else {
         if (train && g_head_slab && (getenv("UFSM_ERF") || (g_erf_every > 0 && d == g_G0 && g_erf_step % g_erf_every == 0 && g_erf_step != g_erf_done)))
             { const shape5 es = {1, xs.c, g_Pz, P, P}; erf_probe(d, es, P, !getenv("UFSM_ERF")); g_erf_done = g_erf_step; }   /* (UFSM_ERF: exits; before ssl_teacher masks the input) */
+        if (train && g_dmask > 0.f) { d->ssl_rs = rmix(d->ssl_rs + 0x9E3779B97F4A7C15ull); nn_ssl_mask(d->x, (int)xbytes(), g_Pz, P, g_dmask_bv, g_dmask, d->ssl_rs); }
+        /* (--distill-mask F --distill-block B, base model v0 2026-11-29: the student's CT with F of its B^3 blocks zeroed, the distill targets the
+            unmasked teacher's, so the masked blocks' features come from distant context; voxel net, every training window) */
         if (d->ssl_win) ssl_teacher(d, xs, P);   /* --ssl on the voxel net (2026-11-23): the teacher on the whole window, the student's CT masked; the
                                                     head slabs run as on a labelled window (the unlabelled window's masks are empty: zero loss) */
         lg = unet_forward_x(d->u, d->x, xs, train, g_xfmt != 0);
@@ -3969,6 +3973,7 @@ int cmd_train(int argc, char **argv) {
     {   /* --distill C: a 1^3 head on decoder level --distill-level (default 3, stride 8) predicts the sources' "emb" feature vectors
            (C channels, e.g. PCA-64 dinovol tokens) under a cosine loss of weight --distill-weight; the targets go through the window's
            symmetry and warp like the labels (src/sample_emb.h); a resumed net keeps its head */
+        g_dmask = (float)opt_atof("--distill-mask", opt(argc, argv, "--distill-mask", "0")); g_dmask_bv = opt_atoi("--distill-block", opt(argc, argv, "--distill-block", "128"));
         g_distill = opt_atoi("--distill", opt(argc, argv, "--distill", "0")); g_distill_lev = opt_atoi("--distill-level", opt(argc, argv, "--distill-level", "3"));
         g_distill_w = (float)opt_atof("--distill-weight", opt(argc, argv, "--distill-weight", "1"));
         g_distill_pap = (float)opt_atof("--distill-papyrus", opt(argc, argv, "--distill-papyrus", "0"));
