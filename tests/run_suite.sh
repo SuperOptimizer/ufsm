@@ -199,8 +199,12 @@ WARMING=0
 if [ "$WARM" -gt 0 ] && [ $NG -gt 0 ] && [ -x "$BDIR/ufsm" ]; then
   wl=(); for n in "${NAMES[@]}"; do isgpu "$n" && [ -s "$KLOGD/$n" ] && wl+=("$KLOGD/$n"); done
   if [ ${#wl[@]} -gt 0 ]; then
-    sort -u "${wl[@]}" > "$OUT/warm.list"
-    n=_jitwarm; TAGS[$n]=gpu; EST[$n]=3600; CMD[$n]="MCUDA_PRECOMPILE=$WARM MCUDA_PRECOMPILE_ONLY=@$OUT/warm.list $(cd "$BDIR" && pwd)/ufsm sysinfo"
+    # (the kernels of tests/jit_expect_fail.txt fail to compile on purpose: left out; the warm-up runs through jit_warm.sh, which names
+    # any other failed kernel and exits 1 on it, 2026-11-29: a slot's _jitwarm FAILed on devmath_undef_k alone, "1 failed", unnamed)
+    sort -u "${wl[@]}" | grep -vxF -f <(sed -E 's/#.*//; s/[[:space:]]+//g; /^$/d' tests/jit_expect_fail.txt) > "$OUT/warm.list"
+  fi
+  if [ ${#wl[@]} -gt 0 ] && [ -s "$OUT/warm.list" ]; then   # (an empty @FILE would not mean "none")
+    n=_jitwarm; TAGS[$n]=gpu; EST[$n]=3600; CMD[$n]="MCUDA_PRECOMPILE_ONLY=@$OUT/warm.list bash $H/scripts/toolchain/jit_warm.sh $(cd "$BDIR" && pwd)/ufsm $WARM"
     NAMES=("$n" "${NAMES[@]}"); QUEUE=("$n" "${QUEUE[@]}"); WARMING=1
     echo "run_suite: -J $WARM: warming $(wc -l < "$OUT/warm.list") kernels of ${#wl[@]} GPU tests first"
   fi

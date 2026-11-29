@@ -1,0 +1,4 @@
+# Kernels whose JIT compile fails on purpose: one mangled name per line, then a '#' comment.
+# jit_warm.sh discounts them from mcudahw's "N failed" count, and run_suite -J leaves them out of its warm-up list. Any other failed
+# kernel is still a failure, and it is named.
+_Z15devmath_undef_kPi   # test_devmath (src/nn_devmath.cu): calls ufsm_test_nothing_defines_this, so its launch must stop the program
