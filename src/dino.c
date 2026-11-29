@@ -705,8 +705,12 @@ static int dn_load_ckpt(unet *u, const char *path) {
 static int dn_embed_dim(const unet_cfg *c) { return c->cout == 48 ? 32 : c->cout; }   /* (48: the 32-d embedding + the recipe's dense heads; otherwise all head channels, e.g. --dim 64 distilled) */
 
 /* the EMA network over a box (CT array coords) -> unit int8 embeddings [nz][ny][nx][D] (host), tiles of P with halo h */
+/* dino-pfeats --trunk 1 / --norm window (base model v0, 2026-11-29): a train.c net's features: dec[0]'s output (the head input, widths[0]
+   channels, unet_head_feat_z) instead of the head's, and each window z-scored over all its voxels as train's draw() (nn_aug.cu aug_norm_k)
+   with the radial channels zero (valid 0: train's ct_only windows) */
+static int g_pf_trunk, g_pf_zwin;   /* mgpu: config (dino-pfeats, one thread) */
 static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h, float center, float scale, int nthreads, int ema, const float *axz, float ars) {
-    const int D = dn_embed_dim(unet_cfg_of(u)), CO = unet_cfg_of(u)->cout, in = P - 2 * h; const size_t p3 = (size_t)P * P * P;
+    const int D = g_pf_trunk ? unet_cfg_of(u)->widths[0] : dn_embed_dim(unet_cfg_of(u)), CO = g_pf_trunk ? D : unet_cfg_of(u)->cout, in = P - 2 * h; const size_t p3 = (size_t)P * P * P;
     int8_t *out = calloc((size_t)box[3] * box[4] * box[5] * D, 1);
     const int cin = unet_cfg_of(u)->cin; float *ayh = malloc((size_t)P * 8), *ayd = nn_malloc((size_t)P * 8);
     uint8_t *cth = malloc(p3), *ctd = nn_malloc(p3); float *x = nn_malloc(p3 * 4 * cin);
@@ -719,7 +723,10 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
         const int64_t o[3] = {box[0] + tz - h, box[1] + ty - h, box[2] + tx - h}, nn[3] = {P, P, P};
         if (z3_read(ct, o, nn, cth, nthreads)) { fprintf(stderr, "dino: embed read: %s\n", z3_error()); return nullptr; }
         nn_h2d(ctd, cth, p3);
+        if (g_pf_zwin) { double sm = 0, sq = 0; for (size_t v = 0; v < p3; v++) { sm += cth[v]; sq += (double)cth[v] * cth[v]; }
+                         const double mu = sm / (double)p3, var = sq / (double)p3 - mu * mu; center = (float)mu; scale = (float)(sqrt(var > 0 ? var : 0) + 1e-3); }
         dn_input(ctd, x, P, g0, center, scale, 1.f, 0.f, 0.f, 0, 0, 0.f, 0, 0.f);
+        if (cin == 4) nn_zero(x + p3, p3 * 4 * 3);   /* (a train.c net: the radial channels, valid 0) */
         if (cin == 5) {   /* (a recipe net with the axis input: train's radial channels from the axis when given, else valid 0) */
             static dr_xf *xid; if (!xid) { xid = nn_malloc(sizeof(dr_xf)); }
             const dr_xf t0 = {{0, 0, 0}, {0, 1, 2}, {0, 0, 0}, P, P, 0}; nn_h2d(xid, &t0, sizeof t0);
@@ -737,14 +744,14 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
         const void *lg = unet_forward(u, x, xs, unet_head_ext_on(u));   /* (head slabs: a training forward keeps dec[0]'s output for unet_head_fwd_z, as in
                                                                              training; EMA weights / past the gn-ema warm-up: no running-statistics update) */
         const int nz = (int)(box[3] - tz < in ? box[3] - tz : in), ny = (int)(box[4] - ty < in ? box[4] - ty : in), nx = (int)(box[5] - tx < in ? box[5] - tx : in);
-        if (lg) dn_tile_out(lg, unet_logits_h16(u), P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
+        if (lg && !g_pf_trunk) dn_tile_out(lg, unet_logits_h16(u), P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
         else {   /* a head-slab training build (dino-train --head-slab): the head per z-slab */
             const int Z = 16; const size_t hw = (size_t)P * P;
             if (!hsl) hsl = nn_malloc((size_t)CO * Z * hw * 2);
             for (int z0 = 0; z0 < P; z0 += Z) {
                 const int z1 = z0 + Z < P ? z0 + Z : P;
                 if (z1 <= h || z0 >= h + nz) continue;
-                if (unet_head_fwd_z(u, z0, z1, hsl)) { fprintf(stderr, "dino: the slab head is not covered\n"); return nullptr; }
+                if (g_pf_trunk ? unet_head_feat_z(u, z0, z1, hsl) : unet_head_fwd_z(u, z0, z1, hsl)) { fprintf(stderr, "dino: the slab head is not covered\n"); return nullptr; }
                 dn_tile_out_z(hsl, (size_t)(z1 - z0) * hw, (size_t)z0 * hw, P, D, ctd, h, h + nz, h, h + ny, h, h + nx, td, nz, ny, nx, 0, 0, 0);
             }
         }
@@ -3135,13 +3142,15 @@ static int dnp_cmp(const void *a, const void *b) {
 }
 int cmd_dino_pfeats(int argc, char **argv) {
     const char *pp = opt(argc, argv, "--points", nullptr), *out = opt(argc, argv, "--out", nullptr); float c = 0, s = 0;
-    if (argc < 5 || !pp || !out || sscanf(opt(argc, argv, "--norm", ""), "%f,%f", &c, &s) != 2) {
+    if (argc < 5 || !pp || !out || (strcmp(opt(argc, argv, "--norm", ""), "window") && sscanf(opt(argc, argv, "--norm", ""), "%f,%f", &c, &s) != 2)) {
         fprintf(stderr, "usage: ufsm dino-pfeats <ckpt> <ct-root> <ct-key> --points P.f32 --out F.dvf --norm center,scale [--pt-scale 1] [--pool 1] [--tile 128] [--halo 32]\n"
-                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8] [--mem lean|default] [--head-slab 1]\n"
+                        "         [--ema 1] [--cache DIR] [--gpu 0] [--threads 8] [--mem lean|default] [--head-slab 1] [--trunk 1] (--norm window)\n"
+                        "  --trunk 1 --norm window: a train.c net (dec[0]'s features, each window z-scored as train's draw, radial channels valid 0)\n"
                         "  a dino-train net's embedding at points (float32 z y x; x --pt-scale = CT voxels), --pool K: mean over the nearest K^3 voxels; dinovol-probe feature file\n");
         return 2;
     }
     const double ps = opt_atof("--pt-scale", opt(argc, argv, "--pt-scale", "1")); const int K = opt_atoi("--pool", opt(argc, argv, "--pool", "1"));
+    g_pf_trunk = opt_atoi("--trunk", opt(argc, argv, "--trunk", "0")); g_pf_zwin = !strcmp(opt(argc, argv, "--norm", ""), "window");
     const int T = opt_atoi("--tile", opt(argc, argv, "--tile", "128")), h = opt_atoi("--halo", opt(argc, argv, "--halo", "32")), P = T + 2 * K + 2 * h;
     const int nthreads = ufsm_threads(opt_atoi("--threads", opt(argc, argv, "--threads", "0")), 8);
     if (K < 1 || T < 8 || P % 16) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 16 (and of the net's 2^(levels - 1))\n", P); return 2; }
@@ -3158,7 +3167,8 @@ int cmd_dino_pfeats(int argc, char **argv) {
     if (cfg.cout <= 16) unet_set_fp16_logits(u, 1);
     if (strcmp(opt(argc, argv, "--mem", "lean"), "default")) { unet_set_chunk_up(2); unet_set_recompute(1); unet_set_grad_mx8(1); unet_set_lean(2); unet_set_share_enc_a1(1); }   /* (dino-train --mem lean's storage) */
     if (opt_atoi("--head-slab", opt(argc, argv, "--head-slab", "1"))) unet_set_head_ext(u, 1);   /* (the head per 16-plane z slab: no P^3 logits; a P 1024 window's would be ~34 GB) */
-    const int D = dn_embed_dim(&cfg);
+    const int D = g_pf_trunk ? cfg.widths[0] : dn_embed_dim(&cfg);
+    if (g_pf_trunk && !unet_head_ext_on(u)) { fprintf(stderr, "dino-pfeats --trunk 1: needs --head-slab 1 (unet_head_feat_z)\n"); return 2; }
     store *st = store_open(argv[3]); z3 *ct = st ? z3_open(st, argv[4], opt(argc, argv, "--cache", nullptr)) : nullptr;
     if (!ct) { fprintf(stderr, "dino-pfeats: %s\n", z3_error()); return 1; }
     /* the pool cube of point i: voxels [lo, lo + K) per axis, lo = round(p ps - K / 2); its tile = floor(lo / T) */
