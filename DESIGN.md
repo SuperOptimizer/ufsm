@@ -6,6 +6,31 @@ the gated HuggingFace `scrollprize/datasets` bucket and the AWS `vesuvius-challe
 Originally no teacher models; since 2026-11-15 published ink networks run as teachers in our own C/CUDA ports (ink3d-ext, ink-ext; their weights only, never their code) and their gated predictions become extra ink labels (ink-teach). All upstream data is re-exported once into the user's own codecs
 (volcomp volumes, surfcomp surfaces) so training reads one compact local store.
 
+## Base model v0: only the g256-distilled net (D-big) keeps a whole-window ERF; triplets still fail (2026-11-30, branch v0-20261129, dinovol)
+
+Pod RTX 5090 (11-29 20:00 - 11-30 03:05 UTC), train.c voxel net (widths 16,16,16,32,64,128,192, 4 rope attention blocks, gn-ema, P 512:
+the level-0 on-the-fly labels made P 768 sampler-bound). ERF = corner / centre of `train --erf-every` (GN frozen, delta 1).
+- **v0** (unwrap2 on the 1667 GT + human ink MIL + `--ssl` 64^3 blocks 40 %): ERF 0.156 at step 1000, 0.044 at 2000 (stopped).
+- **S-big** (pure SSL on 19 ct_only 2.4 um scans, 128^3 blocks 50 %): 0.129 at 500, 0.023 at 1000 (stopped).
+- **D-big** (S-big's scans, `--ssl` replaced by `--distill 64 --distill-level 5` from g256 dense-64 stores at 77 um cells, built on the pod
+  with dinovol-embed for the 1667 z slab; new `--distill-mask 0.5 --distill-block 128`: the student's CT masked, the targets the unmasked
+  teacher's): ERF 0.107 / 0.174 / 0.262 / 0.201 / 0.239 / 0.474 at 500-3500, 0.15-0.56 to step 14000 (2 h). Distill 1 - cos 0.87 -> 0.80.
+- Triplets (11-24 1667 set; all / 0-50 / 50-100 um): v0 trunk 0.596 / 0.598 / 0.631; S-big trunk 0.597 / 0.606 / 0.635; D-big trunk (60 min)
+  0.611 / 0.633 / 0.652; D-big distill head (`dino-pfeats --emb 1`) 60 min 0.658 / 0.415 / 0.714, final 0.709 / 0.436 / 0.759 (100-200 0.798);
+  g256 0.979 / 0.921 / 0.989; try9 0.940 / 0.849 / 0.930. The head's 0-50 um bin is below chance by construction: two sheets < 50 um apart
+  share a 77 um cell (needs interpolation or a finer distill level).
+- Context: `train UFSM_ERF_CTX=1` (CT zeroed outside a centred cube, GN frozen) gives try9 a clean curve (centre head change 0.19 / 0.088 /
+  0.046 / 0.021 at r 32 / 64 / 128 / 256) but a flat 0.1-0.35 for the attention-heavy v0 nets (zero fill is out of distribution). The
+  real-window test (each point centred in a P-voxel window, cosine vs P 512 at P 64 / 128 / 256): v0 trunk 0.998 / 0.999 / 0.999 (no context
+  beyond ~150 um), S-big 0.963 / 0.978 / 0.990, D-big trunk 0.924 / 0.947 / 0.973, D-big head 0.960 / 0.981 / 0.995.
+- Speed, raw window throughput: student 293 windows of 512^3 at 2.4 um in 12 s (~3.3 Gvox/s); teacher 8 tiles of 256^3 at 9.6 um in 4.1 s
+  (~2.1 Gvox/s in 2.4 um-equivalent volume): ~1.6x per physical volume.
+- v0-2000 ink head on 0841 clean: AUC 0.514 (reader3-ctx-m8-ll 0.891): 2000 steps from scratch, no verdict.
+- Training forwards are not reproducible for probes without GN frozen: gn-ema running statistics move between forwards (the context probe's
+  repeat of the full window differed by 0.16 before the freeze). The pod disk filled at the end (HTTP cache 89 GB): the 2-h D-big's last
+  checkpoint save failed; step 13500 of its ring is "final".
+- Real pretraining should be sized for a 96 GB card (RTX PRO 6000): P >= 832 at 2.4 um and try9-class widths.
+
 ## Embedding pilot E24 / E96, setup: mesh codes for dino-train, the pod kit, try9cool's ERF (2026-11-29, branch emb-20261129, dinovol)
 
 User (via lead): our own D-16 embedding net at the scan's input resolution, GT SupCon on 1667 sheet identity (same wrap +, adjacent wrap
