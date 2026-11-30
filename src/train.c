@@ -2730,6 +2730,16 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         if (g_skip_thr >= 0) skip_tiles(d, B, P);   /* --skip-empty: this window's tile masks from its CT channel (each card its half + halo; under --split the levels
                                     below --split-top, the whole-window levels stay dense); kept through the backward (the next build replaces them) */
         if (d->ssl_win) ssl_teacher(d, ls, P);   /* --ssl, an unlabelled window: the teacher's targets, the student's masked input */
+        if (train && g_dmask > 0.f && !d->ssl_win) {
+            d->ssl_rs = rmix(d->ssl_rs + 0x9E3779B97F4A7C15ull); const int bv = dmask_block(P);
+            nn_ssl_mask(d->x, (int)xbytes(), g_Pz, P, bv, g_dmask, d->ssl_rs);
+            if (ufsm_env_on("UFSM_BLANK_CHECK")) {   /* (tests) the zeroed share of the CT channel after the mask */
+                const size_t p3 = (size_t)B * g_Pz * P * P, eb = xbytes(); uint8_t *h = malloc(p3 * eb); nn_sync(); nn_d2h(h, d->x, p3 * eb);
+                size_t nz = 0; for (size_t i = 0; i < p3; i++) { int z = 1; for (size_t k = 0; k < eb; k++) z &= h[i * eb + k] == 0; nz += z; }
+                fprintf(stderr, "blank check (GPU %d): block %d, %.1f%% of the CT channel zero (FRAC %g)\n", d->dev, bv, 100.0 * nz / p3, g_dmask); free(h); }
+        }
+            /* (--blank on the latent net: the CT channel before the cell transform, after skip_tiles, so a blanked block is not an "empty" tile
+               the convs skip; the latent cells of a blank are the transform of 0 = the scan-norm mean) */
         int ld = 0; if (g_lat_dp > 0 && train) for (int s = 0; s < B && s < 8; s++) ld |= d->latd[d->cur][s].on;   /* --lat-direct-p: the direct windows' rows from their cells */
         if (ld) unet_set_input_hook(d->u, lat_hook, d);
         if (d->xsl_on) { unet_build(d->u, ls, 1); if (xsl_scratch(d) != d->xsl_at || d->x != d->xsl_at) { fprintf(stderr, "UFSM_LAT_XSLAB: the level-0 gradient buffer moved under the input (a network rebuild)\n"); exit(1); } }
@@ -2791,6 +2801,11 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
             }
             unet_set_emb_grad(d->u, d->sslg); d->ssl_fresh = 1;
         } else unet_set_emb_grad(d->u, nullptr);
+    }
+    if (g_centre > 0.f && train && g_unwrap2) {   /* --centre-margin: the GT planes and the distill targets only in the central region (no supervised voxel lacks context);
+                                                     before the head-slab pass, which returns early (11-30: was after it, so try9-style runs ignored it) */
+        const int mg = (int)(g_centre * (float)P);
+        dn_centre_fill(d->sdb, B, g_Pz, P, mg, 255); dn_centre_fill(d->w4, B, g_Pz, P, mg, 255); dn_centre_fill(d->wc, B, g_Pz, P, mg, 255);
     }
     if (g_head_slab) {   /* the head per z-slab: the loss statistics now, the gradients in the backward (head_slab_cb) */
         int prof = ufsm_env_on("UFSM_PROF");
@@ -2865,10 +2880,6 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         double a = 0, b = 0, ab = 0; for (size_t k = 0; k < l3; k++) { a += h[k]; b += h[l3 + k]; ab += abs((int)h[k] - (int)h[l3 + k]); }
         fprintf(stderr, "verso check (GPU %d) at the loss: mean recto target %.1f, verso target %.1f, |difference| %.1f\n", d->dev, a / l3, b / l3, ab / l3);
         free(h);
-    }
-    if (g_centre > 0.f && train && g_unwrap2) {   /* --centre-margin: the GT planes and the distill targets only in the central region (no supervised voxel lacks context) */
-        const int mg = (int)(g_centre * (float)P);
-        dn_centre_fill(d->sdb, B, g_Pz, P, mg, 255); dn_centre_fill(d->w4, B, g_Pz, P, mg, 255); dn_centre_fill(d->wc, B, g_Pz, P, mg, 255);
     }
     if (g_aff) nn_aff_loss_async(lg, os, 1 + g_verso, d->band, g_aff_off, dice_w, g_aff_lambda, train ? d->gl : nullptr, d->aff_fin);
     if (g_side) {   /* recto / verso side: BCE over known papyrus voxels (B == 1); split: halo planes are the other GPU's */
@@ -4095,7 +4106,19 @@ int cmd_train(int argc, char **argv) {
     {   /* --distill C: a 1^3 head on decoder level --distill-level (default 3, stride 8) predicts the sources' "emb" feature vectors
            (C channels, e.g. PCA-64 dinovol tokens) under a cosine loss of weight --distill-weight; the targets go through the window's
            symmetry and warp like the labels (src/sample_emb.h); a resumed net keeps its head */
+        /* --blank A,B,FRAC (2026-11-30, the try9 receptive-field A/B; any task): FRAC of the window's blocks blanked in the CT channel (0: the
+           scan-norm mean), the block edge growing A -> B log-linearly over the run; every loss stays on, so the net must infer the blanked
+           voxels from context. The same mask as --distill-mask FRAC --distill-block A,B (rv-dinodist), which stay as aliases. */
+        if (opt(argc, argv, "--blank", nullptr)) {
+            int a = 0, b = 0; float f = -1.f;
+            if (sscanf(opt(argc, argv, "--blank", ""), "%d,%d,%f", &a, &b, &f) != 3 || a < 8 || a % 4 || b < a || b % 4 || !(f > 0.f && f < 1.f)) {
+                fprintf(stderr, "--blank A,B,FRAC: block edges A <= B, multiples of 4, A >= 8, 0 < FRAC < 1\n"); return 2; }
+            if (opt(argc, argv, "--distill-mask", nullptr) || opt(argc, argv, "--distill-block", nullptr)) { fprintf(stderr, "--blank: not with --distill-mask / --distill-block (the same mask)\n"); return 2; }
+            g_dmask = f; g_dmask_bv = a; g_dmask_bv1 = b;
+            fprintf(stderr, "blank: %.0f%% of the window's blocks in the CT channel, edge %d -> %d voxels over the run, losses kept\n", 100.0 * f, a, b);
+        } else {
         g_dmask = (float)opt_atof("--distill-mask", opt(argc, argv, "--distill-mask", "0")); { const char *bs = opt(argc, argv, "--distill-block", "128"); const char *cm = strchr(bs, ','); g_dmask_bv = atoi(bs); g_dmask_bv1 = cm ? atoi(cm + 1) : 0; if (g_dmask_bv < 8 || g_dmask_bv % 4 || (cm && (g_dmask_bv1 < g_dmask_bv || g_dmask_bv1 % 4))) { fprintf(stderr, "--distill-block A[,B]: multiples of 4, A >= 8, B >= A\n"); return 2; } }
+        }
         g_centre = (float)opt_atof("--centre-margin", opt(argc, argv, "--centre-margin", "0")); if (g_centre < 0.f || g_centre >= 0.45f) { fprintf(stderr, "--centre-margin F: 0 .. 0.45 of P\n"); return 2; }
         g_distill = opt_atoi("--distill", opt(argc, argv, "--distill", "0")); g_distill_lev = opt_atoi("--distill-level", opt(argc, argv, "--distill-level", "3"));
         g_distill_w = (float)opt_atof("--distill-weight", opt(argc, argv, "--distill-weight", "1"));
@@ -5090,7 +5113,8 @@ int cmd_train(int argc, char **argv) {
         g_lat_hs = g_lat && g_head_slab && g_hs_z % 4 == 0 && g_hs_z >= 8 && g_hs_z < g_Pz && !ufsm_env_on("UFSM_LAT_CHECK") && (!getenv("UFSM_LAT_HEAD_STREAM") || ufsm_env_on("UFSM_LAT_HEAD_STREAM"));
         if (g_lsplit && !g_lat_hs) { fprintf(stderr, "--lat 4 --split z: the streamed latent head (UFSM_LAT_HEAD_STREAM on, no UFSM_LAT_CHECK)\n"); return 2; }
         if (ufsm_env_on("UFSM_LAT_XSLAB")) {
-            g_xslab = g_lat_hs && g_gpu_aug_want && B == 1 && !split && !g_lsplit && !g_ssl && !(g_lat_dp > 0) && g_lat_guide != 5 && !g_lat_dec && !g_restore && !getenv("UFSM_ERF") && !getenv("UFSM_DUMP_DEV");
+            g_xslab = g_lat_hs && g_gpu_aug_want && B == 1 && !split && !g_lsplit && !g_ssl && !(g_dmask > 0.f) &&   /* (--blank: the slab rewrite would put the unblanked CT back under the head's guide) */
+                      !(g_lat_dp > 0) && g_lat_guide != 5 && !g_lat_dec && !g_restore && !getenv("UFSM_ERF") && !getenv("UFSM_DUMP_DEV");
             fprintf(stderr, "%slatent grid: UFSM_LAT_XSLAB: %s\n", g_xslab ? "" : "DEFAULTED: ", g_xslab ? "the CT channel in the level-0 gradient buffer until the input conversion, written again per head slab from the kept bytes"
                     : "off (needs the streamed head, --gpu-aug, B 1, one GPU, no --ssl / --lat-direct-p / --lat-guide 5 / --lat-dec / UFSM_ERF / UFSM_DUMP_DEV)");
         }

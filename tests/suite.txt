@@ -200,6 +200,7 @@ test_fit_emb                                   |              |    60 | ./$B/tes
 test_distill                                   | gpu          |     1 | ./$B/test_distill
 test_distill~split                             | gpu          |     1 | UFSM_EMB_REGION_KB=24 ./$B/test_distill
 test_distill_nce                               | gpu          |    30 | tests/test_distill_nce.sh ./$B/ufsm ./$B/make_wind_fixture ./$B/test_distill $TMPDIR/distillnce
+test_blank                                     | gpu          |    45 | tests/test_blank.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/blank
 test_distill_lat                               | gpu          |    30 | tests/test_distill_lat.sh ./$B/ufsm ./$B/make_wind_fixture ./$B/test_distill $TMPDIR/distilllat
 test_tiffw                                     | smoke        |     1 | ./$B/test_tiffw
 test_render_stream                             |              |     7 | ./$B/test_render_stream
