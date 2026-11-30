@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # scripts/dino/eval.sh CKPT|EMB [TAG]: the sheet-identity triplet score of a feature source on the 1667 set (11-24, merge-flag --sheet-pairs):
 # P(cos(a, same sheet) > cos(a, adjacent sheet)) over all gaps and the 0-50 / 50-100 / 100-200 / 200+ um GT-gap bins, features read at the
 # points TRILINEARLY between cell centres (never the nearest cell: two sheets < 50 um apart share a 77 um cell and score below chance), the
@@ -45,7 +45,7 @@ if [ -n "${CTX:-}" ] && [ "$CTX" != 0 ]; then
   LEVEL=${LEVEL:-2}; N=${CTXN:-1500}; SUB=$OUT/$TAG.ctx; mkdir -p "$SUB"
   awk -F'\t' -v n="$N" '!/^#/ && $2 == "1667" {r++; if ($3 < 50 && c1 < n / 2) {c1++; print r - 1 "\t" $0} else if ($3 >= 50 && $3 < 100 && c2 < n / 2) {c2++; print r - 1 "\t" $0}}' "$PAIRS" > "$SUB/rows.tsv"
   cut -f2- "$SUB/rows.tsv" > "$SUB/pairs.tsv"; : > "$SUB/pts.f32"
-  while IFS=$'\t' read -r r rest; do dd if="$PTS" bs=36 skip="$r" count=1 status=none >> "$SUB/pts.f32"; done < "$SUB/rows.tsv"
+  TAB=$(printf '\t'); while IFS=$TAB read -r r rest; do dd if="$PTS" bs=36 skip="$r" count=1 2> /dev/null >> "$SUB/pts.f32"; done < "$SUB/rows.tsv"
   [ "$LEVEL" = 0 ] && { KEYC=$KEY0; SCALE=4; POOL=4; FULLP=${FULLP:-512}; } || { KEYC=$KEY2; SCALE=1; POOL=1; FULLP=${FULLP:-320}; }
   echo "ctx $TAG: $(wc -l < "$SUB/pairs.tsv") triplets (< 100 um), level $LEVEL, windows 128 / 256 / $FULLP"
   for P in 128 256 $FULLP; do
