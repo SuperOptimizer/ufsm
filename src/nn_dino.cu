@@ -55,11 +55,6 @@ extern "C" void dn_gather(const void *logits, int h16, size_t p3, int D, const i
 /* ---- SupCon: keys = the N anchors (student) + N2 teacher keys. Three passes over the N x (N + N2) similarities (D = 32): per-anchor
    statistics (lse, positives), the anchors' gradient sum_j g_ij k_j, the student keys' gradient sum_i g_ij a_i, with
    g_ij = (w_ij exp(s_ij / tau - lse_i) - [pos_ij] / np_i) / tau ---- */
-__device__ __forceinline__ int wrap_dk(int ci, int cj) {   /* winding difference in turns from codes 1 + round(18 q) mod 252; classes >= 256 (e.g. 256 = air): same class 0, else far */
-    if (ci >= 256 || cj >= 256) return ci == cj ? 0 : 99;
-    int d = ((cj - ci) % 252 + 252) % 252; if (d >= 126) d -= 252;
-    return (int)lrintf(d / 18.f);
-}
 __device__ __forceinline__ float blk_sum(float v, float *sh) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     __syncthreads();
@@ -87,7 +82,16 @@ template <int SD> __device__ __forceinline__ void blk_vec_sum(float (&v)[SD], fl
     if (threadIdx.x < SD) { float t = 0.f; for (int w = 0; w < (int)(blockDim.x >> 5); w++) t += sh[w][threadIdx.x]; out[threadIdx.x] = t; }
     __syncthreads();
 }
-struct sc_args { const float *a, *t; const int *code, *xyz, *tcode, *txyz; int N, N2; float tau, hw, hr2, pr2; const float *rad, *trad; float rr; int hk; };   /* pr2: pair radius^2 (0: all pairs); rad / trad: per-point distance from the scroll axis, |rad_i - rad_j| <= rr (rad null: no limit) */
+struct sc_args { const float *a, *t; const int *code, *xyz, *tcode, *txyz; int N, N2; float tau, hw, hr2, pr2; const float *rad, *trad; float rr; int hk, comp, cpt, per; };   /* pr2: pair radius^2 (0: all pairs); rad / trad: per-point distance from the scroll axis, |rad_i - rad_j| <= rr (rad null: no limit) */
+/* the winding difference in turns of two codes. Default (dino-train): codes 1 + round(18 q) mod 252 (cpt 18 codes a turn, period per 252); classes >= 256 (e.g. 256 = air):
+   same class 0, else far. comp (train --distill-nce, the unwrap2 winding mod 4 plane): code = component << 8 | w4 byte (cpt 63 a turn, period 252); pairs of
+   different components have no common gauge: sc_far leaves them out (neither positive nor negative) */
+__device__ __forceinline__ int wrap_dk(const sc_args &A, int ci, int cj) {
+    if (A.comp) { ci &= 255; cj &= 255; }
+    else if (ci >= 256 || cj >= 256) return ci == cj ? 0 : 99;
+    int d = ((cj - ci) % A.per + A.per) % A.per; if (d >= A.per / 2) d -= A.per;
+    return (int)lrintf(d / (float)A.cpt);
+}
 template <int SD> __device__ __forceinline__ const float *sc_key(const sc_args &A, int j) { return j < A.N ? A.a + (size_t)j * SD : A.t + (size_t)(j - A.N) * SD; }
 __device__ __forceinline__ float sc_w(const sc_args &A, int i, int j, int dk) {
     if (dk == 0 || abs(dk) > A.hk || A.hw == 1.f) return 1.f;   /* (hard negatives: 1 <= |dk| <= hk, default 1) */
@@ -96,6 +100,7 @@ __device__ __forceinline__ float sc_w(const sc_args &A, int i, int j, int dk) {
     return dx * dx + dy * dy + dz * dz <= A.hr2 ? A.hw : 1.f;
 }
 __device__ __forceinline__ bool sc_far(const sc_args &A, int i, int j) {   /* outside the pair radius: neither positive nor negative */
+    if (A.comp && ((A.code[i] >> 8) != ((j < A.N ? A.code[j] : A.tcode[j - A.N]) >> 8))) return true;
     if (A.rad) { const float *rk = j < A.N ? A.rad + j : A.trad ? A.trad + (j - A.N) : nullptr; if (rk && fabsf(*rk - A.rad[i]) > A.rr) return true; }
     if (A.pr2 <= 0.f) return false;
     const int *pi = A.xyz + 3 * i, *pj = j < A.N ? A.xyz + 3 * j : A.txyz + 3 * (j - A.N);
@@ -114,7 +119,7 @@ template <int SD> __global__ void __launch_bounds__(256) k_sc_stats(sc_args A, f
         const float *k = sc_key<SD>(A, j); float s = 0.f;
 #pragma unroll
         for (int c = 0; c < SD; c++) s += ai[c] * k[c];
-        mx = fmaxf(mx, s / A.tau); np += wrap_dk(ci, sc_code(A, j)) == 0;
+        mx = fmaxf(mx, s / A.tau); np += wrap_dk(A, ci, sc_code(A, j)) == 0;
     }
     mx = blk_max(mx, sh); np = blk_sum(np, sh);
     float den = 0.f, psum = 0.f, pcos = 0.f, ncos = 0.f, nneg = 0.f;
@@ -123,7 +128,7 @@ template <int SD> __global__ void __launch_bounds__(256) k_sc_stats(sc_args A, f
         const float *k = sc_key<SD>(A, j); float s = 0.f;
 #pragma unroll
         for (int c = 0; c < SD; c++) s += ai[c] * k[c];
-        const int dk = wrap_dk(ci, sc_code(A, j));
+        const int dk = wrap_dk(A, ci, sc_code(A, j));
         den += sc_w(A, i, j, dk) * expf(s / A.tau - mx);
         if (dk == 0) { psum += s / A.tau; pcos += s; } else { ncos += s; nneg += 1.f; }
     }
@@ -148,7 +153,7 @@ template <int SD> __global__ void __launch_bounds__(256) k_sc_ganchor(sc_args A,
         const float *k = sc_key<SD>(A, j); float s = 0.f;
 #pragma unroll
         for (int c = 0; c < SD; c++) s += ai[c] * k[c];
-        const int dk = wrap_dk(ci, sc_code(A, j));
+        const int dk = wrap_dk(A, ci, sc_code(A, j));
         const float gij = (sc_w(A, i, j, dk) * expf(s / A.tau - lse[i]) - (dk == 0 ? 1.f / npos[i] : 0.f)) / A.tau;
 #pragma unroll
         for (int c = 0; c < SD; c++) g[c] += gij * k[c];
@@ -169,7 +174,7 @@ template <int SD> __global__ void __launch_bounds__(256) k_sc_gkey(sc_args A, co
         const float *ai = A.a + (size_t)i * SD; float s = 0.f;
 #pragma unroll
         for (int c = 0; c < SD; c++) s += ai[c] * kj[c];
-        const int dk = wrap_dk(A.code[i], cj);
+        const int dk = wrap_dk(A, A.code[i], cj);
         const float gij = (sc_w(A, i, j, dk) * expf(s / A.tau - lse[i]) - (dk == 0 ? 1.f / npos[i] : 0.f)) / A.tau;
 #pragma unroll
         for (int c = 0; c < SD; c++) g[c] += gij * ai[c];
@@ -185,23 +190,28 @@ __global__ void k_sc_fin(float *ga, int n, const float *acc, float *out) {
 static int g_sc_hk = 1;   /* mgpu: config -- a process-wide setting (dn_supcon_set_hard_k, before training), the same on every device */
 extern "C" void dn_supcon_set_hard_k(int k) { g_sc_hk = k < 1 ? 1 : k; }
 template <int SD> static void supcon_t(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2,
-                                       float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, float *ga, float *out, float *scratch) {
+                                       float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, int comp, int cpt, int per, float *ga, float *out, float *scratch) {
     /* scratch: lse [N], npos [N], acc [8] */
     float *lse = scratch, *npos = lse + N, *acc = npos + N;
     cudaMemsetAsync(acc, 0, 8 * 4);
     if (N <= 0) { cudaMemsetAsync(out, 0, 16); return; }
-    sc_args A = {a, t, code, xyz, tcode, txyz, N, N2, tau, hw, hr * hr, pr > 0.f ? pr * pr : 0.f, rr > 0.f ? rad : nullptr, trad, rr, g_sc_hk};
+    sc_args A = {a, t, code, xyz, tcode, txyz, N, N2, tau, hw, hr * hr, pr > 0.f ? pr * pr : 0.f, rr > 0.f ? rad : nullptr, trad, rr, g_sc_hk, comp, cpt, per};
     k_sc_stats<SD><<<N, 256>>>(A, lse, npos, acc);
     k_sc_ganchor<SD><<<N, 256>>>(A, lse, npos, ga);
     k_sc_gkey<SD><<<N, 256>>>(A, lse, npos, ga);
     k_sc_fin<<<nb_of((long long)N * SD, 256), 256>>>(ga, N * SD, acc, out);
 }
+extern "C" void dn_supcon_w(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
+                            float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, int comp, int cpt, int per,
+                            float *ga, float *out, float *scratch) {
+    if (D == 16) supcon_t<16>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
+    else if (D == 32) supcon_t<32>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
+    else if (D == 64) supcon_t<64>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
+    else fprintf(stderr, "dn_supcon: D %d (16, 32 or 64)\n", D);
+}
 extern "C" void dn_supcon_r(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                             float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, float *ga, float *out, float *scratch) {
-    if (D == 16) supcon_t<16>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, ga, out, scratch);
-    else if (D == 32) supcon_t<32>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, ga, out, scratch);
-    else if (D == 64) supcon_t<64>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, ga, out, scratch);
-    else fprintf(stderr, "dn_supcon: D %d (16, 32 or 64)\n", D);
+    dn_supcon_w(a, code, xyz, N, t, tcode, txyz, N2, D, tau, hw, hr, pr, rad, trad, rr, 0, 18, 252, ga, out, scratch);
 }
 extern "C" void dn_supcon(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                           float tau, float hw, float hr, float *ga, float *out, float *scratch) {

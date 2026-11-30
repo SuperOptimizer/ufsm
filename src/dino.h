@@ -35,6 +35,10 @@ void dn_supcon(const float *a, const int *code, const int *xyz, int N, const flo
 void dn_supcon_set_hard_k(int k);   /* hard negatives |dk| in 1..k (default 1), weight hw within hr */
 void dn_supcon_r(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                  float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, float *ga, float *out, float *scratch);
+/* dn_supcon_r over the unwrap2 winding mod 4 plane (train --distill-nce): code = component << 8 | w4 byte, cpt codes a turn (63), period per codes (252); pairs
+   of different components are left out (no common gauge); same turn (|dk| == 0) positive, |dk| 1..hard-k within hr voxels weigh hw */
+void dn_supcon_w(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
+                 float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, int comp, int cpt, int per, float *ga, float *out, float *scratch);
 /* DINO prototype loss: student s [N][D] unit, teacher t [N][D] unit, prototypes W [K][D] (student, raw) and Wt [K][D] (teacher), center [K];
    loss mean_i sum_k -softmax((t_i.ct_k - center_k) / tt) log softmax(s_i.c_k / ts) (c = W / |W|). Writes gs [N][D], gW [K][D], the batch
    mean of the teacher's raw logits into tmean [K]; out[0] loss, out[1] teacher entropy of the batch-mean assignment (nats), out[2] mean

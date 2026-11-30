@@ -16,13 +16,15 @@ static void unit(float *v, int n, int D) { for (int i = 0; i < n; i++) { double 
 static float *up(const void *h, size_t b) { float *d = nn_malloc(b); nn_h2d(d, h, b); return d; }
 static int fails = 0;
 /* double-precision CPU references of the losses (the finite differences run on them) */
-static int wrap_dk(int ci, int cj) { if (ci >= 256 || cj >= 256) return ci == cj ? 0 : 99; int d = ((cj - ci) % 252 + 252) % 252; if (d >= 126) d -= 252; return (int)lrint(d / 18.0); }
+static int g_comp, g_cpt = 18, g_per = 252;   /* (pass 3: dn_supcon_w's component-coded w4 codes: component << 8 | byte, 63 a turn, pairs of different components left out) */
+static int wrap_dk(int ci, int cj) { if (g_comp) { ci &= 255; cj &= 255; } else if (ci >= 256 || cj >= 256) return ci == cj ? 0 : 99; int d = ((cj - ci) % g_per + g_per) % g_per; if (d >= g_per / 2) d -= g_per; return (int)lrint(d / (double)g_cpt); }
 static double supcon_ref(const float *a, const int *code, const int *xyz, int N, const float *t, int N2, int D, double tau, double hw, double hr, double pr, const float *rad, double rr) {
     double L = 0; int na = 0;
     for (int i = 0; i < N; i++) {
         double den = 0, ps = 0; int np = 0;
         for (int j = 0; j < N + N2; j++) {
             if (j == i) continue;
+            if (g_comp && (code[i] >> 8) != (code[j < N ? j : j - N] >> 8)) continue;
             if (rr > 0 && fabs((double)rad[j < N ? j : j - N] - rad[i]) > rr) continue;
             if (pr > 0) { const int *pj = xyz + 3 * (j < N ? j : j - N); double d2 = 0; for (int q = 0; q < 3; q++) d2 += (double)(pj[q] - xyz[3 * i + q]) * (pj[q] - xyz[3 * i + q]); if (d2 > pr * pr) continue; }
             const float *k = j < N ? a + j * D : t + (j - N) * D; double s = 0; for (int c = 0; c < D; c++) s += (double)a[i * D + c] * k[c];
@@ -69,10 +71,16 @@ int main(void) {
     const float tau = 0.2f, hw = 3.f, hr = 60.f;
     float *da = up(a, N * D * 4);
     float *rad = malloc(N * 4); for (int i = 0; i < N; i++) rad[i] = (float)(ru() * 100); float *drad = up(rad, N * 4);
-    for (int pass = 0; pass < 3; pass++) {   /* pass 1: pair radius 40, pass 2: radial limit 30 (dn_supcon_r) */
+    for (int pass = 0; pass < 4; pass++) {   /* pass 1: pair radius 40, pass 2: radial limit 30 (dn_supcon_r), pass 3: component-coded winding mod 4 codes (dn_supcon_w) */
     const float pr = pass == 1 ? 40.f : 0.f, rr = pass == 2 ? 30.f : 0.f;
     if (pass) nn_h2d(da, a, N * D * 4);
-    dn_supcon_r(da, dc, dx, N, dt, dc, dx, N2, D, tau, hw, hr, pr, drad, drad, rr, dga, dout, scr);
+    if (pass == 3) {   /* 3 components, turns 0..3 of 63 codes (+ a fine part), the seam of the mod-4 cycle crossed: codes 250 / 3 are 0.1 turn apart */
+        g_comp = 1; g_cpt = 63; g_per = 252;
+        for (int i = 0; i < N; i++) { const int k = (int)(ru() * 5), comp = (int)(ru() * 3); code[i] = (comp << 8) | ((k * 63 + (int)(ru() * 8) + 248) % 252); }
+        nn_h2d(dc, code, N * 4);
+    }
+    if (pass == 3) dn_supcon_w(da, dc, dx, N, dt, dc, dx, N2, D, tau, hw, hr, pr, drad, drad, rr, 1, 63, 252, dga, dout, scr);
+    else dn_supcon_r(da, dc, dx, N, dt, dc, dx, N2, D, tau, hw, hr, pr, drad, drad, rr, dga, dout, scr);
     nn_d2h(ga, dga, N * D * 4); nn_d2h(out, dout, 16);
     printf("supcon (pair radius %.0f, radial %.0f): loss %.5f, pos cos %.3f, neg cos %.3f, anchors %.0f\n", pr, rr, out[0], out[1], out[2], out[3]);
     for (int r = 0; r < 24; r++) {
