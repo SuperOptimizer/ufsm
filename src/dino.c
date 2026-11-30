@@ -708,7 +708,7 @@ static int dn_embed_dim(const unet_cfg *c) { return c->cout == 48 ? 32 : c->cout
 /* dino-pfeats --trunk 1 / --norm window (base model v0, 2026-11-29): a train.c net's features: dec[0]'s output (the head input, widths[0]
    channels, unet_head_feat_z) instead of the head's, and each window z-scored over all its voxels as train's draw() (nn_aug.cu aug_norm_k)
    with the radial channels zero (valid 0: train's ct_only windows) */
-static int g_pf_trunk, g_pf_zwin, g_pf_emb;   /* mgpu: config (dino-pfeats, one thread); --emb 1: the distill head (cfg.emb_lev / emb_ch) at the points' cells */
+static int g_pf_trunk, g_pf_zwin, g_pf_emb, g_pf_interp;   /* mgpu: config (dino-pfeats, one thread); --emb 1: the distill head (cfg.emb_lev / emb_ch) at the points' cells (default the nearest cell; --interp 1: trilinear, dino_pts.h dn_interp_stencil) */
 /* dino-pfeats' gather (11-29): the pool cubes of the tile's points read straight from the device tile (K rows of K voxels each), no host copy of
    the whole box: a 448^3 x 16 B box was a 1.4 GB calloc + d2h + memcpy per tile (pod: 1.9 s per tile at 0.9 cores, ~1.8 h for 3300 tiles) */
 typedef struct { int64_t t[3]; long i; } dnp_key;
@@ -754,6 +754,24 @@ static int8_t *dn_embed_box(unet *u, z3 *ct, const int64_t box[6], int P, int h,
             const size_t nc = (size_t)es.d * es.h * es.w; float *eh = malloc(nc * D * 4); nn_sync(); nn_d2h(eh, el, nc * D * 4);
             for (long q = g_pf_g.a; q < g_pf_g.b; q++) {
                 const long i = g_pf_g.ky[q].i; float *o2 = g_pf_g.feat + (size_t)i * D; const int K = g_pf_g.K; int cc[3];
+                if (g_pf_interp) {   /* trilinear between the 8 cells around the pool cube's centre: unit vectors blended, unit again */
+                    int c0[3]; float fr[3]; const int nn3[3] = {es.d, es.h, es.w};
+                    for (int a3 = 0; a3 < 3; a3++) dn_interp_stencil((double)(g_pf_g.lo[3 * i + a3] - o[a3]) + 0.5 * (K - 1), cs, nn3[a3], &c0[a3], &fr[a3]);
+                    double acc[128] = {0}; if (D > 128) { fprintf(stderr, "dino-pfeats --interp: D %d > 128\n", D); return nullptr; }
+                    for (int k8 = 0; k8 < 8; k8++) {
+                        const int dz = k8 >> 2, dy = (k8 >> 1) & 1, dx = k8 & 1; const double w = (dz ? fr[0] : 1 - fr[0]) * (dy ? fr[1] : 1 - fr[1]) * (dx ? fr[2] : 1 - fr[2]);
+                        if (w <= 0) continue;
+                        int z1 = c0[0] + dz, y1 = c0[1] + dy, x1 = c0[2] + dx; if (z1 >= es.d) z1 = es.d - 1; if (y1 >= es.h) y1 = es.h - 1; if (x1 >= es.w) x1 = es.w - 1;
+                        const size_t cj = ((size_t)z1 * es.h + y1) * es.w + x1; double m2 = 0;
+                        for (int k = 0; k < D; k++) m2 += (double)eh[(size_t)k * nc + cj] * eh[(size_t)k * nc + cj];
+                        const double sc = m2 > 0 ? w / sqrt(m2) : 0.0;
+                        for (int k = 0; k < D; k++) acc[k] += sc * eh[(size_t)k * nc + cj];
+                    }
+                    double n2 = 0; for (int k = 0; k < D; k++) n2 += acc[k] * acc[k];
+                    const double inv = n2 > 0 ? 1.0 / sqrt(n2) : 0.0;
+                    for (int k = 0; k < D; k++) o2[k] += (float)(acc[k] * inv * (double)(K * K * K));
+                    continue;
+                }
                 for (int a3 = 0; a3 < 3; a3++) { int v = (int)(g_pf_g.lo[3 * i + a3] + K / 2 - (o[a3])); cc[a3] = v / cs; if (cc[a3] < 0) cc[a3] = 0; }
                 if (cc[0] >= es.d) cc[0] = es.d - 1; if (cc[1] >= es.h) cc[1] = es.h - 1; if (cc[2] >= es.w) cc[2] = es.w - 1;
                 const size_t ci = ((size_t)cc[0] * es.h + cc[1]) * es.w + cc[2]; double n2 = 0;
@@ -3181,7 +3199,7 @@ int cmd_dino_pfeats(int argc, char **argv) {
         return 2;
     }
     const double ps = opt_atof("--pt-scale", opt(argc, argv, "--pt-scale", "1")); const int K = opt_atoi("--pool", opt(argc, argv, "--pool", "1"));
-    g_pf_trunk = opt_atoi("--trunk", opt(argc, argv, "--trunk", "0")); g_pf_emb = opt_atoi("--emb", opt(argc, argv, "--emb", "0")); g_pf_zwin = !strcmp(opt(argc, argv, "--norm", ""), "window");
+    g_pf_trunk = opt_atoi("--trunk", opt(argc, argv, "--trunk", "0")); g_pf_emb = opt_atoi("--emb", opt(argc, argv, "--emb", "0")); g_pf_interp = opt_atoi("--interp", opt(argc, argv, "--interp", "0")); g_pf_zwin = !strcmp(opt(argc, argv, "--norm", ""), "window");
     const int T = opt_atoi("--tile", opt(argc, argv, "--tile", "128")), h = opt_atoi("--halo", opt(argc, argv, "--halo", "32")), P = T + 2 * K + 2 * h;
     const int nthreads = ufsm_threads(opt_atoi("--threads", opt(argc, argv, "--threads", "0")), 8);
     if (K < 1 || T < 8 || P % 16) { fprintf(stderr, "dino-pfeats: tile + 2 pool + 2 halo = %d must be a multiple of 16 (and of the net's 2^(levels - 1))\n", P); return 2; }

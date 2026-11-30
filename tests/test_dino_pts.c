@@ -1,6 +1,7 @@
 /* dino-train GT SupCon points (src/dino_pts.h): the papyrus gate keeps only labelled voxels with raw CT above the level, the reservoir
    holds min(seen, cap) of them, each candidate is equally likely, and with no gate the points (and rng sequence) are the old sampler's. */
 #include "../src/dino_pts.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,26 @@ int main(void) {
     CHECK(got > want - 0.02 && got < want + 0.02, "reservoir not uniform: first-half share %.3f, expected %.3f", got, want);
     { uint64_t r = 5; long s = dn_gt_reservoir(codes, ct, P, M, 255, CAP, &r, xs, sel, code); CHECK(s == 0, "gate 255: %ld points", s); }
     free(codes); free(ct);
+    {   /* dn_interp_stencil: a field linear in the voxel coordinate (cell k holds a + b (k cs + (cs - 1) / 2)) is reproduced exactly by the
+           trilinear blend at every voxel between the first and last cell centre, the weights clamp outside, and the nearest-cell read it replaces
+           is off by up to half a cell on the same field */
+        const int css[3] = {2, 8, 32}; double worst = 0, worst_nn = 0;
+        for (int ic = 0; ic < 3; ic++) { const int cs = css[ic], n = 12; const double a = 3.0, b = 0.37;
+            for (double v = 0; v < (double)cs * n; v += 0.25) {
+                int i0; float f; dn_interp_stencil(v, cs, n, &i0, &f);
+                CHECK(i0 >= 0 && i0 <= n - 2 && f >= 0.f && f <= 1.f, "stencil range cs %d v %g: %d %g", cs, v, i0, (double)f);
+                const double c0 = i0 * cs + 0.5 * (cs - 1), c1 = (i0 + 1) * cs + 0.5 * (cs - 1), val = (1 - f) * (a + b * c0) + f * (a + b * c1);
+                const double lo = 0.5 * (cs - 1), hi = (n - 1) * cs + 0.5 * (cs - 1);
+                if (v >= lo && v <= hi && fabs(val - (a + b * v)) > worst) worst = fabs(val - (a + b * v));
+                const int cc = (int)(v / cs); const double nn = a + b * (cc * cs + 0.5 * (cs - 1));
+                if (v >= lo && v <= hi && fabs(nn - (a + b * v)) > worst_nn) worst_nn = fabs(nn - (a + b * v)); }
+            int i0; float f; dn_interp_stencil(-5, cs, n, &i0, &f); CHECK(i0 == 0 && f == 0.f, "clamp low");
+            dn_interp_stencil(1e6, cs, n, &i0, &f); CHECK(i0 == n - 2 && f == 1.f, "clamp high");
+            dn_interp_stencil(7, cs, 1, &i0, &f); CHECK(i0 == 0 && f == 0.f, "one cell"); }
+        printf("interp stencil: worst error on a linear field %.2g (nearest cell %.2g)\n", worst, worst_nn);
+        CHECK(worst < 1e-5, "trilinear stencil error %g", worst);
+        CHECK(worst_nn > 3 * worst + 1.0, "nearest-cell error %g not above the stencil's", worst_nn);
+    }
     if (fails) { fprintf(stderr, "test_dino_pts: %d failure(s)\n", fails); return 1; }
     printf("test_dino_pts: ok\n"); return 0;
 }
