@@ -9,7 +9,9 @@
    ct_level: an open array of the target level (meta only: shape, chunk / shard grid); taken over (closed on failure too).
    The known extent (z3_derived_extent: the sampler's draw cells) is the chunks the tiles' bounds reach.
    gpu: the stamp's device for the process: 0 keep the default (the GPU stamp on $UFSM_MESHCODES_GPU, default 0; $UFSM_MESHCODES_CPU=1 or
-   a binary without nn_mcodes.o: the CPU), D + 1 GPU D, -1 the CPU (mesh_codes_gpu_config). Both stamps are byte-identical (test_codes_onfly). */
+   a binary without nn_mcodes.o: the CPU), D + 1 GPU D, -1 the CPU (mesh_codes_gpu_config); -2: the COARSE array of the same meshes (2026-11-30, train's absolute winding
+   points): byte 1 + floor(round(18 q) / 252) + 100 (1 = below, 254 = above the range), the first sample's, CPU stamp; with the fine array's code c (1 + k mod 252):
+   the absolute k = round(18 q) = 252 (byte - 101) + c - 1. Both stamps are byte-identical (test_codes_onfly). */
 #pragma once
 #include "zarr3.h"
 z3 *mesh_codes_open(const char *dir, const char *value, const char *map, int level, z3 *ct_level, int gpu);

@@ -13,7 +13,7 @@ sed 's#"weight": 1,#"weight": 1, "emb": {"groups": ["emb"], "name": "pca", "leve
 grep -q '"emb"' src-emb.json && grep -q '"wpts"' src-emb.json || fail "sources edit"
 "$U" train src-emb.json --out run --task unwrap2 --levels 1 --P 128 --B 1 --gpus 0 --workers 2 --sampler-slots 4 --val-batches 0 \
   --log-every 1 --ckpt-every 1000 --fp4 2 --warmup 0 --seed 5 --widths 16,32,64,64 --sched wsd --cooldown 0 \
-  --opt muon --muon-lr 0.002 --lr 0.001 --steps 4 --distill 8 --distill-level 1 --distill-weight 0.3 --distill-nce 0.5 --nce-n 512 --distill-mask 0.5 --distill-block 16,32 --centre-margin 0.25 --distill-far 0.3 --far-dmin 20 --far-dmax 100 --far-pairs 256 --far-n 512 > train.log 2>&1 || fail "train ($D/train.log)"
+  --opt muon --muon-lr 0.002 --lr 0.001 --steps 4 --distill 8 --distill-level 1 --distill-weight 0.3 --distill-nce 0.5 --nce-n 512 --distill-mask 0.5 --distill-block 16,32 --centre-margin 0.25 --distill-far 0.3 --far-dmin 20 --far-dmax 100 --far-scale 4 --far-pairs 256 --far-n 512 > train.log 2>&1 || fail "train ($D/train.log)"
 grep -q "distill-nce: SupCon" train.log || fail "no distill-nce line ($D/train.log)"
 line=$(grep '^step' train.log | grep ' nce ' | tail -1); [ -n "$line" ] || fail "no nce term on the step lines ($D/train.log)"
 anch=$(echo "$line" | grep -oE '\([0-9.]+ anchors\)' | grep -oE '[0-9.]+'); loss=$(echo "$line" | grep -oE ' nce [-0-9.a-z]+' | grep -oE '[-0-9.a-z]+$')

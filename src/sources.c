@@ -739,15 +739,27 @@ static sources *sources_load_(const char *path) {
                     if (!(s->phase = onfly_phase_open(s, of, 0, (int)json_num(json_get(pt, "level"), 1), &rmx))) { json_free(j); sources_free(S); return nullptr; }
                     s->phase_onfly = rmx;
                 }
-                const json *wp = json_get(e, "wpts");   /* the GT winding points: the codes of set K (or of the plain onfly spec) at the phase's level */
-                    if (wp) {
-                        const json *sj2 = of ? json_get(of, "sets") : nullptr; const int kk = (int)json_num(json_get(wp, "set"), 0); char wkey[1024];
-                        const json *e2 = sj2 && sj2->type == J_ARR ? json_at(sj2, (size_t)kk) : of;
-                        const char *wr2 = json_str(json_get(wp, "root"), nullptr);   /* {"root", "key"}: a stored u8 codes array on the window level's grid (tests) */
-                        if (wr2) { store *ws2 = store_open(wr2); s->wcodes = ws2 ? z3_open(ws2, json_str(json_get(wp, "key"), "0"), nullptr) : nullptr; }
-                        else s->wcodes = e2 && of ? onfly_codes_open(s, e2, of, 0, (int)json_num(json_get(pt, "level"), 1), wkey, sizeof wkey) : nullptr;
-                        if (!s->wcodes) { fprintf(stderr, "sources: %s: \"wpts\": cannot open the codes of onfly set %d\n", s->name, kk); json_free(j); sources_free(S); return nullptr; }
+                const json *wp = json_get(e, "wpts");   /* the GT winding points: the fine + coarse mesh codes of the onfly sets listed, at the phase's level (a "root" / "key" array: tests) */
+                if (wp) {
+                    const json *sj2 = of ? json_get(of, "sets") : nullptr, *lst = json_get(wp, "sets"); const char *wr2 = json_str(json_get(wp, "root"), nullptr);
+                    const int plv = (int)json_num(json_get(pt, "level"), 1); int bad = 0;
+                    if (wr2) { store *ws2 = store_open(wr2); s->wcodes[0] = ws2 ? z3_open(ws2, json_str(json_get(wp, "key"), "0"), nullptr) : nullptr; s->nwc = s->wcodes[0] ? 1 : 0; bad = !s->nwc; }
+                    else {
+                        const int nl = lst && lst->type == J_ARR ? (int)lst->n : 1;
+                        for (int q = 0; q < nl && q < 2 && !bad; q++) {
+                            const int kk = lst && lst->type == J_ARR ? (int)json_num(json_at(lst, (size_t)q), 0) : (int)json_num(json_get(wp, "set"), 0);
+                            const json *e2 = sj2 && sj2->type == J_ARR ? json_at(sj2, (size_t)kk) : of, *mj = e2 ? json_get(e2, "meshes") : nullptr;
+                            const char *md = mj ? json_str(json_get(mj, "dir"), nullptr) : nullptr, *mv = mj ? json_str(json_get(mj, "value"), "q.tif") : "q.tif", *mm = mj ? json_str(json_get(mj, "map"), nullptr) : nullptr;
+                            z3 *c1 = md && plv >= 0 && plv < MAXLEV && s->s ? pyramid_open_level(s->s, s->ct_key, plv, s->um, g_cache) : nullptr, *c2 = md && plv >= 0 && plv < MAXLEV && s->s ? pyramid_open_level(s->s, s->ct_key, plv, s->um, g_cache) : nullptr;
+                            if (!c1 && md && s->ct_ms) c1 = pyramid_open_level(s->ct_ms, s->ct_mkey, plv, s->um, g_cache);
+                            if (!c2 && md && s->ct_ms) c2 = pyramid_open_level(s->ct_ms, s->ct_mkey, plv, s->um, g_cache);
+                            if (!c1 || !c2 || !mesh_codes_open) { z3_close(c1); z3_close(c2); bad = 1; break; }
+                            s->wcodes[q] = mesh_codes_open(md, mv, mm, plv, c1, 0); s->wcoarse[q] = mesh_codes_open(md, mv, mm, plv, c2, -2);
+                            if (!s->wcodes[q] || !s->wcoarse[q]) bad = 1; else s->nwc = q + 1;
+                        }
                     }
+                    if (bad) { fprintf(stderr, "sources: %s: \"wpts\": cannot open the fine / coarse mesh codes of the onfly sets (level %d)\n", s->name, plv); json_free(j); sources_free(S); return nullptr; }
+                }
                 s->phase_level = (int)json_num(json_get(pt, "level"), 1); s->phase_direct = json_get(pt, "level") != nullptr;
                 if (of && s->phase_onfly > 0 && s->phase_level + 1 < MAXLEV) {   /* the next coarser level (the scale rungs): the same rule on the codes
                     pooled once more at half rmax (byte-identical to phase-raster --gs 4 of a 2x coarser raster), not the phase pooled */
@@ -969,7 +981,7 @@ void sources_free(sources *S) {
         for (int l = 0; l < MAXLEV; l++) z3_close(s->ct[l]);
         for (int l = 0; l < MAXLEV; l++) z3_close(s->lv[l]);
         for (int l = MAXLEV - 1; l >= 0; l--) { z3_close(s->phase_pl[l]); z3_close(s->phase_ign_pl[l]); }   /* (the pooled views borrow phase / ignore: closed first) */
-        if (s->band != s->phase) z3_close(s->band); z3_close(s->phase); z3_close(s->wind); z3_close(s->wcodes); z3_close(s->aux); z3_close(s->phase_ign); z3_close(s->phase_wt); free(s->box); free(s->hold); free(s->hold_rej); free(s->hold_nos); free(s->focus); free(s->mask); free(s->hard); srpair_free(s->srp);
+        if (s->band != s->phase) z3_close(s->band); z3_close(s->phase); z3_close(s->wind); for (int q = 0; q < 2; q++) { z3_close(s->wcodes[q]); z3_close(s->wcoarse[q]); } z3_close(s->aux); z3_close(s->phase_ign); z3_close(s->phase_wt); free(s->box); free(s->hold); free(s->hold_rej); free(s->hold_nos); free(s->focus); free(s->mask); free(s->hard); srpair_free(s->srp);
         for (int c = 0; c < NTG; c++) {
             for (int l = 0; l < MAXLEV; l++) z3_close(s->tgt[c][l]);
             for (int l = 0; l < MAXLEV; l++) z3_close(s->tgt_val[c][l]);

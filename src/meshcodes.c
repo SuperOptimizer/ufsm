@@ -23,7 +23,7 @@
 
 typedef struct { int w, h; float *xyz; uint8_t *valid; float *val; } mc_mesh;   /* xyz: level-0 x, y, z per vertex (after the map) */
 typedef struct { int mi, r0, r1, c0, c1; float lo[3], hi[3]; } mc_tile;        /* bounds in level-0 z, y, x */
-typedef struct { mc_mesh *m; int nm; mc_tile *t; size_t nt; double scale; void *pk; size_t pkn; char id[48]; } mc_ctx;   /* pk: the mmap'd pack (meshes + tiles point into it) */
+typedef struct { mc_mesh *m; int nm; mc_tile *t; size_t nt; double scale; void *pk; size_t pkn; char id[48]; int mode; } mc_ctx;   /* mode 1 (gpu -2 in mesh_codes_open): the coarse turn count byte 1 + floor(round(18 q) / 252) + 100 instead of the code (CPU stamp, the same first sample), train's absolute winding points */   /* pk: the mmap'd pack (meshes + tiles point into it) */
 /* The grid convention (2026-11-14, branch datafix): level-l voxel j is centred on level-0 2^l j + (2^l - 1) / 2, the centre of its 2^l block,
    as the CT pyramid (ingest pool2_mean), the ink and fibre rasters have it: a sample at level-0 x lands in floor(x 2^-l + 2^-l / 2). Before,
    floor(x 2^-l + 1/2) centred it on 2^l j: the codes sat 0.25 (level 1) / 0.375 (level 2) level voxels off the CT, the sign flipped by the
@@ -179,7 +179,12 @@ static void *mc_stamp(void *vp) {
                 }
                 if (!in) continue;
                 uint8_t *dv = &P->out[((size_t)g[0] * n[1] + g[1]) * n[2] + g[2]];
-                const uint8_t code = mc_code((1 - u) * (1 - v) * qv[0] + u * (1 - v) * qv[1] + (1 - u) * v * qv[2] + u * v * qv[3]);
+                const double qs = (1 - u) * (1 - v) * qv[0] + u * (1 - v) * qv[1] + (1 - u) * v * qv[2] + u * v * qv[3];
+                if (X->mode) {   /* the coarse byte of the first sample (no conflict rule: the fine array's 255 voxels are not read) */
+                    if (*dv == 0) { long cc = (long)floor((double)lround(qs * 18.0) / 252.0) + 100; *dv = (uint8_t)(cc < 0 ? 1 : cc > 253 ? 254 : 1 + cc); }
+                    continue;
+                }
+                const uint8_t code = mc_code(qs);
                 if (*dv == 0) *dv = code;
                 else if (*dv != 255 && abs(mc_diff(*dv, code)) > 4) *dv = 255;
             }
@@ -234,7 +239,7 @@ static int mc_read_gpu(const mc_ctx *X, const int64_t o[3], const int64_t n[3], 
 }
 static int mc_read(void *vp, z3 *base, const int64_t o[3], const int64_t n[3], uint8_t *out, int nthreads) {
     (void)base; const mc_ctx *X = vp; const double t0 = mc_now();
-    if (mc_gpu_on()) {
+    if (!X->mode && mc_gpu_on()) {
         if (!mc_read_gpu(X, o, n, out)) { atomic_fetch_add(&g_mcs.gpu_reads, 1); atomic_fetch_add(&g_mcs.us_gpu, (uint64_t)(1e6 * (mc_now() - t0))); return 0; }
         if (!atomic_fetch_add(&g_mcs.gpu_fail, 1)) fprintf(stderr, "mesh codes: the device stamp failed; this read (and any later failing one) runs on the CPU\n");
     }
@@ -272,7 +277,8 @@ static _Atomic int g_mc_opened;   /* mgpu: guarded (atomic) */
 int mesh_codes_opened(void) { return g_mc_opened; }
 z3 *mesh_codes_open(const char *dir, const char *value, const char *mapp, int level, z3 *ct_level, int gpu) {
     atomic_fetch_add(&g_mc_opened, 1);
-    if (gpu < 0) mesh_codes_gpu_config(-1); else if (gpu > 0) mesh_codes_gpu_config(gpu - 1);   /* (0: the process default) */
+    const int cmode = gpu == -2;   /* -2: the coarse turn array (no global GPU setting touched) */
+    if (gpu == -1) mesh_codes_gpu_config(-1); else if (gpu > 0) mesh_codes_gpu_config(gpu - 1);   /* (0: the process default) */
     if (!ct_level || !dir || !value || level < 0 || level > 8) { fprintf(stderr, "mesh codes: need a meshes dir, a value image name, level 0..8 and the CT level\n"); z3_close(ct_level); return nullptr; }
     const rmap *map = nullptr; if (mapp && *mapp && !(map = reg_map_load(mapp))) { fprintf(stderr, "mesh codes: cannot load the map %s\n", mapp); z3_close(ct_level); return nullptr; }
     char **names = nullptr; int nn = 0, cap = 0;
@@ -290,6 +296,7 @@ z3 *mesh_codes_open(const char *dir, const char *value, const char *mapp, int le
     const uint64_t kh = mc_hash(key);
     if (X) { for (int i = 0; i < nn; i++) free(names[i]);
         free(names); free(key); X->scale = 1.0 / (1 << level); snprintf(X->id, sizeof X->id, "meshcodes-v%d-%016llx-L%d", level ? 2 : 1, (unsigned long long)kh, level);
+        X->mode = cmode; if (cmode) snprintf(X->id + strlen(X->id), sizeof X->id - strlen(X->id), "c");
         z3 *zp = z3_open_derived(ct_level, 0, mc_read, X, mc_free);
         if (!zp) { mc_free(X); z3_close(ct_level); return nullptr; }
         z3_derived_extent(zp, mc_extent, X); return zp; }
@@ -312,6 +319,7 @@ z3 *mesh_codes_open(const char *dir, const char *value, const char *mapp, int le
             X->t[X->nt++] = t;
         } }
     if (bad) { free(key); mc_free(X); z3_close(ct_level); return nullptr; }
+    X->mode = cmode; if (cmode) snprintf(X->id + strlen(X->id), sizeof X->id - strlen(X->id), "c");
     if (packed && mc_pack_write(X, pack, key)) fprintf(stderr, "mesh codes: could not write the pack %s (set UFSM_MESHCODES_CACHE to a writable directory); loading without it\n", pack);
     free(key);
     z3 *z = z3_open_derived(ct_level, 0, mc_read, X, mc_free);

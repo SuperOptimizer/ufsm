@@ -232,6 +232,7 @@ test_dinor~full                                | gpu,slow     |   104 | ./$B/tes
 test_dino_pts                                  |              |     1 | ./$B/test_dino_pts
 test_dn_dk                                     |              |     1 | ./$B/test_dn_dk
 test_dn_far                                    |              |     1 | ./$B/test_dn_far
+test_dn_pot                                    |              |     1 | ./$B/test_dn_pot
 test_ink_splat                                 | gpu          |    10 | ./$B/test_ink_splat
 test_ink_splat~over                            | gpu          |    10 | UFSM_INKFLY_GPU_MB=1 TIS_OVER=1 ./$B/test_ink_splat
 test_ink_splat~ckey                            | gpu          |    10 | UFSM_DCACHE_KEY=content ./$B/test_ink_splat

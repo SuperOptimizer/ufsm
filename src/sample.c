@@ -24,6 +24,7 @@ _Static_assert(PHASE_PERIOD == 252, "draw_ counts known phase as (b & 0xfc) != 0
 #include "scrollaug.h"
 #include "sample_emb.h"
 #include "dino_pts.h"
+static _Atomic unsigned wk_log;
 static uint64_t wpt_rnext(uint64_t *s) { *s += 0x9E3779B97F4A7C15ull; uint64_t z = *s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); }
 #include "sample_cond.h"
 #include "nn_latvol.h"
@@ -3726,20 +3727,29 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
         if (c->mil_max > 0 && k2 > (size_t)c->mil_max) { for (int k = 0; k < c->mil_max; k++) rs[k] = rs[(size_t)k * k2 / c->mil_max]; k2 = c->mil_max; }   /* (an even subsample: the device buffers' cap) */
         b->nmil[i] = (int)k2;
     }
-    if (c->wpt_n) {   /* train --distill-nce / --distill-far: the GT winding points (mesh codes 1..254 on papyrus), a reservoir of the window's labelled voxels, through the symmetry */
+    if (c->wpt_n) {   /* train --distill-nce / --distill-far: the GT winding points (mesh codes on papyrus, the ABSOLUTE winding k = round(18 q): fine code + coarse turn byte), a reservoir of the window's labelled voxels, through the symmetry */
         int32_t *wo = b->wpt + (size_t)i * c->wpt_n * 4; int nw = 0; b->nwpt[i] = 0;
-        if (s->wcodes && Pz == P && !spatial.active && !crushed && !torn && !curved && !delam) {
-            uint8_t *cw = tp_get(p3, 0); int *sel = malloc((size_t)c->wpt_n * 4), *cd = malloc((size_t)c->wpt_n * 4); if (!cw || !sel || !cd) { tp_put(cw, p3); free(sel); free(cd); return -1; }
-            if (z3_read(s->wcodes, o, n, cw, g_rt)) { tp_put(cw, p3); free(sel); free(cd); return -1; }
-            uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
-            const long seen = dn_gt_reservoir(cw, ctu, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
-            nw = seen < c->wpt_n ? (int)seen : c->wpt_n;
-            for (int k = 0; k < nw; k++) {
-                const int sv[3] = {sel[k] / (P * P), sel[k] / P % P, sel[k] % P}; int w[3];
-                for (int d = 0; d < 3; d++) w[d] = y.flip[d] ? P - 1 - sv[y.perm[d]] : sv[y.perm[d]];
-                wo[4 * k] = w[0]; wo[4 * k + 1] = w[1]; wo[4 * k + 2] = w[2]; wo[4 * k + 3] = cd[k];
+        if (s->nwc && Pz == P && !spatial.active && !crushed && !torn && !curved && !delam) {
+            uint8_t *fp[2] = {nullptr, nullptr}, *cp[2] = {nullptr, nullptr}; int *sel = malloc((size_t)c->wpt_n * 4), *cd = malloc((size_t)c->wpt_n * 4), bad = !sel || !cd;
+            for (int q = 0; q < s->nwc && !bad; q++) {
+                fp[q] = tp_get(p3, 0); bad = !fp[q] || z3_read(s->wcodes[q], o, n, fp[q], g_rt);
+                if (!bad && s->wcoarse[q]) { cp[q] = tp_get(p3, 0); bad = !cp[q] || z3_read(s->wcoarse[q], o, n, cp[q], g_rt); }
             }
-            tp_put(cw, p3); free(sel); free(cd);
+            if (!bad && s->nwc == 2) for (size_t k = 0; k < p3; k++) if (!(fp[0][k] >= 1 && fp[0][k] <= 254) && fp[1][k] >= 1 && fp[1][k] <= 254) { fp[0][k] = fp[1][k]; if (cp[0] && cp[1]) cp[0][k] = cp[1][k]; }   /* (set 0 first; the merged plane in set 0's buffers) */
+            if (!bad) {
+                uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
+                const long seen = dn_gt_reservoir(fp[0], ctu, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
+                nw = seen < c->wpt_n ? (int)seen : c->wpt_n; int amin = 1 << 30, amax = -(1 << 30);
+                for (int k = 0; k < nw; k++) {
+                    const int sv[3] = {sel[k] / (P * P), sel[k] / P % P, sel[k] % P}; int w[3];
+                    for (int d = 0; d < 3; d++) w[d] = y.flip[d] ? P - 1 - sv[y.perm[d]] : sv[y.perm[d]];
+                    const int fine = cd[k] - 1, coarse = cp[0] ? (int)cp[0][sel[k]] - 101 : 0;   /* k = 252 coarse + fine (no coarse array: the code alone) */
+                    wo[4 * k] = w[0]; wo[4 * k + 1] = w[1]; wo[4 * k + 2] = w[2]; wo[4 * k + 3] = 252 * coarse + fine; if (252 * coarse + fine < amin) amin = 252 * coarse + fine; if (252 * coarse + fine > amax) amax = 252 * coarse + fine;
+                }
+                if (nw && !(wk_log++ % 64)) fprintf(stderr, "sampler: GT winding points: absolute winding %.1f .. %.1f turns in the window (%d points)\n", amin / 18.0, amax / 18.0, nw);
+            }
+            for (int q = 0; q < 2; q++) { tp_put(fp[q], p3); tp_put(cp[q], p3); }
+            free(sel); free(cd); if (bad) return -1;
         }
         b->nwpt[i] = nw;
         { static _Atomic unsigned wk, wsum; const unsigned k = atomic_fetch_add(&wk, 1) + 1, ts = atomic_fetch_add(&wsum, (unsigned)nw) + (unsigned)nw;

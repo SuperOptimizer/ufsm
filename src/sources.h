@@ -157,7 +157,9 @@ typedef struct {
                                                               2^lev level-0 voxels of a scan of "um" (RAW.json) 0 easy, 1..255 hard weight): that share of the source's position
                                                               draws takes a cell from the hard cells (villa's hard_fraction; hardspot 2026-11-27) */
     int64_t zb_below; float zb_k;   /* optional "zboost": {"below": N, "k": K}: occupancy cells with z index < N (cells of the occupancy grid, see the log line) are drawn K times as often */
-    z3 *wcodes;  /* optional "wpts": {"set": K}: the mesh codes of the phase onfly set K on the phase's level (sparse: 1..254 on the meshes), the GT winding points of train --distill-nce / --distill-far (sample.c wpt_n) */
+    z3 *wcodes[2], *wcoarse[2]; int nwc;   /* optional "wpts": {"sets": [K, ...]} (<= 2) of the phase onfly sets: the mesh codes (1 + k mod 252, k = round(18 q), sparse: 1..254 on the meshes) and the coarse turn byte
+                              (meshcodes.h, gpu -2) at the window level, direct (no pooling): train --distill-nce / --distill-far's absolute winding points (sample.c wpt_n). A stored
+                              {"root", "key"} u8 array (tests) has no coarse array: k = code - 1 */
     z3 *wind;    /* optional, with a stored phase: the winding mod 14 turns on the same grid (ufsm phase-raster --winding; band.h
                     band_winding), {"band": {..., "phase": {...}, "winding": {"root": ..., "key": ...}}}: the --cond targets / condition */
     /* unlabelled scans (Phase U0, ufsm scanprep): */
