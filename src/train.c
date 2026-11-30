@@ -402,6 +402,7 @@ static int g_hs_z;         /* its planes per slab */
 static int g_ds; static float g_ds_w = 0.5f, g_ds_frac = 1.f; static int g_ds_anneal = 1;   /* --deep-sup K: decoder levels 1..K, weight w^j x frac */
 static const int8_t *emb_host(batch *b);
 static int g_cnd, g_cnd_g[3]; static float g_cnd_drop = 0.5f; static size_t g_cnd_n;   /* mgpu: config.  --cond-fields 1 [--cond-drop 0.5]: unet_cfg.cond_ch = COND_K planes (sample_cond.h) of g_cnd_n bytes a batch */   /* (below: an echo's / replay's distill targets cleared) */
+static float g_centre; static int g_dmask_bv1, g_steps_total;   /* --centre-margin F: the losses only >= F P from every window face; --distill-block A,B: the blanked block grows A -> B (x4 log-linear) over the run */
 static float g_nce_w, g_nce_tau = 0.1f, g_nce_hw = 3.f, g_nce_hr = 21.f, g_nce_pr = 96.f; static int g_nce_n = 4096;   /* --distill-nce W: SupCon of the distill head's cells over the winding mod 4 labels (nce_loss) */
 static int g_distill, g_distill_lev = 3, g_distill_div; static float g_distill_w = 1.f; static float g_distill_pap;   /* --distill-papyrus F: targets only on head cells >= F papyrus */ static size_t g_distill_n;   /* --distill C: a C-channel 1^3 head on decoder level --distill-level
                                                                                                     (cells of g_distill_div^3 window voxels; g_distill_n int8 targets per batch), cosine loss x --distill-weight */
@@ -2626,11 +2627,16 @@ static int ssl_proto_load(gpu_state *d, const char *ckpt) {   /* 1 loaded, 0 no 
 static void nce_loss(gpu_state *d, int P) {
     shape5 se; const float *ye = unet_emb_logits(d->u, &se);
     const int cs = P / se.w, C = se.c; const size_t nc = (size_t)se.d * se.h * se.w;
-    const int n = dn_nce_pick(d->w4, d->wc, d->sidem, g_Pz, P, cs, g_nce_n, ((uint64_t)d->dev << 48) ^ (d->nce_step++ * 0x9E3779B97F4A7C15ull), d->ncei, d->ncec, d->ncex, d->ncecnt);
+    const int n = dn_nce_pick(d->w4, d->wc, d->sidem, g_Pz, P, cs, (int)(g_centre * (float)P), g_nce_n, ((uint64_t)d->dev << 48) ^ (d->nce_step++ * 0x9E3779B97F4A7C15ull), d->ncei, d->ncec, d->ncex, d->ncecnt);
     if (n < 2) { dn_supcon_w(d->nce_e, d->ncec, d->ncex, 0, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, 1, 63, 252, d->nce_ge, d->nce_out, d->nce_scr); return; }
     dn_gather(ye, 0, nc, C, d->ncei, n, d->nce_e, d->nce_nrm);
     dn_supcon_w(d->nce_e, d->ncec, d->ncex, n, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, 1, 63, 252, d->nce_ge, d->nce_out, d->nce_scr);
     dn_scatter_grad(d->nce_e, d->nce_ge, d->nce_nrm, d->ncei, n, C, nc, g_nce_w, d->embg);
+}
+static int dmask_block(int P) {   /* --distill-block A[,B]: the blanked block edge of this step (multiple of 8, >= 8, <= P): A, or growing to B log-linearly over the run */
+    double b = g_dmask_bv;
+    if (g_dmask_bv1 > g_dmask_bv && g_steps_total > 1) { const double t = (double)(g_erf_step - 1) / (double)(g_steps_total - 1); b = g_dmask_bv * pow((double)g_dmask_bv1 / g_dmask_bv, t < 0 ? 0 : t > 1 ? 1 : t); }
+    int v = ((int)(b + 4)) / 8 * 8; if (v < 8) v = 8; if (v > P / 4 * 4) v = P / 4 * 4; return v;
 }
 static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
     shape5 xs = {B, g_xc, d->side >= 0 ? g_Dl : g_Pz, P, P};
@@ -2690,7 +2696,7 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
     else {
         if (train && g_head_slab && (getenv("UFSM_ERF") || (g_erf_every > 0 && d == g_G0 && g_erf_step % g_erf_every == 0 && g_erf_step != g_erf_done)))
             { const shape5 es = {1, xs.c, g_Pz, P, P}; erf_probe(d, es, P, !getenv("UFSM_ERF")); g_erf_done = g_erf_step; }   /* (UFSM_ERF: exits; before ssl_teacher masks the input) */
-        if (train && g_dmask > 0.f) { d->ssl_rs = rmix(d->ssl_rs + 0x9E3779B97F4A7C15ull); nn_ssl_mask(d->x, (int)xbytes(), g_Pz, P, g_dmask_bv, g_dmask, d->ssl_rs); }
+        if (train && g_dmask > 0.f) { d->ssl_rs = rmix(d->ssl_rs + 0x9E3779B97F4A7C15ull); nn_ssl_mask(d->x, (int)xbytes(), g_Pz, P, dmask_block(P), g_dmask, d->ssl_rs); }
         /* (--distill-mask F --distill-block B, base model v0 2026-11-29: the student's CT with F of its B^3 blocks zeroed, the distill targets the
             unmasked teacher's, so the masked blocks' features come from distant context; voxel net, every training window) */
         if (d->ssl_win) ssl_teacher(d, xs, P);   /* --ssl on the voxel net (2026-11-23): the teacher on the whole window, the student's CT masked; the
@@ -2719,6 +2725,7 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         if (!ye) { fprintf(stderr, "distill: no head outputs after the forward\n"); abort(); }
         if ((size_t)se.n * se.c * se.d * se.h * se.w != g_distill_n) {   /* the head's grid must be the targets' (11-26: --lat 4 ran 1/64 of them) */
             fprintf(stderr, "distill: head %d x %d x %dx%dx%d != %zu targets (%d^3 voxels per cell)\n", se.n, se.c, se.d, se.h, se.w, g_distill_n, g_distill_div); abort(); }
+        if (g_centre > 0.f) dn_centre_zero_i8(d->embt, B, g_distill, g_Pz / g_distill_div, P / g_distill_div, ((int)(g_centre * (float)P) + g_distill_div - 1) / g_distill_div);   /* (--centre-margin: the targets only in the central cells) */
         nn_distill_loss(ye, d->embt, se.n, se.c, (size_t)se.d * se.h * se.w, g_distill_w, d->embg, d->embds);
         unet_set_emb_grad(d->u, d->embg);
     }
@@ -2813,6 +2820,10 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         double a = 0, b = 0, ab = 0; for (size_t k = 0; k < l3; k++) { a += h[k]; b += h[l3 + k]; ab += abs((int)h[k] - (int)h[l3 + k]); }
         fprintf(stderr, "verso check (GPU %d) at the loss: mean recto target %.1f, verso target %.1f, |difference| %.1f\n", d->dev, a / l3, b / l3, ab / l3);
         free(h);
+    }
+    if (g_centre > 0.f && train && g_unwrap2) {   /* --centre-margin: the GT planes and the distill targets only in the central region (no supervised voxel lacks context) */
+        const int mg = (int)(g_centre * (float)P);
+        dn_centre_fill(d->sdb, B, g_Pz, P, mg, 255); dn_centre_fill(d->w4, B, g_Pz, P, mg, 255); dn_centre_fill(d->wc, B, g_Pz, P, mg, 255);
     }
     if (g_aff) nn_aff_loss_async(lg, os, 1 + g_verso, d->band, g_aff_off, dice_w, g_aff_lambda, train ? d->gl : nullptr, d->aff_fin);
     if (g_side) {   /* recto / verso side: BCE over known papyrus voxels (B == 1); split: halo planes are the other GPU's */
@@ -4038,7 +4049,8 @@ int cmd_train(int argc, char **argv) {
     {   /* --distill C: a 1^3 head on decoder level --distill-level (default 3, stride 8) predicts the sources' "emb" feature vectors
            (C channels, e.g. PCA-64 dinovol tokens) under a cosine loss of weight --distill-weight; the targets go through the window's
            symmetry and warp like the labels (src/sample_emb.h); a resumed net keeps its head */
-        g_dmask = (float)opt_atof("--distill-mask", opt(argc, argv, "--distill-mask", "0")); g_dmask_bv = opt_atoi("--distill-block", opt(argc, argv, "--distill-block", "128"));
+        g_dmask = (float)opt_atof("--distill-mask", opt(argc, argv, "--distill-mask", "0")); { const char *bs = opt(argc, argv, "--distill-block", "128"); const char *cm = strchr(bs, ','); g_dmask_bv = atoi(bs); g_dmask_bv1 = cm ? atoi(cm + 1) : 0; if (g_dmask_bv < 8 || g_dmask_bv % 4 || (cm && (g_dmask_bv1 < g_dmask_bv || g_dmask_bv1 % 4))) { fprintf(stderr, "--distill-block A[,B]: multiples of 4, A >= 8, B >= A\n"); return 2; } }
+        g_centre = (float)opt_atof("--centre-margin", opt(argc, argv, "--centre-margin", "0")); if (g_centre < 0.f || g_centre >= 0.45f) { fprintf(stderr, "--centre-margin F: 0 .. 0.45 of P\n"); return 2; }
         g_distill = opt_atoi("--distill", opt(argc, argv, "--distill", "0")); g_distill_lev = opt_atoi("--distill-level", opt(argc, argv, "--distill-level", "3"));
         g_distill_w = (float)opt_atof("--distill-weight", opt(argc, argv, "--distill-weight", "1"));
         g_nce_w = (float)opt_atof("--distill-nce", opt(argc, argv, "--distill-nce", "0")); g_nce_tau = (float)opt_atof("--nce-tau", opt(argc, argv, "--nce-tau", "0.1"));
@@ -6117,6 +6129,7 @@ int cmd_train(int argc, char **argv) {
     double acc_kl[8] = {0}, acc_kln[8] = {0};   /* head slabs: the KL (bce - the targets' entropy) of phase / side, rv, normal, wind4, ink, fibre, fibre direction; [7] the phase angle error */
     double *viks = nullptr; double acc_pu = 0, acc_pun = 0, acc_puc = 0; double acc_inkn = 0, vik[2] = {0}, acc_mil = 0, acc_miln = 0, acc_milr = 0, acc_isf = 0, acc_isfn = 0, acc_isfa = 0, acc_isfan = 0, acc_isff = 0, acc_isfw = 0, acc_isfb = 0, acc_isft = 0, acc_isftn = 0, acc_isfs = 0;   /* --ink-mil: raw mean BCE sum / windows with rays / rays */   /* --ink-head: training windows with known ink in the log interval; validation ink bce sum / windows */
     train_unread_flags(argc, argv);
+    g_steps_total = steps;
     for (int step = step0 + 1; step <= steps && !g_stop; step++) {
         g_erf_step = step;
         if (step == step0 + 2 && g_tl_on) { tl_mark("first step"); tl_summary(); }   /* (the first batch's wait + the first step: the kernels' JIT) */

@@ -134,6 +134,26 @@ int main(void) {
         }
         check("scatter d/dy", (l[0] - l[1]) / (2 * eps), gl[v], 1e-4);
     }
+    {   /* ---- --centre-margin / --distill-nce pieces: dn_centre_fill, dn_centre_zero_i8, dn_nce_pick (margin) ---- */
+        const int Pz = 64, P = 64, cs = 4, G = P / cs, mg = 16, n = 2; const size_t p3 = (size_t)Pz * P * P, nc = (size_t)G * G * G;
+        uint8_t *pl = malloc(n * p3), *cw = malloc(n * p3), *cm = malloc(n * p3); memset(pl, 7, n * p3); memset(cw, 3, n * p3); memset(cm, 1, n * p3);
+        uint8_t *dpl = (uint8_t *)up(pl, n * p3), *dcw = (uint8_t *)up(cw, n * p3), *dcm = (uint8_t *)up(cm, n * p3);
+        dn_centre_fill(dpl, n, Pz, P, mg, 255); nn_d2h(pl, dpl, n * p3);
+        long badc = 0; for (int b = 0; b < n; b++) for (int z = 0; z < Pz; z++) for (int y = 0; y < P; y++) for (int x = 0; x < P; x++) {
+            const int in = z >= mg && z < Pz - mg && y >= mg && y < P - mg && x >= mg && x < P - mg; badc += pl[b * p3 + ((size_t)z * P + y) * P + x] != (in ? 7 : 255); }
+        printf("centre fill: %ld wrong voxels\n", badc); if (badc) { printf("  centre fill FAIL\n"); fails++; }
+        int8_t *t8 = malloc(n * 5 * nc); memset(t8, 5, n * 5 * nc); int8_t *dt8 = (int8_t *)up(t8, n * 5 * nc);
+        dn_centre_zero_i8(dt8, n, 5, G, G, mg / cs); nn_d2h(t8, dt8, n * 5 * nc); badc = 0;
+        for (int b = 0; b < n; b++) for (int c = 0; c < 5; c++) for (int z = 0; z < G; z++) for (int y = 0; y < G; y++) for (int x = 0; x < G; x++) {
+            const int in = z >= mg / cs && z < G - mg / cs && y >= mg / cs && y < G - mg / cs && x >= mg / cs && x < G - mg / cs; badc += t8[((size_t)(b * 5 + c) * G + z) * G * G + (size_t)y * G + x] != (in ? 5 : 0); }
+        printf("centre zero: %ld wrong cells\n", badc); if (badc) { printf("  centre zero FAIL\n"); fails++; }
+        int *di = nn_malloc(4096 * 4), *dco = nn_malloc(4096 * 4), *dxy = nn_malloc(4096 * 12), *dcnt = nn_malloc(4); int hi[4096], hc[4096];
+        const int cap = 300, np = dn_nce_pick(dcw, dcw, dcm, Pz, P, cs, mg, cap, 99, di, dco, dxy, dcnt); nn_d2h(hi, di, np * 4); nn_d2h(hc, dco, np * 4); badc = 0;
+        for (int k = 0; k < np; k++) { const int q = hi[k], x = q % G, y = q / G % G, z = q / (G * G); badc += !(z >= mg / cs && z < G - mg / cs && y >= mg / cs && y < G - mg / cs && x >= mg / cs && x < G - mg / cs) || hc[k] != ((3 << 8) | 3); }
+        const int ncen = (G - 2 * (mg / cs)) * (G - 2 * (mg / cs)) * (G - 2 * (mg / cs));
+        printf("nce pick (margin %d): %d of cap %d, %d central cells, %ld outside / wrong code\n", mg, np, cap, ncen, badc);
+        if (badc || np < cap * 9 / 10 || np > cap) { printf("  nce pick FAIL\n"); fails++; }
+    }
     nn_sync();
     printf("%s\n", fails ? "test_dino_loss: FAIL" : "test_dino_loss: OK");
     return fails ? 1 : 0;

@@ -40,8 +40,12 @@ void dn_supcon_r(const float *a, const int *code, const int *xyz, int N, const f
 void dn_supcon_w(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                  float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, int comp, int cpt, int per, float *ga, float *out, float *scratch);
 /* train --distill-nce: the head cells (cs voxels a cell, window Pz x P x P) whose centre voxel has a winding label (w4 < 252, component < 15, mask != 0), a hashed
-   subsample of at most cap: idx (cell index), code (component << 8 | w4), xyz (centre voxel z, y, x); returns the count (cnt_dev: one device int of scratch) */
-int dn_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Pz, int P, int cs, int cap, unsigned long long seed, int *idx, int *code, int *xyz, int *cnt_dev);
+   subsample of at most cap, only cells at least margin voxels from every window face: idx (cell index), code (component << 8 | w4), xyz (centre voxel z, y, x); returns the count (cnt_dev: one device int of scratch) */
+int dn_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Pz, int P, int cs, int margin, int cap, unsigned long long seed, int *idx, int *code, int *xyz, int *cnt_dev);
+/* train --centre-margin: a u8 label plane [n][Pz][P][P] set to val outside the central region (margin voxels cut on every side); the int8 distill targets
+   [n][C][Gz][G][G] zeroed outside the central cells (margin_cells cut on every side) */
+void dn_centre_fill(uint8_t *a, int n, int Pz, int P, int margin, uint8_t val);
+void dn_centre_zero_i8(int8_t *t, int n, int C, int Gz, int G, int margin_cells);
 /* DINO prototype loss: student s [N][D] unit, teacher t [N][D] unit, prototypes W [K][D] (student, raw) and Wt [K][D] (teacher), center [K];
    loss mean_i sum_k -softmax((t_i.ct_k - center_k) / tt) log softmax(s_i.c_k / ts) (c = W / |W|). Writes gs [N][D], gW [K][D], the batch
    mean of the teacher's raw logits into tmean [K]; out[0] loss, out[1] teacher entropy of the batch-mean assignment (nats), out[2] mean

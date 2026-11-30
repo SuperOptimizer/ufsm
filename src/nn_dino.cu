@@ -465,34 +465,59 @@ extern "C" void dn_tile_out_z(const void *lg16, size_t ns, size_t vb, int P, int
    component << 8 | w4 (dn_supcon_w), xyz = the cell centre voxel (z, y, x). ---- */
 __device__ __forceinline__ unsigned long long nce_mix(unsigned long long x) { x += 0x9E3779B97F4A7C15ull; x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull; x = (x ^ (x >> 27)) * 0x94D049BB133111EBull; return x ^ (x >> 31); }
 __device__ __forceinline__ bool nce_valid(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, size_t v) { return w4[v] < 252 && comp[v] < 15 && m[v] != 0; }
-__global__ void k_nce_count(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, int *cnt) {
+__device__ __forceinline__ bool nce_central(int z, int y, int x, int Gz, int G, int mc) { return z >= mc && z < Gz - mc && y >= mc && y < G - mc && x >= mc && x < G - mc; }
+__global__ void k_nce_count(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, int mc, int *cnt) {
     const long long total = (long long)Gz * G * G;
     for (long long q = blockIdx.x * (long long)blockDim.x + threadIdx.x; q < total; q += (long long)gridDim.x * blockDim.x) {
         const int x = (int)(q % G), y = (int)((q / G) % G), z = (int)(q / ((long long)G * G));
-        if (nce_valid(w4, comp, m, ((size_t)(z * cs + cs / 2) * P + y * cs + cs / 2) * P + x * cs + cs / 2)) atomicAdd(cnt, 1);
+        if (nce_central(z, y, x, Gz, G, mc) && nce_valid(w4, comp, m, ((size_t)(z * cs + cs / 2) * P + y * cs + cs / 2) * P + x * cs + cs / 2)) atomicAdd(cnt, 1);
     }
 }
-__global__ void k_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, float keep, unsigned long long seed, int cap,
+__global__ void k_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, int mc, float keep, unsigned long long seed, int cap,
                            int *cnt, int *idx, int *code, int *xyz) {
     const long long total = (long long)Gz * G * G;
     for (long long q = blockIdx.x * (long long)blockDim.x + threadIdx.x; q < total; q += (long long)gridDim.x * blockDim.x) {
         const int x = (int)(q % G), y = (int)((q / G) % G), z = (int)(q / ((long long)G * G));
         const int vz = z * cs + cs / 2, vy = y * cs + cs / 2, vx = x * cs + cs / 2; const size_t v = ((size_t)vz * P + vy) * P + vx;
-        if (!nce_valid(w4, comp, m, v)) continue;
+        if (!nce_central(z, y, x, Gz, G, mc) || !nce_valid(w4, comp, m, v)) continue;
         if (keep < 1.f && (float)(nce_mix(seed ^ (unsigned long long)q) >> 40) * (1.f / 16777216.f) >= keep) continue;
         const int k = atomicAdd(cnt, 1); if (k >= cap) continue;
         idx[k] = (int)q; code[k] = ((int)comp[v] << 8) | (int)w4[v]; xyz[3 * k] = vz; xyz[3 * k + 1] = vy; xyz[3 * k + 2] = vx;
     }
 }
-extern "C" int dn_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Pz, int P, int cs, int cap, unsigned long long seed, int *idx, int *code, int *xyz, int *cnt_dev) {
-    const int Gz = Pz / cs, G = P / cs; const long long total = (long long)Gz * G * G;
+extern "C" int dn_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Pz, int P, int cs, int margin, int cap, unsigned long long seed, int *idx, int *code, int *xyz, int *cnt_dev) {
+    const int Gz = Pz / cs, G = P / cs, mc = (margin + cs - 1) / cs; const long long total = (long long)Gz * G * G;
     int valid = 0, n = 0;
     cudaMemsetAsync(cnt_dev, 0, 4);
-    k_nce_count<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, cnt_dev);
+    k_nce_count<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, mc, cnt_dev);
     cudaMemcpy(&valid, cnt_dev, 4, cudaMemcpyDeviceToHost);
     if (valid <= 1) return 0;
     cudaMemsetAsync(cnt_dev, 0, 4);
-    k_nce_pick<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, valid <= cap ? 1.f : (float)cap / (float)valid, seed, cap, cnt_dev, idx, code, xyz);
+    k_nce_pick<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, mc, valid <= cap ? 1.f : (float)cap / (float)valid, seed, cap, cnt_dev, idx, code, xyz);
     cudaMemcpy(&n, cnt_dev, 4, cudaMemcpyDeviceToHost);
     return n < cap ? n : cap;
+}
+
+/* ---- train --centre-margin (2026-11-30): losses only on the central region of a window (margin voxels cut on every side), so no supervised voxel lacks context.
+   dn_centre_fill: a u8 label plane [n][Pz][P][P] set to val outside the centre; dn_centre_zero_i8: the distill targets int8 [n][C][Gz][G][G] zeroed outside the
+   central cells (a cell is central when its whole extent is: cell index in [ceil(margin / cs), G - ceil(margin / cs))) ---- */
+__global__ void k_centre_fill(uint8_t *a, int n, int Pz, int P, int mz, int my, uint8_t val) {
+    const size_t p3 = (size_t)Pz * P * P, total = (size_t)n * p3;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i % p3; const int x = (int)(r % P), y = (int)((r / P) % P), z = (int)(r / ((size_t)P * P));
+        if (z < mz || z >= Pz - mz || y < my || y >= P - my || x < my || x >= P - my) a[i] = val;
+    }
+}
+extern "C" void dn_centre_fill(uint8_t *a, int n, int Pz, int P, int margin, uint8_t val) {
+    if (margin > 0) k_centre_fill<<<nb_of((long long)n * Pz * P * P, 256), 256>>>(a, n, Pz, P, margin, margin, val);
+}
+__global__ void k_centre_zero_i8(int8_t *t, int n, int C, int Gz, int G, int mc) {
+    const size_t cells = (size_t)Gz * G * G, total = (size_t)n * C * cells;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i % cells; const int x = (int)(r % G), y = (int)((r / G) % G), z = (int)(r / ((size_t)G * G));
+        if (z < mc || z >= Gz - mc || y < mc || y >= G - mc || x < mc || x >= G - mc) t[i] = 0;
+    }
+}
+extern "C" void dn_centre_zero_i8(int8_t *t, int n, int C, int Gz, int G, int margin_cells) {
+    if (margin_cells > 0) k_centre_zero_i8<<<nb_of((long long)n * C * Gz * G * G, 256), 256>>>(t, n, C, Gz, G, margin_cells);
 }
