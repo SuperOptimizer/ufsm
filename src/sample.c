@@ -3739,8 +3739,10 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
             if (!bad) {
                 uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
                 const float gate = (float)(s->pap_level > 0 ? s->pap_level : s->iso);
-                const long seen = spatial.active ? sample_wpt_warp(fp[0], ctu, P, gate, y.perm, y.flip, &spatial, c->wpt_n, &wr, wpt_rnext, sel, cd, srcv)
-                                                 : dn_gt_reservoir(fp[0], ctu, P, 0, gate, c->wpt_n, &wr, wpt_rnext, sel, cd);
+                const uint8_t *gct = grec ? b->ct8 + (size_t)i * p3 : ctu;   /* (--gpu-aug: ctu holds only the 0 / 1 zero set by now, so the papyrus gate
+                                                                   dropped every point; ct8 = the bytes as read: 11-30, t9rf) */
+                const long seen = spatial.active ? sample_wpt_warp(fp[0], gct, P, gate, y.perm, y.flip, &spatial, c->wpt_n, &wr, wpt_rnext, sel, cd, srcv)
+                                                 : dn_gt_reservoir(fp[0], gct, P, 0, gate, c->wpt_n, &wr, wpt_rnext, sel, cd);
                 if (seen < 0) bad = 1;
                 nw = seen <= 0 ? 0 : seen < c->wpt_n ? (int)seen : c->wpt_n; int amin = 1 << 30, amax = -(1 << 30);
                 for (int k = 0; k < nw; k++) {
@@ -3758,7 +3760,12 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
         }
         b->nwpt[i] = nw;
         { static _Atomic unsigned wk, wsum; const unsigned k = atomic_fetch_add(&wk, 1) + 1, ts = atomic_fetch_add(&wsum, (unsigned)nw) + (unsigned)nw;
-          if (k % 64 == 1) fprintf(stderr, "sampler: GT winding points: window %u has %d (mean %.0f of <= %d over %u windows)\n", k, nw, (double)ts / k, c->wpt_n, k); }
+          if (k % 64 == 1) fprintf(stderr, "sampler: GT winding points: window %u has %d (mean %.0f of <= %d over %u windows)\n", k, nw, (double)ts / k, c->wpt_n, k);
+          const char *wl = getenv("UFSM_WPT_LOG");   /* "DMIN,DMAX" (diagnostics, 11-30): every window's points and the point pairs DMIN..DMAX voxels apart (all pairs) */
+          if (wl) { double dmn = 0, dmx = 0; long np = 0; if (sscanf(wl, "%lf,%lf", &dmn, &dmx) == 2) for (int p = 0; p < nw; p++) for (int q = p + 1; q < nw; q++) {
+                        const int32_t *a = b->wpt + ((size_t)i * c->wpt_n + p) * 4, *e = b->wpt + ((size_t)i * c->wpt_n + q) * 4;
+                        const double dz = a[0] - e[0], dy = a[1] - e[1], dx = a[2] - e[2], d2 = dz * dz + dy * dy + dx * dx; np += d2 >= dmn * dmn && d2 <= dmx * dmx; }
+                    fprintf(stderr, "wpt-log: window %u source %s level %d warp %d points %d pairs %ld\n", k, s->name, l, spatial.active, nw, np); } }
     }
     if (c->emb_ch) {   /* train --distill: the feature targets through the same symmetry and warp (none on crushed / torn / re-bent windows) */
         const size_t ge = (size_t)(Pz / c->emb_div) * (P / c->emb_div) * (P / c->emb_div);
