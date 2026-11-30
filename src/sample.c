@@ -3738,7 +3738,8 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
             if (!bad && s->nwc == 2) for (size_t k = 0; k < p3; k++) if (!(fp[0][k] >= 1 && fp[0][k] <= 254) && fp[1][k] >= 1 && fp[1][k] <= 254) { fp[0][k] = fp[1][k]; if (cp[0] && cp[1]) cp[0][k] = cp[1][k]; }   /* (set 0 first; the merged plane in set 0's buffers) */
             if (!bad) {
                 uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
-                const long seen = dn_gt_reservoir(fp[0], ctu, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
+                const uint8_t *gct = grec ? b->ct8 + (size_t)i * p3 : ctu;   /* (--gpu-aug: ctu holds only the 0 / 1 zero set by now, so the papyrus gate dropped every point: the bytes as read, ct8; found by topoloss 11-30) */
+                const long seen = dn_gt_reservoir(fp[0], gct, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
                 nw = seen < c->wpt_n ? (int)seen : c->wpt_n; int amin = 1 << 30, amax = -(1 << 30);
                 for (int k = 0; k < nw; k++) {
                     const int sv[3] = {sel[k] / (P * P), sel[k] / P % P, sel[k] % P}; int w[3];
