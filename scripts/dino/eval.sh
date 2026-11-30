@@ -25,7 +25,9 @@ case "$X" in
   *.pt) [ -s "$F" ] || $U dinovol-probe pfeats --ckpt "$X" --root "$ROOT" --key "$KEY2" --points "$PTS" --out "$F.tmp" --stats-dir "$OUT/stats" --gpu 0 \
           --gpu-mem "${GPUMEM:-8}" --threads "${THREADS:-8}" ${EXTRA:-} > "$LOG" 2>&1 && mv "$F.tmp" "$F";;
   *.ckpt) M=--emb\ 1; [ "$MODE" = trunk ] && M=--trunk\ 1
-          [ -s "$F" ] || $U dino-pfeats "$X" "$ROOT" "$KEY0" --norm window $M --interp 1 --pt-scale 4 --pool 4 --tile 440 --halo 32 --points "$PTS" \
+          LEVEL=${LEVEL:-0}   # 0: a 2.4 um net on the 9.6 um point grid (CT/0, --pt-scale 4 --pool 4, tile 440); 2: a 9.6 um net (CT/2, scale 1, pool 1, tile 254 = a P 320 window)
+          if [ "$LEVEL" = 2 ]; then KC=$KEY2; PS=1; PL=1; TL=${TILE:-254}; else KC=$KEY0; PS=4; PL=4; TL=${TILE:-440}; fi
+          [ -s "$F" ] || $U dino-pfeats "$X" "$ROOT" "$KC" --norm window $M --interp 1 --pt-scale $PS --pool $PL --tile $TL --halo 32 --points "$PTS" \
             --out "$F.tmp" --threads "${THREADS:-12}" ${EXTRA:-} > "$LOG" 2>&1 && mv "$F.tmp" "$F";;
   *) echo "eval.sh: $X is not a .ckpt / .pt / .dvf"; exit 2;;
 esac
