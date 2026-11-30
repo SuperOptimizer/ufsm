@@ -405,11 +405,11 @@ static int g_hs_z;         /* its planes per slab */
 static int g_ds; static float g_ds_w = 0.5f, g_ds_frac = 1.f; static int g_ds_anneal = 1;   /* --deep-sup K: decoder levels 1..K, weight w^j x frac */
 static const int8_t *emb_host(batch *b);
 static int g_cnd, g_cnd_g[3]; static float g_cnd_drop = 0.5f; static size_t g_cnd_n;   /* mgpu: config.  --cond-fields 1 [--cond-drop 0.5]: unet_cfg.cond_ch = COND_K planes (sample_cond.h) of g_cnd_n bytes a batch */   /* (below: an echo's / replay's distill targets cleared) */
-static int g_wpt_cap;   /* sample_cfg.wpt_n: the GT winding points per window (--distill-nce / --distill-far) */
-static float g_centre; static int g_dmask_bv1, g_steps_total;   /* --centre-margin F: the losses only >= F P from every window face; --distill-block A,B: the blanked block grows A -> B (x4 log-linear) over the run */
-static float g_nce_w, g_nce_tau = 0.1f, g_nce_hw = 3.f, g_nce_hr = 21.f, g_nce_pr = 96.f; static int g_nce_n = 4096;
-static float g_far_scale = 16.f, g_far_delta = 0.25f;   /* --far-scale S (turns per potential unit), --far-delta (Huber, in units of S) */
-static float g_far_w, g_far_dmin = 104.f, g_far_dmax = 312.f, g_far_lr = 1e-3f; static int g_far_n = 2048, g_far_pairs = 2048, g_far_h = 128;   /* --distill-far W: the far-pair winding-difference head on the distill head's cells (far_step) */   /* --distill-nce W: SupCon of the distill head's cells over the winding mod 4 labels (nce_loss) */
+static int g_wpt_cap;   /* mgpu: config -- sample_cfg.wpt_n: the GT winding points per window (--distill-nce / --distill-far) */
+static float g_centre; static int g_dmask_bv1, g_steps_total;   /* mgpu: config -- --centre-margin F: the losses only >= F P from every window face; --distill-block A,B: the blanked block grows A -> B (x4 log-linear) over the run */
+static float g_nce_w, g_nce_tau = 0.1f, g_nce_hw = 3.f, g_nce_hr = 21.f, g_nce_pr = 96.f; static int g_nce_n = 4096;   /* mgpu: config -- --distill-nce W and its --nce-tau / -hw / -hr / -pr / -n (nce_loss) */
+static float g_far_scale = 16.f, g_far_delta = 0.25f;   /* mgpu: config -- --far-scale S (turns per potential unit), --far-delta (Huber, in units of S) */
+static float g_far_w, g_far_dmin = 104.f, g_far_dmax = 312.f, g_far_lr = 1e-3f; static int g_far_n = 2048, g_far_pairs = 2048, g_far_h = 128;   /* mgpu: config -- --distill-far W: the far-pair winding-difference head on the distill head's cells (far_step) */   /* --distill-nce W: SupCon of the distill head's cells over the winding mod 4 labels (nce_loss) */
 static int g_distill, g_distill_lev = 3, g_distill_div; static float g_distill_w = 1.f; static float g_distill_pap;   /* --distill-papyrus F: targets only on head cells >= F papyrus */ static size_t g_distill_n;   /* --distill C: a C-channel 1^3 head on decoder level --distill-level
                                                                                                     (cells of g_distill_div^3 window voxels; g_distill_n int8 targets per batch), cosine loss x --distill-weight */
 static ssl_heads g_sslh; static float g_sslh_w[SSLH_MAX]; static const char *g_sslh_name[SSLH_MAX];   /* --ssl-heads LIST (--ssl-ink W: "ink:W"): gated mean-teacher
