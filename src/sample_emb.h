@@ -26,3 +26,12 @@ size_t sample_emb_papyrus(int C, int div, int Pz, int P, const int perm[3], cons
 /* (counts of sample_emb_papyrus over all windows: targeted cells cleared / kept; train reports the share) */
 #include <stdatomic.h>
 extern _Atomic size_t g_emb_pap_cleared, g_emb_pap_kept;
+/* the GT winding points of a WARPED window (2026-11-30, t9rf arm C; rv-dinodist's sketch): instead of an inverse warp, the window's
+   candidate points (every WPT_DIV-th voxel per axis, the centre of each WPT_DIV^3 cell, window frame) are pulled to the source window
+   (sample_emb_coords: the warp's pull, then the cube symmetry: the same map the device applies to the CT channel), and take the code of
+   the nearest labelled voxel (codes 1..254, CT > gate when gate >= 0) within +-1 source voxel of the pulled position; none outside the
+   window. A reservoir of up to cap candidates; sel[k] = the window voxel ((z P + y) P + x, the cell centre), code[k] and src[k] = the
+   source voxel index (its coarse byte). Returns the candidates seen (min(seen, cap) kept); a
+   P^3 window (Pz == P), every WPT_DIV = 4th voxel; rnext the caller's generator (sample.c wpt_rnext); -1 on an allocation failure. */
+long sample_wpt_warp(const uint8_t *codes, const uint8_t *ct, int P, float gate, const int perm[3], const int flip[3], const spatial_aug *sa,
+                     int cap, uint64_t *rs, uint64_t (*rnext)(uint64_t *), int *sel, int *code, int *src);

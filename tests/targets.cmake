@@ -96,6 +96,7 @@ ufsm_exe(test_density_lambda SUITE tests/test_density_lambda.c OBJS unet json za
          make_wind_fixture)
 ufsm_exe(test_dino_loss SUITE tests/test_dino_loss.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_dino_pts SUITE tests/test_dino_pts.c LIBS LDLIBS m)
+ufsm_exe(test_wpt_warp SUITE tests/test_wpt_warp.c OBJS CORE NN LP LIBS LDLIBS CUDA m)
 ufsm_exe(test_dn_dk SUITE tests/test_dn_dk.c OBJS dn_dk LIBS m)
 ufsm_exe(test_dn_far SUITE tests/test_dn_far.c OBJS dn_far LIBS m)
 ufsm_exe(test_dn_pot SUITE tests/test_dn_pot.c OBJS dn_pot LIBS m)

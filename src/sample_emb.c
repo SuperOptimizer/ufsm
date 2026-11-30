@@ -161,3 +161,43 @@ size_t sample_emb_papyrus(int C, int div, int Pz, int P, const int perm[3], cons
     free(V); if (kept) *kept = left;
     return cleared;
 }
+
+#define WPT_DIV 4   /* (sample_emb.h: sample_wpt_warp) */
+long sample_wpt_warp(const uint8_t *codes, const uint8_t *ct, int P, float gate, const int perm[3], const int flip[3], const spatial_aug *sa,
+                     int cap, uint64_t *rs, uint64_t (*rnext)(uint64_t *), int *sel, int *code, int *src) {
+    const int G = P / WPT_DIV; const size_t ng = (size_t)G * G * G;
+    float *V = malloc(ng * 3 * sizeof *V); if (!V) return -1;
+    {   /* sample_emb_coords' map at the integer cell centre WPT_DIV g + WPT_DIV / 2 (the row's voxel; its own centres sit half a voxel lower) */
+        const int warp = sa && sa->active; const double c = .5 * (P - 1);
+        for (size_t g = 0; g < ng; g++) {
+            const double u[3] = {WPT_DIV * (double)(g / ((size_t)G * G)) + WPT_DIV / 2, WPT_DIV * (double)(g / G % G) + WPT_DIV / 2, WPT_DIV * (double)(g % G) + WPT_DIV / 2};
+            double U[3];
+            if (warp) {
+                double v[3], w[3];
+                for (int d = 0; d < 3; d++) v[d] = u[d] - c - sa->amplitude[d] * sin(sa->frequency * u[d] + sa->phase[d]);
+                for (int d = 0; d < 3; d++) w[d] = sa->R[0][d] * v[0] + sa->R[1][d] * v[1] + sa->R[2][d] * v[2];
+                for (int d = 0; d < 3; d++) U[d] = c + sa->scale * (sa->affine ? sa->A[d][0] * w[0] + sa->A[d][1] * w[1] + sa->A[d][2] * w[2] : w[d]);
+            } else for (int d = 0; d < 3; d++) U[d] = u[d];
+            for (int d = 0; d < 3; d++) V[3 * g + perm[d]] = (float)(flip[d] ? P - 1 - U[d] : U[d]);
+        }
+    }
+    long seen = 0;
+    for (size_t g = 0; g < ng; g++) {
+        const float *v = V + 3 * g; const int c0[3] = {(int)lrintf(v[0]), (int)lrintf(v[1]), (int)lrintf(v[2])};
+        int best = -1; float bd = 1e9f;
+        for (int dz = -1; dz <= 1; dz++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            const int z = c0[0] + dz, y = c0[1] + dy, x = c0[2] + dx;
+            if (z < 0 || y < 0 || x < 0 || z >= P || y >= P || x >= P) continue;
+            const size_t q = ((size_t)z * P + y) * P + x; const int cc = codes[q];
+            if (!cc || cc == 255 || (gate >= 0 && ct[q] <= gate)) continue;
+            const float d = (z - v[0]) * (z - v[0]) + (y - v[1]) * (y - v[1]) + (x - v[2]) * (x - v[2]);
+            if (d < bd) { bd = d; best = (int)q; }
+        }
+        if (best < 0) continue;
+        long k = seen++;
+        if (k >= cap) { k = (long)(rnext(rs) % (uint64_t)seen); if (k >= cap) continue; }
+        const int gz = (int)(g / ((size_t)G * G)), gy = (int)(g / G % G), gx = (int)(g % G), h = WPT_DIV / 2;
+        sel[k] = (int)((((size_t)(WPT_DIV * gz + h) * P) + (WPT_DIV * gy + h)) * P + (WPT_DIV * gx + h)); code[k] = codes[best]; src[k] = best;
+    }
+    free(V); return seen;
+}

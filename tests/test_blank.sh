@@ -4,6 +4,7 @@
 # block growing A -> B), the losses at lr 0 differ from the unblanked run from step 1 (the net sees the mask; the labels are kept), the CT
 # slab rewrite is off (it would undo the mask under the head). --centre-margin 0.25 on unwrap2 through the head-slab path changes the
 # losses at lr 0 (11-30: the fill ran after the head-slab pass returned, so the margin was ignored there). --blank with --distill-mask refused.
+# --pot-w on the latent net with every window warped: points through the warp, a finite far term (below).
 # Usage: test_blank.sh UFSM MAKE_WIND_FIXTURE DIR
 set -eu
 U=$(readlink -f "$1"); MF=$(readlink -f "$2"); D=$3
@@ -27,4 +28,14 @@ losses() { grep '^step ' "$1" | sed -E 's/[0-9.]+ ?(ms|s)\b//g; s/(lr|mlr|t|it\/
 [ "$(losses a.log | head -1)" != "$(losses c.log | head -1)" ] || fail "--centre-margin: the same step-1 losses as the plain run (the margin did not reach the head-slab losses)"
 grep -iE '^step .*(nan|inf)' b.log c.log && fail "non-finite losses"
 ! "$U" train fx/sources.json --out d "${C[@]}" "${L[@]}" --blank 16,32,0.25 --distill-mask 0.5 > d.log 2>&1 || fail "--blank with --distill-mask accepted"
+# --pot-w (the far-pair potential on a fresh target-free head) on the same latent net, every window warped (--rotate-p 1 --elastic-p 1):
+# the GT winding points through the warp (sample_wpt_warp; before 11-30 a warped window had none), a finite "far" term on the step lines
+sed 's#"weight": 1,#"weight": 1, "wpts": {"root": "'"$(pwd)"'/fx/phase0", "key": "0"},#' fx/sources.json > src-w.json
+grep -q '"wpts"' src-w.json || fail "sources edit"
+L2=(--widths 16,32,64 --lat 4 --lat-basis "$D/basis.lcb" --lat-c 29 --lat-step 0.25 --lat-guide 3 --fstem 16 --fstem-drop 0 --steps 4)
+"$U" train src-w.json --out e "${C[@]}" "${L2[@]}" --distill-level 1 --pot-w 0.3 --far-dmin 8 --far-dmax 60 --far-n 512 --rotate-deg 20 --rotate-p 1 --elastic-p 1 --blank 16,32,0.25 > e.log 2>&1 || fail "--pot-w ($D/e.log)"
+fl=$(grep '^step' e.log | grep ' far ' | tail -1); [ -n "$fl" ] || fail "no far term on the step lines ($D/e.log)"
+fv=$(echo "$fl" | grep -oE ' far [-0-9.a-z]+' | grep -oE '[-0-9.a-z]+$'); fp=$(echo "$fl" | grep -oE '[0-9.]+ pairs' | grep -oE '[0-9.]+')
+awk -v l="$fv" -v p="$fp" 'BEGIN{exit !(l == l + 0 && l + 0 < 1e6 && p > 0)}' || fail "far loss not finite or no pairs: $fl"
+grep -qE 'GT winding points: window [0-9]+ has [1-9]' e.log || fail "no GT winding points in the warped windows ($D/e.log)"
 echo "test_blank: ok ($(grep '^blank check' b.log | head -1 | cut -c1-80); centre margin reaches the losses)"

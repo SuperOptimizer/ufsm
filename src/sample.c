@@ -3729,8 +3729,8 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
     }
     if (c->wpt_n) {   /* train --distill-nce / --distill-far: the GT winding points (mesh codes on papyrus, the ABSOLUTE winding k = round(18 q): fine code + coarse turn byte), a reservoir of the window's labelled voxels, through the symmetry */
         int32_t *wo = b->wpt + (size_t)i * c->wpt_n * 4; int nw = 0; b->nwpt[i] = 0;
-        if (s->nwc && Pz == P && !spatial.active && !crushed && !torn && !curved && !delam) {
-            uint8_t *fp[2] = {nullptr, nullptr}, *cp[2] = {nullptr, nullptr}; int *sel = malloc((size_t)c->wpt_n * 4), *cd = malloc((size_t)c->wpt_n * 4), bad = !sel || !cd;
+        if (s->nwc && Pz == P && !crushed && !torn && !curved && !delam) {   /* (a warped window: sample_wpt_warp, 11-30) */
+            uint8_t *fp[2] = {nullptr, nullptr}, *cp[2] = {nullptr, nullptr}; int *sel = malloc((size_t)c->wpt_n * 4), *cd = malloc((size_t)c->wpt_n * 4), *srcv = spatial.active ? malloc((size_t)c->wpt_n * 4) : nullptr, bad = !sel || !cd || (spatial.active && !srcv);
             for (int q = 0; q < s->nwc && !bad; q++) {
                 fp[q] = tp_get(p3, 0); bad = !fp[q] || z3_read(s->wcodes[q], o, n, fp[q], g_rt);
                 if (!bad && s->wcoarse[q]) { cp[q] = tp_get(p3, 0); bad = !cp[q] || z3_read(s->wcoarse[q], o, n, cp[q], g_rt); }
@@ -3738,18 +3738,23 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
             if (!bad && s->nwc == 2) for (size_t k = 0; k < p3; k++) if (!(fp[0][k] >= 1 && fp[0][k] <= 254) && fp[1][k] >= 1 && fp[1][k] <= 254) { fp[0][k] = fp[1][k]; if (cp[0] && cp[1]) cp[0][k] = cp[1][k]; }   /* (set 0 first; the merged plane in set 0's buffers) */
             if (!bad) {
                 uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
-                const long seen = dn_gt_reservoir(fp[0], ctu, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
-                nw = seen < c->wpt_n ? (int)seen : c->wpt_n; int amin = 1 << 30, amax = -(1 << 30);
+                const float gate = (float)(s->pap_level > 0 ? s->pap_level : s->iso);
+                const long seen = spatial.active ? sample_wpt_warp(fp[0], ctu, P, gate, y.perm, y.flip, &spatial, c->wpt_n, &wr, wpt_rnext, sel, cd, srcv)
+                                                 : dn_gt_reservoir(fp[0], ctu, P, 0, gate, c->wpt_n, &wr, wpt_rnext, sel, cd);
+                if (seen < 0) bad = 1;
+                nw = seen <= 0 ? 0 : seen < c->wpt_n ? (int)seen : c->wpt_n; int amin = 1 << 30, amax = -(1 << 30);
                 for (int k = 0; k < nw; k++) {
                     const int sv[3] = {sel[k] / (P * P), sel[k] / P % P, sel[k] % P}; int w[3];
-                    for (int d = 0; d < 3; d++) w[d] = y.flip[d] ? P - 1 - sv[y.perm[d]] : sv[y.perm[d]];
-                    const int fine = cd[k] - 1, coarse = cp[0] ? (int)cp[0][sel[k]] - 101 : 0;   /* k = 252 coarse + fine (no coarse array: the code alone) */
+                    if (spatial.active) for (int d = 0; d < 3; d++) w[d] = sv[d];   /* (sample_wpt_warp: already the window frame) */
+                    else for (int d = 0; d < 3; d++) w[d] = y.flip[d] ? P - 1 - sv[y.perm[d]] : sv[y.perm[d]];
+                    const int sq = spatial.active ? srcv[k] : sel[k];
+                    const int fine = cd[k] - 1, coarse = cp[0] ? (int)cp[0][sq] - 101 : 0;   /* k = 252 coarse + fine (no coarse array: the code alone) */
                     wo[4 * k] = w[0]; wo[4 * k + 1] = w[1]; wo[4 * k + 2] = w[2]; wo[4 * k + 3] = 252 * coarse + fine; if (252 * coarse + fine < amin) amin = 252 * coarse + fine; if (252 * coarse + fine > amax) amax = 252 * coarse + fine;
                 }
                 if (nw && !(wk_log++ % 64)) fprintf(stderr, "sampler: GT winding points: absolute winding %.1f .. %.1f turns in the window (%d points)\n", amin / 18.0, amax / 18.0, nw);
             }
             for (int q = 0; q < 2; q++) { tp_put(fp[q], p3); tp_put(cp[q], p3); }
-            free(sel); free(cd); if (bad) return -1;
+            free(sel); free(cd); free(srcv); if (bad) return -1;
         }
         b->nwpt[i] = nw;
         { static _Atomic unsigned wk, wsum; const unsigned k = atomic_fetch_add(&wk, 1) + 1, ts = atomic_fetch_add(&wsum, (unsigned)nw) + (unsigned)nw;

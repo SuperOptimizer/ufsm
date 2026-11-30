@@ -409,6 +409,7 @@ static int g_wpt_cap;   /* sample_cfg.wpt_n: the GT winding points per window (-
 static float g_centre; static int g_dmask_bv1, g_steps_total;   /* --centre-margin F: the losses only >= F P from every window face; --distill-block A,B: the blanked block grows A -> B (x4 log-linear) over the run */
 static float g_nce_w, g_nce_tau = 0.1f, g_nce_hw = 3.f, g_nce_hr = 21.f, g_nce_pr = 96.f; static int g_nce_n = 4096;
 static float g_far_scale = 16.f, g_far_delta = 0.25f;   /* --far-scale S (turns per potential unit), --far-delta (Huber, in units of S) */
+static int g_pot_only;   /* mgpu: config. --pot-w W without --distill: the far-pair potential on a fresh target-free head (2026-11-30, t9rf arm C) */
 static float g_far_w, g_far_dmin = 104.f, g_far_dmax = 312.f, g_far_lr = 1e-3f; static int g_far_n = 2048, g_far_pairs = 2048, g_far_h = 128;   /* --distill-far W: the far-pair winding-difference head on the distill head's cells (far_step) */   /* --distill-nce W: SupCon of the distill head's cells over the winding mod 4 labels (nce_loss) */
 static int g_distill, g_distill_lev = 3, g_distill_div; static float g_distill_w = 1.f; static float g_distill_pap;   /* --distill-papyrus F: targets only on head cells >= F papyrus */ static size_t g_distill_n;   /* --distill C: a C-channel 1^3 head on decoder level --distill-level
                                                                                                     (cells of g_distill_div^3 window voxels; g_distill_n int8 targets per batch), cosine loss x --distill-weight */
@@ -2807,6 +2808,11 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         const int mg = (int)(g_centre * (float)P);
         dn_centre_fill(d->sdb, B, g_Pz, P, mg, 255); dn_centre_fill(d->w4, B, g_Pz, P, mg, 255); dn_centre_fill(d->wc, B, g_Pz, P, mg, 255);
     }
+    if (g_head_slab && train && g_distill && g_unwrap2) {   /* (11-30: the head-slab path returns below, before the whole-window losses: the
+                                                                 GT-point terms on the distill head's cells here, after its cosine gradient) */
+        if (g_nce_w > 0.f) nce_loss(d, P);
+        if (g_far_w > 0.f) far_step(d, P);
+    }
     if (g_head_slab) {   /* the head per z-slab: the loss statistics now, the gradients in the backward (head_slab_cb) */
         int prof = ufsm_env_on("UFSM_PROF");
         if (prof) nn_prof_begin(6);
@@ -2954,8 +2960,8 @@ static void run_batch(gpu_state *d, int B, int P, float dice_w, int train) {
         if (g_unwrap2)   /* the winding mod 4, gauge-free, over the phase mask (its halo planes zeroed above) */
             nn_wind4_loss((const char *)lg + (size_t)g_w4_ch * l3 * le, (const char *)lg + (size_t)(g_w4_ch + 1) * l3 * le, d->w4, d->wc, d->sidem, l3, d->w4ds, d->w4fin, g_w4_lambda,
                           train ? (char *)d->gl + (size_t)g_w4_ch * l3 * eb : nullptr, train ? (char *)d->gl + (size_t)(g_w4_ch + 1) * l3 * eb : nullptr);
-        if (g_nce_w > 0.f && train && g_distill && g_unwrap2) nce_loss(d, P);
-        if (g_far_w > 0.f && train && g_distill && g_unwrap2) far_step(d, P);
+        if (g_nce_w > 0.f && train && g_distill && g_unwrap2 && !g_head_slab) nce_loss(d, P);
+        if (g_far_w > 0.f && train && g_distill && g_unwrap2 && !g_head_slab) far_step(d, P);
     }
     if (g_cond) {   /* the winding mod 14 / mod 2 heads (unknown winding, and samples drawn without a condition, are masked) */
         const size_t l3 = (size_t)os.d * os.h * os.w, eb = g_g16 ? 2 : 4, le = unet_logits_h16(d->u) ? 2 : 4;
@@ -4122,16 +4128,22 @@ int cmd_train(int argc, char **argv) {
         g_centre = (float)opt_atof("--centre-margin", opt(argc, argv, "--centre-margin", "0")); if (g_centre < 0.f || g_centre >= 0.45f) { fprintf(stderr, "--centre-margin F: 0 .. 0.45 of P\n"); return 2; }
         g_distill = opt_atoi("--distill", opt(argc, argv, "--distill", "0")); g_distill_lev = opt_atoi("--distill-level", opt(argc, argv, "--distill-level", "3"));
         g_distill_w = (float)opt_atof("--distill-weight", opt(argc, argv, "--distill-weight", "1"));
+        if (opt(argc, argv, "--pot-w", nullptr)) {   /* --pot-w W (2026-11-30): the absolute-winding far-pair potential (dn_pot, --distill-far's loss) on any
+            unwrap2 net, the latent one included: without --distill, a fresh 32-channel head on decoder level --distill-level with no feature targets
+            (the cosine at weight 0, no "emb" sources), its cells' gradient from the pair loss alone. The pair options (--far-*) as --distill-far. */
+            if (opt(argc, argv, "--distill-far", nullptr)) { fprintf(stderr, "--pot-w: not with --distill-far (the same loss)\n"); return 2; }
+            if (!g_distill) { g_distill = 32; g_distill_w = 0.f; g_pot_only = 1; }
+        }
         g_nce_w = (float)opt_atof("--distill-nce", opt(argc, argv, "--distill-nce", "0")); g_nce_tau = (float)opt_atof("--nce-tau", opt(argc, argv, "--nce-tau", "0.1"));
         g_nce_hw = (float)opt_atof("--nce-hw", opt(argc, argv, "--nce-hw", "3")); g_nce_hr = (float)opt_atof("--nce-hr", opt(argc, argv, "--nce-hr", "21"));
-        g_far_w = (float)opt_atof("--distill-far", opt(argc, argv, "--distill-far", "0")); g_far_dmin = (float)opt_atof("--far-dmin", opt(argc, argv, "--far-dmin", "104"));
+        g_far_w = (float)opt_atof("--distill-far", opt(argc, argv, "--pot-w", opt(argc, argv, "--distill-far", "0"))); g_far_dmin = (float)opt_atof("--far-dmin", opt(argc, argv, "--far-dmin", "104"));
         g_far_dmax = (float)opt_atof("--far-dmax", opt(argc, argv, "--far-dmax", "312")); g_far_lr = (float)opt_atof("--far-lr", opt(argc, argv, "--far-lr", "0.001"));
         g_far_n = opt_atoi("--far-n", opt(argc, argv, "--far-n", "2048")); g_far_pairs = opt_atoi("--far-pairs", opt(argc, argv, "--far-pairs", "2048")); g_far_h = opt_atoi("--far-h", opt(argc, argv, "--far-h", "128")); g_far_scale = (float)opt_atof("--far-scale", opt(argc, argv, "--far-scale", "16")); g_far_delta = (float)opt_atof("--far-delta", opt(argc, argv, "--far-delta", "0.25"));
         g_nce_pr = (float)opt_atof("--nce-pr", opt(argc, argv, "--nce-pr", "96")); g_nce_n = opt_atoi("--nce-n", opt(argc, argv, "--nce-n", "4096"));
         g_distill_pap = (float)opt_atof("--distill-papyrus", opt(argc, argv, "--distill-papyrus", "0"));
         if (resume) { unet_cfg pc; int st; if (!unet_peek(resume, &pc, &st)) { cfg.emb_lev = pc.emb_lev; cfg.emb_ch = pc.emb_ch; if (pc.emb_lev && g_distill) { g_distill = pc.emb_ch; g_distill_lev = pc.emb_lev; } } }
         if (g_distill) {
-            if (g_distill < 0 || g_distill > 512 || g_distill_lev < 1 || g_distill_lev > cfg.nlev - 2 || !(g_distill_w > 0)) {
+            if (g_distill < 0 || g_distill > 512 || g_distill_lev < 1 || g_distill_lev > cfg.nlev - 2 || !(g_distill_w > 0 || g_pot_only)) {
                 fprintf(stderr, "--distill C (1..512 channels), --distill-level 1..%d, --distill-weight > 0\n", cfg.nlev - 2); return 2;
             }
             if (split || g_half) { fprintf(stderr, "--distill: whole windows at full resolution (no --split z or --half-res)\n"); return 2; }
@@ -4301,8 +4313,8 @@ int cmd_train(int argc, char **argv) {
     }
     for (int i = 0; g_restore && i < S->n; i++) if (!S->src[i].srp != !g_rpairs) { fprintf(stderr, "--task restore: %s: \"sr_pair\" sources need --sr-pairs 1 and --sr-pairs 1 needs them all\n", S->src[i].name); return 2; }
     if (g_far_w > 0.f) {   /* --distill-far: needs the unwrap2 winding labels (whole-window loss path), one GPU, 16 / 32 / 64 / 8 channels */
-        if (!g_distill || !g_unwrap2 || B != 1 || g_lat || g_distill > POT_MAXD || g_far_h > POT_MAXH || g_far_n < 16 || g_far_n > 65536 || !(g_far_dmax > g_far_dmin) || g_far_dmin < 1.f) {
-            fprintf(stderr, "--distill-far W: needs --distill C (C <= %d) on --task unwrap2 (the voxel net, --B 1, whole-window loss), --far-n 16..65536, 1 <= --far-dmin < --far-dmax, --far-h <= %d\n", POT_MAXD, POT_MAXH); return 2; }
+        if (!g_distill || !g_unwrap2 || B != 1 || g_distill > POT_MAXD || g_far_h > POT_MAXH || g_far_n < 16 || g_far_n > 65536 || !(g_far_dmax > g_far_dmin) || g_far_dmin < 1.f) {
+            fprintf(stderr, "--distill-far W: needs --distill C (C <= %d) or --pot-w on --task unwrap2 (--B 1), --far-n 16..65536, 1 <= --far-dmin < --far-dmax, --far-h <= %d\n", POT_MAXD, POT_MAXH); return 2; }
         if (ng > 1) { fprintf(stderr, "--distill-far: one GPU (the host pair head is per device)\n"); return 2; }
         fprintf(stderr, "distill-far: weight %g, pairs of <= %d anchors %g-%g voxels apart (<= %d pairs), head %d x %d, lr %g\n", g_far_w, g_far_n, g_far_dmin, g_far_dmax, g_far_pairs, g_distill, g_far_h, g_far_lr);
     }
@@ -4316,9 +4328,9 @@ int cmd_train(int argc, char **argv) {
     if (g_wpt_cap) {   /* --distill-nce / --distill-far: which sources carry the GT winding points ("wpts": mesh codes of the phase onfly) */
         int nw = 0; for (int i = 0; i < S->n; i++) nw += S->src[i].nwc > 0;
         if (!nw) { fprintf(stderr, "--distill-nce / --distill-far: no source has \"wpts\" (a phase \"onfly\" source with {\"wpts\": {\"set\": K}}: the mesh codes of its set K)\n"); return 2; }
-        fprintf(stderr, "distill: %d of %d sources carry GT winding points (<= %d per window, symmetry only: windows with a warp / crush / tear have none)\n", nw, S->n, g_wpt_cap);
+        fprintf(stderr, "distill: %d of %d sources carry GT winding points (<= %d per window, through the symmetry and the warp; crushed / torn / re-bent windows have none)\n", nw, S->n, g_wpt_cap);
     }
-    if (g_distill) {   /* --distill: which sources have feature targets, and whether their groups open with the head's channel count */
+    if (g_distill && !g_pot_only) {   /* --distill: which sources have feature targets, and whether their groups open with the head's channel count */
         int ns = 0, bad = 0;
         for (int i = 0; i < S->n; i++) {
             const source *s = &S->src[i]; int ok = 0;
