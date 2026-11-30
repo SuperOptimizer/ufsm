@@ -568,7 +568,7 @@ static int cmd_stats(int argc, char **argv) {
 /* ---- ft (lead 11-30): fine-tune the last K transformer blocks of a dinovol checkpoint (+ a linear head E -> hd) on sheet-identity
    triplets built on the fly from GT winding codes, outside the scored boxes. Per step one T^3 tile of the CT level the net runs on
    (--key), the codes at twice its resolution (--codes-key: wrap = (code - 1) / 18 mod 14, as merge-flag --sheet-pairs). Anchors a: random
-   labelled voxels; b the nearest labelled voxel one wrap off (distance d, 2..--dmax tile voxels); s a voxel of a's wrap at |a - s| within
+   labelled voxels; b the nearest labelled voxel one turn off (ft_dw) (distance d, 2..--dmax tile voxels); s a voxel of a's wrap at |a - s| within
    [0.75, 1.25] d (merge-flag's matched distance, any direction). Features: the final-LayerNorm patch tokens trilinear between token centres
    8 k + 3.5 (dino-pfeats' readout), then the head; loss softplus(tau (cos(a, b) - cos(a, s))). Tiles overlapping any --pairs box of
    --scroll (their triplets' bounding box + 16) are never drawn. K 0: the head alone on frozen tokens. Out: a dv_ft_save file
@@ -602,7 +602,7 @@ static int ft_draw(ft_feed *F, ft_item *it) {
                 const long i = seen++, j = i < F->Q ? i : (long)(ft_rand(&F->rng) % (uint64_t)(i + 1));
                 if (j >= F->Q) continue;
                 if (i < F->Q) it->np = (int)i + 1;
-                it->pt[3 * j] = z * 0.5f - 0.25f; it->pt[3 * j + 1] = y * 0.5f - 0.25f; it->pt[3 * j + 2] = x * 0.5f - 0.25f; it->wr[j] = (uint8_t)(((r[x] - 1) / 18) % 14); } }
+                it->pt[3 * j] = z * 0.5f - 0.25f; it->pt[3 * j + 1] = y * 0.5f - 0.25f; it->pt[3 * j + 2] = x * 0.5f - 0.25f; it->wr[j] = (uint8_t)(r[x] - 1); } }
         if (z3_read(F->ct, o, n1, it->ct, F->nth)) { fprintf(stderr, "dinovol-probe ft: CT read: %s\n", z3_error()); free(code); return -1; }
         memcpy(it->o, o, sizeof o); free(code); return 0;
     }
@@ -621,18 +621,22 @@ static void *ft_worker(void *arg) {
         F->count++; pthread_cond_broadcast(&F->cv); pthread_mutex_unlock(&F->mu);
     }
 }
+/* the winding difference of two codes - 1 (0..251: 18 steps a turn, 14 turns) in steps, -126..125. Along one sheet it changes slowly
+   (the code's turn fraction is the angle), across a sheet gap by ~18: a plain (code - 1) / 18 wrap index would call the same sheet on
+   either side of the seam "adjacent" */
+static int ft_dw(int a, int b) { return (a - b + 126 + 252) % 252 - 126; }
 /* the triplets of one tile: (a, s, b) point indices, at most A */
 static int ft_triplets(const ft_item *it, int A, float dmax, uint64_t *rng, int *tri) {
     int n = 0;
     for (int t = 0; t < 4 * A && n < A; t++) {
         const int a = (int)(ft_rand(rng) % (uint64_t)it->np); const float *pa = it->pt + 3 * a; const int wa = it->wr[a];
         int b = -1; float db = dmax * dmax;
-        for (int j = 0; j < it->np; j++) { const int dw = (it->wr[j] - wa + 14) % 14; if (dw != 1 && dw != 13) continue;
+        for (int j = 0; j < it->np; j++) { const int dw = abs(ft_dw(it->wr[j], wa)); if (dw < 11 || dw > 25) continue;   /* one turn off (+-0.4) */
             const float *q = it->pt + 3 * j; const float d2 = (q[0] - pa[0]) * (q[0] - pa[0]) + (q[1] - pa[1]) * (q[1] - pa[1]) + (q[2] - pa[2]) * (q[2] - pa[2]);
             if (d2 < db && d2 >= 4.f) { db = d2; b = j; } }
         if (b < 0) continue;
         const float d = sqrtf(db), lo = 0.75f * d, hi = 1.25f * d; int sj = -1, cnt = 0;
-        for (int j = 0; j < it->np; j++) { if (it->wr[j] != wa) continue;
+        for (int j = 0; j < it->np; j++) { if (abs(ft_dw(it->wr[j], wa)) > 7) continue;   /* the same turn (within 0.4) */
             const float *q = it->pt + 3 * j; const float d2 = (q[0] - pa[0]) * (q[0] - pa[0]) + (q[1] - pa[1]) * (q[1] - pa[1]) + (q[2] - pa[2]) * (q[2] - pa[2]);
             if (d2 < lo * lo || d2 > hi * hi) continue;
             if (ft_rand(rng) % (uint64_t)(++cnt) == 0) sj = j; }
@@ -665,7 +669,7 @@ static int cmd_ft(int argc, char **argv) {
     if (!ck || !key || !croot || !pairs || !out || T % 16 || T < 64 || K < 0 || hd < 0 || (!K && !hd) || A < 8 || A > 256) {
         fprintf(stderr, "usage: ufsm dinovol-probe ft --ckpt PT --key CTKEY --codes-root DIR --pairs PAIRS.tsv --out FT.bin [--root CTROOT] [--codes-key 4.798] [--scroll 1667]\n"
                         "         [--K 2] [--hd 64 (0: no head)] [--tile 128] [--anchors 256 (8..256)] [--minutes 25] [--steps 0] [--lr 1e-5] [--hlr 1e-3] [--warmup 50] [--tau 10]\n"
-                        "         [--dmax 40] [--init FT.bin] [--stats-dir DIR] [--gpu 0] [--seed 1] [--threads 6] [--log-every 25]\n"); return 2; }
+                        "         [--dmax 40] [--init FT.bin] [--min-labelled 4000] [--dry N (CPU: N tiles' data only)] [--stats-dir DIR] [--gpu 0] [--seed 1] [--threads 6] [--log-every 25]\n"); return 2; }
     /* excluded boxes: the bounding boxes of each --pairs box's triplet points (tsv columns 8-14: az ay ax sy sx by bx) */
     FILE *pf = fopen(pairs, "r"); if (!pf) { fprintf(stderr, "dinovol-probe ft: cannot read %s\n", pairs); return 1; }
     int nbox = 0; int64_t (*box)[6] = malloc(sizeof *box * 256); char nm[256][64]; char ln[2048];
@@ -678,7 +682,6 @@ static int cmd_ft(int argc, char **argv) {
             for (int d = 0; d < 3; d++) { if ((int64_t)floorf(q[d]) < box[b][d]) box[b][d] = (int64_t)floorf(q[d]); if ((int64_t)ceilf(q[d]) + 1 > box[b][3 + d]) box[b][3 + d] = (int64_t)ceilf(q[d]) + 1; } } }
     fclose(pf);
     fprintf(stderr, "dinovol-probe ft: %d excluded %s boxes from %s\n", nbox, sc, pairs);
-    if (xnet_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0"))) || nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
     store_global_init(); store *s = store_open(root), *cs = store_open(croot);
     ft_feed FD = {0}; FD.ct = s ? z3_open(s, key, nullptr) : nullptr; FD.cz = cs ? z3_open(cs, ckey, nullptr) : nullptr; float S[3];
     if (!FD.ct || !FD.cz || scan_stats(sdir, key, FD.ct, nthreads, S)) { fprintf(stderr, "dinovol-probe ft: cannot open %s %s / %s %s\n", root, key, croot, ckey); return 1; }
@@ -695,6 +698,21 @@ static int cmd_ft(int argc, char **argv) {
     for (int r = 0; r < 2; r++) { FD.ring[r].ct = malloc((size_t)T * T * T); FD.ring[r].pt = malloc((size_t)FD.Q * 12); FD.ring[r].wr = malloc((size_t)FD.Q); }
     pthread_mutex_init(&FD.mu, nullptr); pthread_cond_init(&FD.cv, nullptr);
     fprintf(stderr, "dinovol-probe ft: %d code shards with data; CT %s median %.1f scale %.2f\n", FD.ncand, key, S[0], S[1]);
+    const int dry = opt_atoi("--dry", opt(argc, argv, "--dry", "0"));
+    if (dry > 0) {   /* CPU only: draw tiles, report their labelled voxels and triplets (no GPU, no net) */
+        uint64_t r2 = FD.rng ^ 0xABCDEF; int *tr = malloc(sizeof(int) * 3 * A); const double t0 = pnow();
+        for (int k = 0; k < dry; k++) {
+            if (ft_draw(&FD, &FD.ring[0])) return 1;
+            const ft_item *it = &FD.ring[0]; const int nt = ft_triplets(it, A, (float)dmax, &r2, tr); double dm = 0, wr[14] = {0};
+            for (int i = 0; i < nt; i++) { const float *a = it->pt + 3 * tr[3 * i], *b = it->pt + 3 * tr[3 * i + 2]; dm += sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); }
+            for (int i = 0; i < it->np; i++) wr[it->wr[i] / 18]++;
+            int nw = 0; for (int w = 0; w < 14; w++) nw += wr[w] > 0;
+            fprintf(stderr, "dinovol-probe ft dry: tile %lld %lld %lld: %d points, %d wraps, %d triplets, mean |a - b| %.1f voxels (%ld draws, %.1f s)\n",
+                    (long long)it->o[0], (long long)it->o[1], (long long)it->o[2], it->np, nw, nt, nt ? dm / nt : 0, FD.tried, pnow() - t0);
+        }
+        return 0;
+    }
+    if (xnet_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0"))) || nn_init(opt_atoi("--gpu", opt(argc, argv, "--gpu", "0")))) return 1;
     dv_net *net = dv_load(ck); if (!net) return 1;
     const int E = dv_embed_dim(net), g = T / 8, N = g * g * g + 5, HD = hd ? hd : E;
     pthread_t th; pthread_create(&th, nullptr, ft_worker, &FD);
