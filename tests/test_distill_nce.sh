@@ -16,7 +16,7 @@ grep -q '"emb"' src-emb.json && grep -q '"wpts"' src-emb.json || fail "sources e
   --opt muon --muon-lr 0.002 --lr 0.001 --steps 4 --distill 8 --distill-level 1 --distill-weight 0.3 --distill-nce 0.5 --nce-n 512 --distill-mask 0.5 --distill-block 16,32 --centre-margin 0.25 --distill-far 0.3 --far-dmin 20 --far-dmax 100 --far-scale 4 --far-pairs 256 --far-n 512 > train.log 2>&1 || fail "train ($D/train.log)"
 grep -q "distill-nce: SupCon" train.log || fail "no distill-nce line ($D/train.log)"
 line=$(grep '^step' train.log | grep ' nce ' | tail -1); [ -n "$line" ] || fail "no nce term on the step lines ($D/train.log)"
-anch=$(echo "$line" | grep -oE '\([0-9.]+ anchors\)' | grep -oE '[0-9.]+'); loss=$(echo "$line" | grep -oE ' nce [-0-9.a-z]+' | grep -oE '[-0-9.a-z]+$')
+anch=$(echo "$line" | grep -oE '\([0-9.]+ anchors' | grep -oE '[0-9.]+'); loss=$(echo "$line" | grep -oE ' nce [-0-9.a-z]+' | grep -oE '[-0-9.a-z]+$')
 awk -v a="$anch" 'BEGIN{exit !(a > 0)}' || fail "no anchors on the winding labels: $line"
 awk -v l="$loss" 'BEGIN{exit !(l == l + 0 && l + 0 < 1e6)}' || fail "nce loss not finite: $loss"
 fl=$(grep '^step' train.log | grep ' far ' | tail -1); [ -n "$fl" ] || fail "no far term on the step lines ($D/train.log)"

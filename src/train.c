@@ -180,7 +180,7 @@ typedef struct {
     int8_t *embb[2], *embt; float *embg; double *embds, embh[2], emb_loss, emb_cells; int emb_fresh;
     int32_t *wpth[2]; int wptn[2]; int *hni, *hnc, *hnx;   /* --distill-nce / -far: the batch's GT winding points per buffer (z, y, x, code), host staging of the picked anchors */
     dn_pot pot; int *fari, *hfa, *hfx, *hfi, *hfc, *hpi, *hpj; float *far_e, *far_nrm, *far_ge, *hfe, *hfge; double far_loss, far_acc[4 + 2 * POT_NB]; uint64_t far_rs;   /* --distill-far: the pair head, its anchors (device / host), pairs, embeddings and gradient */
-    int *ncei, *ncec, *ncex, *ncecnt; float *nce_e, *nce_ge, *nce_nrm, *nce_scr, *nce_out; double nce_loss, nce_anch; uint64_t nce_step;   /* --distill-nce: the anchors' cells / codes / voxels, unit embeddings, gradient, norms, SupCon scratch / out (loss, pos cos, neg cos, anchors) */
+    int *ncei, *ncec, *ncex, *ncecnt; float *nce_e, *nce_ge, *nce_nrm, *nce_scr, *nce_out; double nce_loss, nce_anch, nce_pos, nce_neg; uint64_t nce_step;   /* --distill-nce: the anchors' cells / codes / voxels, unit embeddings, gradient, norms, SupCon scratch / out (loss, pos cos, neg cos, anchors) */
     uint8_t *sslht; unsigned long long *sslhc, sslhch[32]; double *sslhs, sslhsh[2 * SSLH_MAX], sslh_loss[SSLH_MAX], ssl_heads_loss; size_t sslh_n[SSLH_MAX]; int sslh_on;   /* --ssl-heads: the teacher's
                                          per-cell targets [slot][cell] (255 none), targeted cells per slot, the student's BCE sums per head; per head its loss and targeted entries */
     int8_t *sslt; float *sslg, *ssle, *sslnrm, *sslge, *sslvo, sslvh[2]; double *sslds, *sslmu, sslh[2], ssl_loss, ssl_cells; int *sslidx, ssl_win, ssl_fresh; uint64_t ssl_rs, ssl_seed;
@@ -3062,11 +3062,11 @@ static double fetch_loss(gpu_state *d, int B, int P, float dice_w, float *out) {
     }
     d->dv_loss = 0;
     if (g_dvn) { nn_d2h(d->dv_h, d->dvacc, 4 * sizeof(double)); d->dv_loss = d->dv_h[0] >= 1 ? g_dv_lambda * d->dv_h[1] / d->dv_h[0] : 0; }   /* --density-nll: lambda x the mean NLL */
-    d->emb_loss = d->emb_cells = 0; d->nce_loss = d->nce_anch = 0;
+    d->emb_loss = d->emb_cells = 0; d->nce_loss = d->nce_anch = d->nce_pos = d->nce_neg = 0;
     if (g_distill && d->emb_fresh) {   /* --distill: weight x mean 1 - cos over the cells with a target */
         nn_d2h(d->embh, d->embds, 2 * sizeof(double)); d->emb_cells = d->embh[1];
         d->emb_loss = d->embh[1] > 0 ? g_distill_w * d->embh[0] / d->embh[1] : 0;
-        if (g_nce_w > 0.f && d->nce_out) { float o[4]; nn_d2h(o, d->nce_out, 16); d->nce_loss = g_nce_w * o[0]; d->nce_anch = o[3]; }
+        if (g_nce_w > 0.f && d->nce_out) { float o[4]; nn_d2h(o, d->nce_out, 16); d->nce_loss = g_nce_w * o[0]; d->nce_anch = o[3]; d->nce_pos = o[1]; d->nce_neg = o[2]; }
     }
     d->ssl_loss = d->ssl_cells = 0; d->sslvh[0] = d->sslvh[1] = 0; d->ssl_heads_loss = 0; for (int h = 0; h < SSLH_MAX; h++) d->sslh_loss[h] = 0;
     if (g_sslh.nh > 0 && d->ssl_fresh && d->sslh_on) {   /* --ssl-heads: per head weight x its mean BCE */
@@ -6190,7 +6190,7 @@ int cmd_train(int argc, char **argv) {
     const int mix_every = opt_atoi("--mix-every", opt(argc, argv, "--mix-every", "0")); double *mixn = nullptr, *mixrv = nullptr, *mixrvn = nullptr, *mixh = nullptr;   /* mixh: per source phase / wind4 / normal bce sums + counts (4 x 2) */
     double acc_ssl = 0, acc_sslv = 0, acc_ssls = 0, acc_sslc = 0, acc_ssln = 0, acc_sslm = 0, acc_pr[4] = {0};   /* (acc_sslm: --ssl-views 2, the mapped share of the cells) */
     double acc_sslh[SSLH_MAX] = {0}, acc_sslhg[SSLH_MAX] = {0};   /* (+ --ssl-heads: per head loss, targeted share of its channels' cells) */   /* --ssl: cosine part, hinge, std, targeted cells, unlabelled windows (all GPUs) */
-    double acc_far = 0, acc_farp = 0, acc_farok = 0, acc_farb[6] = {0}, acc_farsk = 0; double acc_nce = 0, acc_ncea = 0, acc_emb = 0, acc_embc = 0, acc_ds = 0, acc_vbce = 0, acc_vdice = 0, acc_side = 0, acc_ink = 0, acc_norm = 0, acc_cond = 0, acc_ck = 0, acc_cr = 0, acc_pap = 0, acc_cnt = 0, acc_cnr = 0, acc_cbin[18] = {0}, acc_w4 = 0, acc_w4w = 0, acc_w4a = 0, acc_pg = 0, acc_rv = 0, acc_topo = 0, acc_tope = 0, acc_topd = 0, acc_topn = 0;   /* (acc_pg: --pgrad-lambda loss; acc_cnt / acc_cnr: --count-lambda loss, Tp / Tg) verso channel, side channel; --cond (loss, known / right counts); --pap-head */
+    double acc_far = 0, acc_farp = 0, acc_farok = 0, acc_farb[6] = {0}, acc_farsk = 0; double acc_ncep = 0, acc_nceq = 0, acc_nce = 0, acc_ncea = 0, acc_emb = 0, acc_embc = 0, acc_ds = 0, acc_vbce = 0, acc_vdice = 0, acc_side = 0, acc_ink = 0, acc_norm = 0, acc_cond = 0, acc_ck = 0, acc_cr = 0, acc_pap = 0, acc_cnt = 0, acc_cnr = 0, acc_cbin[18] = {0}, acc_w4 = 0, acc_w4w = 0, acc_w4a = 0, acc_pg = 0, acc_rv = 0, acc_topo = 0, acc_tope = 0, acc_topd = 0, acc_topn = 0;   /* (acc_pg: --pgrad-lambda loss; acc_cnt / acc_cnr: --count-lambda loss, Tp / Tg) verso channel, side channel; --cond (loss, known / right counts); --pap-head */
     double acc_siden = 0, acc_normn = 0, acc_w4n = 0;   /* windows that carry side / phase, normal, wind4 labels (their loss > 0): the logged means are over them, as ink / fib */
     double acc_fh[2] = {0}, acc_fhn = 0;   /* --fib-head: mask / direction bce sums, windows with known fibre labels */
     double acc_kl[8] = {0}, acc_kln[8] = {0};   /* head slabs: the KL (bce - the targets' entropy) of phase / side, rv, normal, wind4, ink, fibre, fibre direction; [7] the phase angle error */
@@ -6626,7 +6626,7 @@ int cmd_train(int argc, char **argv) {
         { const float kv[8] = {G[0].kl_side, G[0].kl_rv, G[0].kl_norm, G[0].kl_w4, G[0].kl_ink, G[0].kl_fib[0], G[0].kl_fib[1], G[0].ang_side};
           for (int k = 0; k < 8; k++) if (isfinite(kv[k])) { acc_kl[k] += kv[k]; acc_kln[k] += 1; } }
         if (g_ds) acc_ds += G[0].ds_loss;
-        if (g_distill) { acc_emb += G[0].emb_loss; acc_embc += G[0].emb_cells; acc_nce += G[0].nce_loss; acc_ncea += G[0].nce_anch;
+        if (g_distill) { acc_emb += G[0].emb_loss; acc_embc += G[0].emb_cells; acc_nce += G[0].nce_loss; acc_ncea += G[0].nce_anch; acc_ncep += G[0].nce_pos; acc_nceq += G[0].nce_neg;
             acc_far += G[0].far_loss; acc_farp += G[0].far_acc[0]; acc_farok += G[0].far_acc[1]; for (int b = 0; b < 6; b++) acc_farb[b] = acc_farb[b] + G[0].far_acc[2 + b]; acc_farsk += G[0].far_acc[8]; }
         if (g_ssl) for (int g = 0; g < ng; g++) if (G[g].ssl_fresh) { acc_ssl += G[g].ssl_loss - G[g].sslvh[0]; acc_sslv += G[g].sslvh[0]; acc_ssls += G[g].sslvh[1]; acc_sslc += G[g].ssl_cells; acc_ssln += 1; acc_sslm += G[g].ssl2_cells; for (int k = 0; k < 4; k++) acc_pr[k] += G[g].proto_h[k];
             for (int h = 0; h < g_sslh.nh; h++) { acc_sslh[h] += G[g].sslh_loss[h]; acc_sslhg[h] += (double)G[g].sslh_n[h] / ((double)g_sslh.h[h].nch * (g_Pz / 4) * (P / 4) * (P / 4)); } }
@@ -6894,7 +6894,7 @@ int cmd_train(int argc, char **argv) {
             if (g_distill) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " distill %.4f (%.1f%% cells)", acc_emb / nok, 100. * acc_embc / nok / ((double)g_distill_n / g_distill));
                 if (g_far_w > 0.f) { na = strlen(affs); snprintf(affs + na, sizeof affs - na, " far %.4f (acc %.3f, 1/2/3 mm %.2f %.2f %.2f, %.0f pairs, mean |dk| %.1f turns)", acc_far / nok, acc_farp > 0 ? acc_farok / acc_farp : 0.,
                     acc_farb[1] > 0 ? acc_farb[0] / acc_farb[1] : 0., acc_farb[3] > 0 ? acc_farb[2] / acc_farb[3] : 0., acc_farb[5] > 0 ? acc_farb[4] / acc_farb[5] : 0., acc_farp / nok, acc_farp > 0 ? acc_farsk / acc_farp : 0.); }
-                if (g_nce_w > 0.f) { na = strlen(affs); snprintf(affs + na, sizeof affs - na, " nce %.4f (%.0f anchors)", acc_nce / nok, acc_ncea / nok); }
+                if (g_nce_w > 0.f) { na = strlen(affs); snprintf(affs + na, sizeof affs - na, " nce %.4f (%.0f anchors, pos cos %.3f neg cos %.3f)", acc_nce / nok, acc_ncea / nok, acc_ncep / nok, acc_nceq / nok); }
                 if (g_distill_pap > 0) { static size_t pc0, pk0; const size_t pc = atomic_load(&g_emb_pap_cleared), pk = atomic_load(&g_emb_pap_kept); na = strlen(affs);
                     if (pc + pk > pc0 + pk0) snprintf(affs + na, sizeof affs - na, " (papyrus gate kept %.1f%% of the targeted)", 100. * (double)(pk - pk0) / (double)(pc + pk - pc0 - pk0)); pc0 = pc; pk0 = pk; } }
             if (g_cond) { size_t na = strlen(affs); snprintf(affs + na, sizeof affs - na, " cond bce %.4f acc %.3f", acc_cond / nok, acc_ck > 0 ? acc_cr / acc_ck : -1.0); }
@@ -7002,7 +7002,7 @@ int cmd_train(int argc, char **argv) {
             if (log) { fprintf(log, "%d,%.3e,%.5f,%.5f,%.5f,%.0f,%.4f,%s,%.3f,%.3f,%s,%.3f\n", step, lr, acc_loss / nok, acc_bce / nok, acc_dice / nok, acc_active / nok, acc_g / nok, vstr, (double)nacc * B * nl / dt, wait, gcsv, gate); fflush(log); }
             if (prof) { fprintf(stderr, "per-op GPU ms over the last %d steps (all GPUs):\n", log_every); unet_prof_report(); }
             nn_ptick_report(log_every);
-            acc_fh[0] = acc_fh[1] = acc_fhn = 0; acc_inkn = 0; acc_fib = acc_fibv = acc_fibn = 0; acc_emb = acc_embc = acc_nce = acc_ncea = 0; acc_far = acc_farp = acc_farok = acc_farsk = 0; memset(acc_farb, 0, sizeof acc_farb); acc_ssl = acc_sslv = acc_ssls = acc_sslc = acc_ssln = acc_sslm = 0; for (int k = 0; k < 4; k++) acc_pr[k] = 0; for (int h = 0; h < SSLH_MAX; h++) acc_sslh[h] = acc_sslhg[h] = 0; acc_ds = 0; acc_loss = acc_bce = acc_dice = acc_g = acc_vbce = acc_vdice = acc_side = acc_ink = acc_norm = acc_cond = acc_ck = acc_cr = acc_pap = acc_cnt = acc_cnr = acc_w4 = acc_w4w = acc_w4a = acc_pg = acc_rv = 0; acc_siden = acc_normn = acc_w4n = 0; nacc = 0; nskl = 0; tlog = now(); wait = 0; gate = 0; acc_active = 0;
+            acc_fh[0] = acc_fh[1] = acc_fhn = 0; acc_inkn = 0; acc_fib = acc_fibv = acc_fibn = 0; acc_emb = acc_embc = acc_nce = acc_ncea = acc_ncep = acc_nceq = 0; acc_far = acc_farp = acc_farok = acc_farsk = 0; memset(acc_farb, 0, sizeof acc_farb); acc_ssl = acc_sslv = acc_ssls = acc_sslc = acc_ssln = acc_sslm = 0; for (int k = 0; k < 4; k++) acc_pr[k] = 0; for (int h = 0; h < SSLH_MAX; h++) acc_sslh[h] = acc_sslhg[h] = 0; acc_ds = 0; acc_loss = acc_bce = acc_dice = acc_g = acc_vbce = acc_vdice = acc_side = acc_ink = acc_norm = acc_cond = acc_ck = acc_cr = acc_pap = acc_cnt = acc_cnr = acc_w4 = acc_w4w = acc_w4a = acc_pg = acc_rv = 0; acc_siden = acc_normn = acc_w4n = 0; nacc = 0; nskl = 0; tlog = now(); wait = 0; gate = 0; acc_active = 0;
         }
         if ((ckpt_every > 0 && step % ckpt_every == 0) || step == steps || g_stop) {   /* --ckpt-every 0: only at the end / a stop (was a division by 0: SIGFPE after step 1, 11-28) */
             nn_init(G[0].dev);
