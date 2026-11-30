@@ -271,12 +271,24 @@ extern "C" void at_qknorm_bwd(const float *qkv, const float *qg, const float *kg
 /* axial 3D RoPE on the grid tokens: head dims [16 a, 16 a + 16) rotate with the token's coordinate along axis a (z, y, x) in 8
    pairs (2i, 2i + 1) at frequencies base^(-i / 8); register tokens unrotated. inverse: the transposed rotation (backward).
    pos (at_geom.pos, scroll RoPE): the token's coordinates (r, arc, z) instead of its grid index */
-__global__ void k_rope(float *qkn, int nseq, int S, int D, int Hh, int W, int nreg, int C, float lbase, int inverse, const float *gpos) {
+__global__ void k_rope(float *qkn, int nseq, int S, int D, int Hh, int W, int nreg, int C, float lbase, int inverse, const float *gpos, const float *mix) {
     const int H = C / HD; const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     const long long n = (long long)nseq * S * H * 24;
     if (i >= n) return;
     const int pr = (int)(i % 24); const long long th = i / 24; const int h = (int)(th % H); const long long t = th / H; const int ts = (int)(t % S) - nreg;
     if (ts < 0) return;
+    if (mix) {   /* rope 3, dinovol mixed RoPE (src/nn_dinovol.cu k_rope): pair pr rotates dims pr and pr + 24 by 2 pi (c . mix[h][pr]), c the grid
+                    index normalised to (-1, 1) per axis; whole turns removed first (as there) */
+        const int iz = ts / (Hh * W), iy = (ts / W) % Hh, ix = ts % W;
+        const float cz = 2.f * ((iz + 0.5f) / D) - 1.f, cy = 2.f * ((iy + 0.5f) / Hh) - 1.f, cx = 2.f * ((ix + 0.5f) / W) - 1.f;
+        const float *m = mix + ((size_t)h * 24 + pr) * 3; const float af = cz * m[0] + cy * m[1] + cx * m[2], red = af - rintf(af);
+        float sn, cs; sincosf(6.28318530717958648f * red, &sn, &cs); if (inverse) sn = -sn;
+        for (int p = 0; p < 2; p++) {
+            float *v = qkn + t * 3 * C + p * C + h * HD; const float a = v[pr], b = v[pr + 24];
+            v[pr] = a * cs - b * sn; v[pr + 24] = b * cs + a * sn;
+        }
+        return;
+    }
     const int ax = pr / 8, fi = pr % 8;
     const float pos = gpos ? gpos[3 * t + ax] : (float)(ax == 0 ? ts / (Hh * W) : ax == 1 ? (ts / W) % Hh : ts % W);
     const float ang = pos * exp2f(-lbase * (float)fi / 8.f);
@@ -289,7 +301,7 @@ __global__ void k_rope(float *qkn, int nseq, int S, int D, int Hh, int W, int nr
 }
 extern "C" void at_rope(float *qkn, const at_geom *g, int nreg, int C, float base, int inverse) {
     const long long n = (long long)g->nseq * g->S * (C / HD) * 24;
-    k_rope<<<nbk(n, 256), 256>>>(qkn, g->nseq, g->S, g->D, g->Hh, g->W, nreg, C, log2f(base), inverse, g->pos);
+    k_rope<<<nbk(n, 256), 256>>>(qkn, g->nseq, g->S, g->D, g->Hh, g->W, nreg, C, log2f(base), inverse, g->pos, g->rmix);
 }
 
 /* ---- attention, head dim 48, fp32. Logits in log2 units: s = q.k scale log2(e); lse2 = max + log2(sum exp2) per row ---- */
@@ -585,10 +597,10 @@ static int att_core(const at_geom *g) {
     return c;
 }   /* (MX-fp8 has no ray lengths: fp16) */
 extern "C" int at_block_fwd(const at_dims *d, const float *P, const at_bp *bp, const float *x, float *y, const at_geom *g, at_ws *w) {
-    if (at_get_mx() == 16 && at_block_h16_ok(d, g, w)) return at_block_fwd_h16(d, P, bp, x, y, g, w, 0);
+    if (at_get_mx() == 16 && d->rope != 3 && at_block_h16_ok(d, g, w)) return at_block_fwd_h16(d, P, bp, x, y, g, w, 0);
     const long T = (long)g->nseq * g->S; const int C = d->C, F = d->F; const double t = (double)T;
     at_geom gr_; const at_geom *ga = att_geom(d, g, &gr_); const at_rays *R = g->rays;
-    const long Ta = (long)ga->nseq * ga->S; const int nreg = R ? 0 : d->nreg, core = att_core(g);
+    const long Ta = (long)ga->nseq * ga->S; const int nreg = R ? 0 : d->nreg, core = d->rope == 3 ? 0 : att_core(g);   /* (rope 3: the fp32 core, the only one with mixed RoPE) */
     const double ta = (double)Ta, A = 4.0 * ga->nseq * (double)ga->S * ga->S * HD * d->H;
     int e = 0;
     PR("ln1", 0, t * C * 8, at_ln_fwd(x, P + bp->ln1g, P + bp->ln1b, w->xn, w->m1, w->r1, T, C));
@@ -631,10 +643,10 @@ extern "C" int at_block_fwd(const at_dims *d, const float *P, const at_bp *bp, c
     return 0;
 }
 extern "C" int at_block_bwd(const at_dims *d, const float *P, float *G, const at_bp *bp, const float *xin, float *gy, const at_geom *g, at_ws *w) {
-    if (at_get_mx() == 16 && at_block_h16_ok(d, g, w)) return at_block_bwd_h16(d, P, G, bp, xin, gy, g, w);
+    if (at_get_mx() == 16 && d->rope != 3 && at_block_h16_ok(d, g, w)) return at_block_bwd_h16(d, P, G, bp, xin, gy, g, w);
     const long T = (long)g->nseq * g->S; const int C = d->C, F = d->F; const double t = (double)T;
     at_geom gr_; const at_geom *ga = att_geom(d, g, &gr_); const at_rays *R = g->rays;
-    const long Ta = (long)ga->nseq * ga->S; const int nreg = R ? 0 : d->nreg, core = att_core(g);
+    const long Ta = (long)ga->nseq * ga->S; const int nreg = R ? 0 : d->nreg, core = d->rope == 3 ? 0 : att_core(g);   /* (rope 3: the fp32 core, the only one with mixed RoPE) */
     const double ta = (double)Ta, A = 4.0 * ga->nseq * (double)ga->S * ga->S * HD * d->H;
     int e = 0;
     /* recompute the block's internals (its output into scratch), unless kept (core 0 always recomputes: its q / k / v rows are scratch);

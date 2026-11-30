@@ -30,7 +30,7 @@ extern "C" {
    the children inside the grid; no projection of its own, its gradient flows back into level 0's values); dInit 1: each token's offsets
    live in its own frame (at_geom.dfr: sheet normal = the scroll-radial direction, tangent, axis) and the prior spreads the points along the
    normal (at_dfm_prior); 0: grid axes, the sphere prior */
-typedef struct { int C, H, F, rope, nreg; float rope_base; int dK, dL, dC[AT_DFM_MAXL]; int dCo, dInit; } at_dims;
+typedef struct { int C, H, F, rope /* 0 none, 1 axial, 2 scroll, 3 dinovol mixed (at_geom.rmix) */, nreg; float rope_base; int dK, dL, dC[AT_DFM_MAXL]; int dCo, dInit; } at_dims;
 /* sampled levels (dL finer-or-equal + the coarse one) */
 static inline int at_dfm_nl(const at_dims *d) { return d->dL + (d->dCo ? 1 : 0); }
 /* one block's parameters: offsets into the flat parameter / gradient arrays (weights [out][in] row major). Deformable blocks: wqkv / bqkv
@@ -78,7 +78,9 @@ typedef struct at_rays at_rays;
    z y x; no registers), read by the value projection; no gradient flows to them */
 /* dfr (deformable attention, at_dims.dInit 1): per grid token its frame [T][9] = the unit normal, tangent and axis as (z, y, x) rows
    (at_dfm_frame); nullptr: the grid axes */
-typedef struct { int nseq, S, D, Hh, W; const int *lens; const float *pos; const at_rays *rays; const float *dfx[AT_DFM_MAXL]; const float *dfr; } at_geom;
+/* rmix (at_dims.rope 3, dinovol's mixed RoPE): device [H][24][3] frequencies of the block (the caller sets it per block); rope 3 runs on the
+   fp32 core (core 0) */
+typedef struct { int nseq, S, D, Hh, W; const int *lens; const float *pos; const at_rays *rays; const float *dfx[AT_DFM_MAXL]; const float *dfr; const float *rmix; } at_geom;
 
 /* ---- radial axial attention (src/nn_attn_ray.cu): the attention of a block runs along rays of the scroll coordinates. Each sample's grid
    (D x Hh x W tokens, nreg 0) has a scroll axis along grid dim ad (0 D, 1 Hh, 2 W) with a centre (cu, cv) per plane k along ad (u, v: the

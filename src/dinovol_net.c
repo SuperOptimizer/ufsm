@@ -4,6 +4,7 @@
 #include "xnet.h"
 #include "nn.h"
 #include "nn_lp.h"
+#include "attn.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,16 @@ struct dv_net {
     xconv fpn_in, lat, ref2, mlp0, mlp2, shortcut, proj; float *refw, *refb, *fnw, *fnb, *skw[3], *skb[3], *tw, *tb; int fpn, hid, nd, ni;
     /* tile state */
     int T; xt tok, sk[3], fpng; void *X;
+    struct dv_ft *ft;                          /* fine-tuning (dv_ft_init / dv_ft_load), nullptr: inference only */
 };
+/* the trainable last K blocks: at_block parameters (fp32, flat), workspace and the kept forward of the last training tile */
+typedef struct dv_ft {
+    int K, train; at_dims d; at_bp bp[DV_MAXBLK]; size_t np; float *P, *G;
+    void *ws; long wsT; at_ws w;                 /* one workspace (the backward recomputes each block's internals) */
+    float *xs[DV_MAXBLK + 1]; long xsN;          /* block inputs xs[0..K-1], the last block's output xs[K] */
+    float *tok32, *lm, *lr, *gy, *dgs; long N;   /* fp32 final-LN rows, their mean / rstd, the backward's running gradient, frozen-LN scratch */
+} dv_ft;
+static void ft_free(dv_ft *F);
 
 static const wl_tensor *need(const wl_dict *d, const char *name) {
     const wl_tensor *t = wl_get(d, name);
@@ -226,6 +236,7 @@ void dv_free(dv_net *n) {
     xfree_dev(n->refw); xfree_dev(n->refb); xfree_dev(n->fnw); xfree_dev(n->fnb); xfree_dev(n->tw); xfree_dev(n->tb);
     for (int k = 0; k < 3; k++) { xfree_dev(n->skw[k]); xfree_dev(n->skb[k]); }
     xt_free(&n->tok); for (int k = 0; k < 3; k++) xt_free(&n->sk[k]); xt_free(&n->fpng); xfree_dev(n->X);
+    ft_free(n->ft);
     free(n);
 }
 int dv_embed_dim(const dv_net *n) { return n->E; }
@@ -301,6 +312,133 @@ static xt bblock_fwd(const bblock *B, xt x, int bi) {
     return y;
 }
 
+/* ---- fine-tuning: the last K blocks on at_block (fp32), see src/dinovol.h ---- */
+static void ft_free(dv_ft *F) {
+    if (!F) return;
+    nn_free(F->P); nn_free(F->G); nn_free(F->ws);
+    for (int k = 0; k <= F->K; k++) nn_free(F->xs[k]);
+    nn_free(F->tok32); nn_free(F->lm); nn_free(F->lr); nn_free(F->gy); nn_free(F->dgs);
+    free(F);
+}
+static dv_ft *ft_new(const dv_net *n, int K) {
+    dv_ft *F = calloc(1, sizeof *F); F->K = K;
+    F->d = (at_dims){.C = n->E, .H = n->H, .F = n->F, .rope = 3, .nreg = DV_PRE};
+    size_t off = 0; for (int k = 0; k < K; k++) off = at_block_layout(&F->d, &F->bp[k], off);
+    F->np = off; F->P = nn_malloc(off * 4); F->G = nn_malloc(off * 4); nn_zero(F->G, off * 4);
+    return F;
+}
+/* buffers for N tokens */
+static void ft_size(dv_ft *F, long N, int E) {
+    if (F->wsT < N) { nn_free(F->ws); F->ws = nn_malloc(at_ws_bytes(&F->d, N)); at_ws_carve(&F->w, &F->d, N, F->ws); F->wsT = N; }
+    if (F->xsN < N) {
+        for (int k = 0; k <= F->K; k++) { nn_free(F->xs[k]); F->xs[k] = nn_malloc((size_t)N * E * 4); }
+        nn_free(F->tok32); nn_free(F->lm); nn_free(F->lr); nn_free(F->gy); nn_free(F->dgs);
+        F->tok32 = nn_malloc((size_t)N * E * 4); F->gy = nn_malloc((size_t)N * E * 4); F->lm = nn_malloc((size_t)N * 4); F->lr = nn_malloc((size_t)N * 4);
+        F->dgs = nn_malloc((size_t)2 * E * 4); F->xsN = N;
+    }
+    F->N = N;
+}
+static at_geom ft_geom(long N, int g) { return (at_geom){.nseq = 1, .S = (int)N, .D = g, .Hh = g, .W = g}; }
+/* X [N][E] fp32 (the xnet stream's residual stream after the frozen blocks) -> the same after the K trainable blocks. at_block runs on the
+   legacy default stream: the xnet stream is drained before and the device after */
+static int ft_forward(dv_net *n, float *X, long N, int g) {
+    dv_ft *F = n->ft; const int E = n->E, K = F->K;
+    ft_size(F, N, E); xnet_sync();
+    nn_d2d(F->xs[0], X, (size_t)N * E * 4);
+    at_geom G = ft_geom(N, g);
+    for (int k = 0; k < K; k++) {
+        G.rmix = n->vb[n->depth - K + k].mix; F->w.kept = 0;
+        if (at_block_fwd(&F->d, F->P, &F->bp[k], F->xs[k], F->xs[k + 1], &G, &F->w)) { fprintf(stderr, "dinovol: fine-tune block %d forward failed\n", k); return -1; }
+    }
+    if (F->train) at_ln_fwd(F->xs[K], n->nw, n->nb, F->tok32, F->lm, F->lr, N, E);
+    nn_d2d(X, F->xs[K], (size_t)N * E * 4);
+    nn_sync();
+    return 0;
+}
+int dv_ft_blocks(const dv_net *n) { return n->ft ? n->ft->K : 0; }
+float *dv_ft_params(dv_net *n, size_t *np) { *np = n->ft ? n->ft->np : 0; return n->ft ? n->ft->P : nullptr; }
+float *dv_ft_grads(dv_net *n) { return n->ft ? n->ft->G : nullptr; }
+void dv_ft_train(dv_net *n, int on) { if (n->ft) n->ft->train = on; }
+const float *dv_ft_tokens32(const dv_net *n, int *N) { *N = n->ft ? (int)n->ft->N : 0; return n->ft && n->ft->train ? n->ft->tok32 : nullptr; }
+int dv_ft_backward(dv_net *n, const float *dtok) {
+    dv_ft *F = n->ft; if (!F || !F->train || !F->K) return -1;
+    const int E = n->E, K = F->K, g = n->T / DV_PATCH; const long N = F->N;
+    nn_zero(F->dgs, (size_t)2 * E * 4);
+    at_ln_bwd(F->xs[K], n->nw, F->lm, F->lr, dtok, F->gy, F->dgs, F->dgs + E, N, E, 0);   /* (the final LN frozen: its gain / bias gradients dropped) */
+    at_geom G = ft_geom(N, g);
+    for (int k = K - 1; k >= 0; k--) {
+        G.rmix = n->vb[n->depth - K + k].mix; F->w.kept = 0;
+        if (at_block_bwd(&F->d, F->P, F->G, &F->bp[k], F->xs[k], F->gy, &G, &F->w)) { fprintf(stderr, "dinovol: fine-tune block %d backward failed\n", k); return -1; }
+    }
+    nn_sync();
+    return 0;
+}
+/* the checkpoint's block b as at_block parameters (host): q / k gains per head copied from the shared 48, layer scales folded into the
+   output projections, no qkv bias (zero) */
+static int ft_fill(const wl_dict *d, int b, const dv_ft *F, int k, float *Ph, int E, int Fh) {
+    const at_bp *bp = &F->bp[k]; char p[256];
+#define T_(s) (snprintf(p, sizeof p, "backbone.blocks.%d." s, b), need(d, p))
+    const wl_tensor *l1w = T_("norm1.weight"), *l1b = T_("norm1.bias"), *l2w = T_("norm2.weight"), *l2b = T_("norm2.bias"), *qkv = T_("attn.qkv.weight"),
+                    *qn = T_("attn.q_norm.weight"), *kn = T_("attn.k_norm.weight"), *pw = T_("attn.proj.weight"), *pb = T_("attn.proj.bias"),
+                    *g1 = T_("gamma_1"), *g2 = T_("gamma_2"), *w1 = T_("mlp.fc1.weight"), *b1 = T_("mlp.fc1.bias"), *w2 = T_("mlp.fc2.weight"), *b2 = T_("mlp.fc2.bias");
+#undef T_
+    if (!l1w || !l1b || !l2w || !l2b || !qkv || !qn || !kn || !pw || !pb || !g1 || !g2 || !w1 || !b1 || !w2 || !b2) return -1;
+    if (qn->numel != DV_HD || w1->shape[0] != 2 * Fh || w2->shape[1] != Fh) { fprintf(stderr, "dinovol: block %d: unexpected fine-tune shapes\n", b); return -1; }
+    memcpy(Ph + bp->ln1g, l1w->data, E * 4); memcpy(Ph + bp->ln1b, l1b->data, E * 4); memcpy(Ph + bp->ln2g, l2w->data, E * 4); memcpy(Ph + bp->ln2b, l2b->data, E * 4);
+    memcpy(Ph + bp->wqkv, qkv->data, (size_t)3 * E * E * 4); memset(Ph + bp->bqkv, 0, (size_t)3 * E * 4);
+    for (int c = 0; c < E; c++) { Ph[bp->qg + c] = qn->data[c % DV_HD]; Ph[bp->kg + c] = kn->data[c % DV_HD]; }
+    for (int o = 0; o < E; o++) { for (int i = 0; i < E; i++) Ph[bp->wo + (size_t)o * E + i] = g1->data[o] * pw->data[(size_t)o * E + i]; Ph[bp->bo + o] = g1->data[o] * pb->data[o]; }
+    memcpy(Ph + bp->w1, w1->data, (size_t)2 * Fh * E * 4); memcpy(Ph + bp->b1, b1->data, (size_t)2 * Fh * 4);
+    for (int o = 0; o < E; o++) { for (int i = 0; i < Fh; i++) Ph[bp->w2 + (size_t)o * Fh + i] = g2->data[o] * w2->data[(size_t)o * Fh + i]; Ph[bp->b2 + o] = g2->data[o] * b2->data[o]; }
+    return 0;
+}
+int dv_ft_init(dv_net *n, const char *ckpt, int K) {
+    ft_free(n->ft); n->ft = nullptr;
+    if (K <= 0) return 0;
+    if (K > n->depth) { fprintf(stderr, "dinovol: --K %d > %d blocks\n", K, n->depth); return -1; }
+    if (!n->vb[0].qn) { fprintf(stderr, "dinovol: fine-tuning needs QK-norm blocks (at_block always normalises q / k)\n"); return -1; }
+    wl_dict *d = wl_load(ckpt, "teacher"); if (!d) d = wl_load(ckpt, "method.state.teacher");
+    if (!d) { fprintf(stderr, "dinovol: %s: %s\n", ckpt, wl_error()); return -1; }
+    dv_ft *F = ft_new(n, K); float *Ph = calloc(F->np, 4); int rc = 0;
+    for (int k = 0; k < K && !rc; k++) rc = ft_fill(d, n->depth - K + k, F, k, Ph, n->E, n->F);
+    wl_free(d);
+    if (!rc) nn_h2d(F->P, Ph, F->np * 4);
+    free(Ph);
+    if (rc) { ft_free(F); return -1; }
+    n->ft = F; return 0;
+}
+typedef struct { char magic[8]; int32_t K, depth, E, H, F, hd; int64_t np; } ft_head;
+int dv_ft_save(const dv_net *n, const char *path, const float *head, int hd) {
+    const dv_ft *F = n->ft; const size_t np = F ? F->np : 0;
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb"); if (!f) { fprintf(stderr, "dinovol: cannot write %s\n", tmp); return -1; }
+    ft_head H = {{'D', 'V', 'F', 'T', '0', '0', '0', '1'}, F ? F->K : 0, n->depth, n->E, n->H, n->F, head ? hd : 0, (int64_t)np};
+    float *Ph = np ? malloc(np * 4) : nullptr; if (np) nn_d2h(Ph, F->P, np * 4);
+    int rc = fwrite(&H, sizeof H, 1, f) != 1 || (np && fwrite(Ph, 4, np, f) != np) || (head && hd > 0 && fwrite(head, 4, (size_t)hd * (n->E + 1), f) != (size_t)hd * (n->E + 1));
+    free(Ph); rc |= fclose(f) != 0;
+    if (rc || rename(tmp, path)) { fprintf(stderr, "dinovol: cannot write %s\n", path); return -1; }
+    return 0;
+}
+int dv_ft_load(dv_net *n, const char *path, float **head, int *hd) {
+    FILE *f = fopen(path, "rb"); ft_head H;
+    if (!f || fread(&H, sizeof H, 1, f) != 1 || memcmp(H.magic, "DVFT0001", 8)) { fprintf(stderr, "dinovol: %s: not a fine-tune file\n", path); if (f) fclose(f); return -1; }
+    if (H.depth != n->depth || H.E != n->E || H.H != n->H || H.F != n->F || H.K < 0 || H.K > n->depth) { fprintf(stderr, "dinovol: %s: made for another net (%d blocks, E %d)\n", path, H.depth, H.E); fclose(f); return -1; }
+    ft_free(n->ft); n->ft = nullptr; int rc = 0;
+    if (H.K) {
+        dv_ft *F = ft_new(n, H.K);
+        if ((int64_t)F->np != H.np) { fprintf(stderr, "dinovol: %s: %lld parameters, expected %zu\n", path, (long long)H.np, F->np); ft_free(F); fclose(f); return -1; }
+        float *Ph = malloc(F->np * 4); rc = fread(Ph, 4, F->np, f) != F->np;
+        if (!rc) nn_h2d(F->P, Ph, F->np * 4);
+        free(Ph); if (rc) ft_free(F); else n->ft = F;
+    }
+    if (head) *head = nullptr;
+    if (hd) *hd = H.hd;
+    if (!rc && H.hd > 0 && head) { const size_t m = (size_t)H.hd * (n->E + 1); *head = malloc(m * 4); rc = fread(*head, 4, m, f) != m; }
+    fclose(f);
+    if (rc) fprintf(stderr, "dinovol: %s: truncated\n", path);
+    return rc ? -1 : 0;
+}
+
 int dv_forward(dv_net *n, const uint8_t *u8_dev, int T, float center, float scale, float hi) { return dv_forward_norm(n, u8_dev, T, -1e30f, hi, center, scale); }
 int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi, float center, float scale) {
     if (T % (DV_PATCH * 2) || T < 32) { fprintf(stderr, "dinovol: tile %d must be a multiple of 16\n", T); return -1; }
@@ -325,7 +463,8 @@ int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi,
     xt_free(&tk);
     xt h = xt_new(1, 1, 1, (int)N, n->E), o = xt_new(1, 1, 1, (int)N, n->E);
     dv_prof(DVP_TOK);
-    for (int b = 0; b < n->depth; b++) {
+    const int bft = n->ft && n->ft->K ? n->depth - n->ft->K : n->depth;   /* blocks from bft on: the fp32 trainable ones */
+    for (int b = 0; b < bft; b++) {
         const vblock *V = &n->vb[b];
         dv_layernorm32(X, V->ln1w, V->ln1b, 1e-5f, h.p, N, n->E);
         dv_prof(DVP_LN);
@@ -354,6 +493,7 @@ int dv_forward_norm(dv_net *n, const uint8_t *u8_dev, int T, float lo, float hi,
         else { xt u = xconv_fwd(&V->fc2, G, nullptr, XA_NONE); xt_free(&G); dv_add_half(X, u.p, N * n->E); xt_free(&u); }
         dv_prof(DVP_FC2);
     }
+    if (bft < n->depth && ft_forward(n, X, N, g)) return -1;
     dv_layernorm32(X, n->nw, n->nb, 1e-5f, h.p, N, n->E);
     n->tok = xt_new(1, g, g, g, n->E);
     {

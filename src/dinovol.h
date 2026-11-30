@@ -95,6 +95,20 @@ const void *dv_cls(const dv_net *n);        /* device fp16 [480]: the last forwa
 /* the dense head at P points (tile voxel-index coordinates [P][3] on the device), in chunks: unit dense / ink vectors accumulated
    w[p] x into acc[rows[p]][nd + ni] (wgt nullptr: written to acc[p]) */
 int dv_net_points(dv_net *n, const float *coords_dev, const float *wgt_dev, const int *rows_dev, int P, float *acc_dev);
+/* fine-tuning (dinovol-probe ft, lead 11-30): the last K transformer blocks as fp32 trainable at_block's (src/attn.h, rope 3 = this
+   net's mixed RoPE, the fp32 attention core), layer scales folded into the projections; the earlier blocks, the CNN and the final
+   LayerNorm stay frozen (their activations are not kept). dv_forward* then runs those K blocks through at_block (training or not).
+   dv_ft_init: from the checkpoint's own weights (needs nn_init + QK-norm blocks); dv_ft_load: a dv_ft_save file (its blocks, plus an
+   optional linear head hd x (E + 1) floats, W rows then the bias, returned malloc'd in *head / *hd when asked). */
+int dv_ft_init(dv_net *n, const char *ckpt, int K);
+int dv_ft_save(const dv_net *n, const char *path, const float *head, int hd);
+int dv_ft_load(dv_net *n, const char *path, float **head, int *hd);
+int dv_ft_blocks(const dv_net *n);                       /* K (0: none) */
+float *dv_ft_params(dv_net *n, size_t *np);              /* device fp32 parameters / their gradients (dv_ft_backward accumulates) */
+float *dv_ft_grads(dv_net *n);
+void dv_ft_train(dv_net *n, int on);                     /* on: forwards keep the K blocks' inputs and the fp32 final tokens */
+const float *dv_ft_tokens32(const dv_net *n, int *N);    /* device fp32 [N][E] final-LayerNorm rows of the last training forward (5 prefix rows first) */
+int dv_ft_backward(dv_net *n, const float *dtok32_dev);  /* d loss / d those rows -> the K blocks' parameter gradients (+=) */
 /* debug / parity: device pointers of skip k (0..2) and the FPN grid, with their edge and channels */
 const void *dv_skip(const dv_net *n, int k, int *edge, int *ch);
 const void *dv_fpn(const dv_net *n, int *edge, int *ch);
