@@ -9,6 +9,8 @@
           the sigmoid), ink-score's input (dev/devscore.sh's scoring, scripted outside). */
 #include "dinovol.h"
 #include "dn_far.h"
+#include "dn_pot.h"
+#include "meshcodes.h"
 #include "nn.h"
 #include "imgops.h"
 #include "json.h"
@@ -574,18 +576,20 @@ static int cmd_stats(int argc, char **argv) {
    8 k + 3.5 (dino-pfeats' readout), then the head; loss softplus(tau (cos(a, b) - cos(a, s))). Tiles overlapping any --pairs box of
    --scroll (their triplets' bounding box + 16) are never drawn. K 0: the head alone on frozen tokens. Out: a dv_ft_save file
    (dino-pfeats --ft FILE scores it: the tok block is then the head's output). ---- */
-typedef struct { int64_t o[3]; uint8_t *ct; int np; float *pt; uint8_t *wr; } ft_item;
+typedef struct { int64_t o[3]; uint8_t *ct; int np; float *pt; uint8_t *wr; int32_t *ak; } ft_item;   /* ak: absolute winding k = round(18 q) (--pot-mesh), INT32_MIN unknown */
 typedef struct {
-    z3 *ct, *cz[2]; int ncz, T, minlab, nbox, Q;   /* cz: one or two code rasters (a voxel's code: the first non-zero) */ int64_t (*box)[6]; uint64_t rng; int64_t shp[3]; int nth;
+    z3 *ct, *cz[2], *cc[2]; int ncz, T, minlab, nbox, Q;   /* cz: one or two code rasters (a voxel's code: the first non-zero); cc: their meshes' coarse turn arrays (--pot-mesh) */ int64_t (*box)[6]; uint64_t rng; int64_t shp[3]; int nth;
     int ncand; int64_t (*cand)[3];   /* code shards (L1 origins) holding data */
     ft_item ring[2]; int head, count, stop; pthread_mutex_t mu; pthread_cond_t cv; long tried;
 } ft_feed;
 static uint64_t ft_rand(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s; }
 static int ft_draw(ft_feed *F, ft_item *it) {
     const int T = F->T, T2 = 2 * T, mg = 8; const int64_t n2[3] = {T2, T2, T2}, n1[3] = {T, T, T};
-    uint8_t *code = malloc((size_t)T2 * T2 * T2), *code2 = F->ncz > 1 ? malloc((size_t)T2 * T2 * T2) : nullptr;
+    const size_t V2 = (size_t)T2 * T2 * T2;
+    uint8_t *code = malloc(V2), *code2 = F->ncz > 1 ? malloc(V2) : nullptr, *src = F->ncz > 1 ? malloc(V2) : nullptr, *crs = F->cc[0] ? malloc(V2) : nullptr, *crs2 = F->cc[1] ? malloc(V2) : nullptr;
+#define FT_FREE() do { free(code); free(code2); free(src); free(crs); free(crs2); } while (0)
     for (;;) {
-        if (F->stop) { free(code); free(code2); return -1; }
+        if (F->stop) { FT_FREE(); return -1; }
         F->tried++;
         const int64_t *c = F->cand[ft_rand(&F->rng) % (uint64_t)F->ncand]; int64_t o[3];
         for (int d = 0; d < 3; d++) { int64_t v = (c[d] + (int64_t)(ft_rand(&F->rng) % 512)) / 2 - T / 2; if (v > F->shp[d] - T) v = F->shp[d] - T; if (v < 0) v = 0; o[d] = v; }
@@ -593,10 +597,12 @@ static int ft_draw(ft_feed *F, ft_item *it) {
         for (int b = 0; b < F->nbox && !bad; b++) { int in = 1; for (int d = 0; d < 3; d++) in &= o[d] < F->box[b][3 + d] + 16 && o[d] + T > F->box[b][d] - 16; bad = in; }
         if (bad) continue;
         const int64_t o2[3] = {2 * o[0], 2 * o[1], 2 * o[2]};
-        if (z3_read(F->cz[0], o2, n2, code, F->nth) || (code2 && z3_read(F->cz[1], o2, n2, code2, F->nth))) { fprintf(stderr, "dinovol-probe ft: code read: %s\n", z3_error()); free(code); free(code2); return -1; }
-        if (code2) for (size_t i = 0; i < (size_t)T2 * T2 * T2; i++) if (!code[i]) code[i] = code2[i];
+        if (z3_read(F->cz[0], o2, n2, code, F->nth) || (code2 && z3_read(F->cz[1], o2, n2, code2, F->nth))) { fprintf(stderr, "dinovol-probe ft: code read: %s\n", z3_error()); FT_FREE(); return -1; }
+        if (code2) for (size_t i = 0; i < V2; i++) { src[i] = 0; if (!code[i] || code[i] == 255) { if (code2[i] && code2[i] != 255) { code[i] = code2[i]; src[i] = 1; } } }
+        for (size_t i = 0; i < V2; i++) if (code[i] == 255) code[i] = 0;   /* (a mesh conflict: unlabelled) */
         long nl = 0; for (int z = 2 * mg; z < T2 - 2 * mg; z++) for (int y = 2 * mg; y < T2 - 2 * mg; y++) { const uint8_t *r = code + ((size_t)z * T2 + y) * T2; for (int x = 2 * mg; x < T2 - 2 * mg; x++) nl += r[x] != 0; }
         if (nl < F->minlab) continue;
+        if (crs && (z3_read(F->cc[0], o2, n2, crs, F->nth) || (crs2 && z3_read(F->cc[1], o2, n2, crs2, F->nth)))) { fprintf(stderr, "dinovol-probe ft: coarse turn read: %s\n", z3_error()); FT_FREE(); return -1; }
         /* up to Q labelled voxels, uniformly (reservoir), in tile coordinates (L1 voxel q -> q / 2 - 0.25) */
         it->np = 0; long seen = 0;
         for (int z = 2 * mg; z < T2 - 2 * mg; z++) for (int y = 2 * mg; y < T2 - 2 * mg; y++) { const uint8_t *r = code + ((size_t)z * T2 + y) * T2;
@@ -604,9 +610,12 @@ static int ft_draw(ft_feed *F, ft_item *it) {
                 const long i = seen++, j = i < F->Q ? i : (long)(ft_rand(&F->rng) % (uint64_t)(i + 1));
                 if (j >= F->Q) continue;
                 if (i < F->Q) it->np = (int)i + 1;
-                it->pt[3 * j] = z * 0.5f - 0.25f; it->pt[3 * j + 1] = y * 0.5f - 0.25f; it->pt[3 * j + 2] = x * 0.5f - 0.25f; it->wr[j] = (uint8_t)(r[x] - 1); } }
-        if (z3_read(F->ct, o, n1, it->ct, F->nth)) { fprintf(stderr, "dinovol-probe ft: CT read: %s\n", z3_error()); free(code); free(code2); return -1; }
-        memcpy(it->o, o, sizeof o); free(code); free(code2); return 0;
+                it->pt[3 * j] = z * 0.5f - 0.25f; it->pt[3 * j + 1] = y * 0.5f - 0.25f; it->pt[3 * j + 2] = x * 0.5f - 0.25f; it->wr[j] = (uint8_t)(r[x] - 1);
+                if (crs) { const size_t vi = (size_t)(r - code) + x; const uint8_t cb = src && src[vi] ? (crs2 ? crs2[vi] : 0) : crs[vi];
+                    it->ak[j] = cb > 1 && cb < 254 ? 252 * ((int32_t)cb - 101) + r[x] - 1 : INT32_MIN; } } }
+        if (z3_read(F->ct, o, n1, it->ct, F->nth)) { fprintf(stderr, "dinovol-probe ft: CT read: %s\n", z3_error()); FT_FREE(); return -1; }
+        memcpy(it->o, o, sizeof o); FT_FREE(); return 0;
+#undef FT_FREE
     }
 }
 static void *ft_worker(void *arg) {
@@ -673,6 +682,7 @@ static int cmd_ft(int argc, char **argv) {
                         "         [--K 2] [--hd 64 (0: no head)] [--tile 128] [--anchors 256 (8..256)] [--minutes 25] [--steps 0] [--lr 1e-5] [--hlr 1e-3] [--warmup 50] [--tau 10]\n"
                         "         [--dmax 40] [--init FT.bin] [--min-labelled 4000] [--dry N (CPU: N tiles' data only)] [--stats-dir DIR] [--gpu 0] [--seed 1] [--threads 6] [--log-every 25]\n"
                         "         [--near-w 3 (triplets with |a - b| <= 50 um)] [--um 9.596] [--blank 0 (share of blanked input blocks)] [--blank-block 32]\n"
+                        "         [--pot-mesh QA[,QB] (the --codes-root rasters' meshes: absolute winding, the dn_pot head) [--pot-scale 16] [--pot-delta 0.25]]\n"
                         "         [--pair-w 0 (far-pair winding head, src/dn_far.h)] [--pair-n 256] [--pair-mm 1,2.4]   (--codes-root A[,B]: the first non-zero code)\n"); return 2; }
     /* excluded boxes: the bounding boxes of each --pairs box's triplet points (tsv columns 8-14: az ay ax sy sx by bx) */
     FILE *pf = fopen(pairs, "r"); if (!pf) { fprintf(stderr, "dinovol-probe ft: cannot read %s\n", pairs); return 1; }
@@ -704,10 +714,22 @@ static int cmd_ft(int argc, char **argv) {
             char p[1600]; snprintf(p, sizeof p, "%s/%s/c/%lld/%lld/%lld", crl[r], ckey, (long long)i, (long long)j, (long long)k); struct stat st;
             if (!stat(p, &st) && st.st_size > 4096 && FD.ncand < 65536) { FD.cand[FD.ncand][0] = i * 512; FD.cand[FD.ncand][1] = j * 512; FD.cand[FD.ncand][2] = k * 512; FD.ncand++; } }
     }
+    const char *pmesh = opt(argc, argv, "--pot-mesh", nullptr);   /* the meshes of each --codes-root, in order: their coarse turn arrays -> absolute winding */
+    if (pmesh) {
+        char ck1[1100]; snprintf(ck1, sizeof ck1, "%s", key); char *sl = strrchr(ck1, '/'); if (!sl) { fprintf(stderr, "dinovol-probe ft: --pot-mesh needs a --key ending in /LEVEL\n"); return 2; }
+        snprintf(sl + 1, sizeof ck1 - (size_t)(sl + 1 - ck1), "1");
+        int r = 0;
+        for (const char *c0 = pmesh; c0 && *c0 && r < 2; r++) { const char *c1 = strchr(c0, ','); const size_t L = c1 ? (size_t)(c1 - c0) : strlen(c0); char dir[1024];
+            snprintf(dir, sizeof dir, "%.*s", (int)L, c0); c0 = c1 ? c1 + 1 : nullptr;
+            z3 *l1 = s ? z3_open(s, ck1, nullptr) : nullptr;
+            FD.cc[r] = l1 ? mesh_codes_open(dir, "q.tif", nullptr, 1, l1, -2) : nullptr;
+            if (!FD.cc[r]) { fprintf(stderr, "dinovol-probe ft: --pot-mesh %s: cannot open its coarse turn array (CT %s)\n", dir, ck1); return 1; } }
+        if (r != FD.ncz) { fprintf(stderr, "dinovol-probe ft: --pot-mesh names %d mesh dirs for %d --codes-root rasters\n", r, FD.ncz); return 2; }
+    }
     if (!FD.ncand) { fprintf(stderr, "dinovol-probe ft: no code shards under %s/%s/c (local zarr v3 rasters with 512^3 shards expected)\n", croot, ckey); return 1; }
     FD.T = T; FD.minlab = opt_atoi("--min-labelled", opt(argc, argv, "--min-labelled", "4000")); FD.nbox = nbox; FD.box = box; FD.Q = 8192; FD.nth = nthreads;
     FD.rng = strtoull(opt(argc, argv, "--seed", "1"), nullptr, 10) * 0x9E3779B97F4A7C15ull + 7;
-    for (int r = 0; r < 2; r++) { FD.ring[r].ct = malloc((size_t)T * T * T); FD.ring[r].pt = malloc((size_t)FD.Q * 12); FD.ring[r].wr = malloc((size_t)FD.Q); }
+    for (int r = 0; r < 2; r++) { FD.ring[r].ct = malloc((size_t)T * T * T); FD.ring[r].pt = malloc((size_t)FD.Q * 12); FD.ring[r].wr = malloc((size_t)FD.Q); FD.ring[r].ak = malloc(sizeof(int32_t) * FD.Q); }
     pthread_mutex_init(&FD.mu, nullptr); pthread_cond_init(&FD.cv, nullptr);
     fprintf(stderr, "dinovol-probe ft: %d code shards with data; CT %s median %.1f scale %.2f\n", FD.ncand, key, S[0], S[1]);
     const int dry = opt_atoi("--dry", opt(argc, argv, "--dry", "0"));
@@ -719,6 +741,10 @@ static int cmd_ft(int argc, char **argv) {
             for (int i = 0; i < nt; i++) { const float *a = it->pt + 3 * tr[3 * i], *b = it->pt + 3 * tr[3 * i + 2]; dm += sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); }
             for (int i = 0; i < it->np; i++) wr[it->wr[i] / 18]++;
             int nw = 0; for (int w = 0; w < 14; w++) nw += wr[w] > 0;
+            if (FD.cc[0]) { int na = 0, bad = 0; int32_t lo = INT32_MAX, hi = INT32_MIN;
+                for (int i = 0; i < it->np; i++) { const int32_t k = it->ak[i]; if (k == INT32_MIN) continue; na++; if (k < lo) lo = k; if (k > hi) hi = k;
+                    if (((k % 252) + 252) % 252 != it->wr[i]) bad++; }
+                fprintf(stderr, "dinovol-probe ft dry: absolute winding on %d / %d points, %.1f turns spanned, %d inconsistent with the fine code\n", na, it->np, na ? (hi - lo) / 18.0 : 0, bad); }
             fprintf(stderr, "dinovol-probe ft dry: tile %lld %lld %lld: %d points, %d wraps, %d triplets, mean |a - b| %.1f voxels (%ld draws, %.1f s)\n",
                     (long long)it->o[0], (long long)it->o[1], (long long)it->o[2], it->np, nw, nt, nt ? dm / nt : 0, FD.tried, pnow() - t0);
         }
@@ -776,9 +802,13 @@ static int cmd_ft(int argc, char **argv) {
     int *tri = malloc(sizeof(int) * 3 * A), *prs = malloc(sizeof(int) * 2 * PN), *ins = malloc(sizeof(int) * Q); uint8_t *inb = calloc((size_t)Q, 1), *u8h = malloc((size_t)T * T * T);
     float (*w8)[8] = malloc(sizeof *w8 * MP); size_t (*ix)[8] = malloc(sizeof *ix * MP);
     float *tv = malloc((size_t)MP * E * 4), *gtv = malloc((size_t)MP * E * 4), *fv = malloc((size_t)3 * A * HD * 4), *gf = malloc((size_t)3 * A * HD * 4), *twt = malloc(sizeof(float) * A);
-    dn_far far = {0};
-    if (pw > 0 && (!hd || hd > FAR_MAXD || far_init(&far, HD, 64, FD.rng ^ 0x77))) { fprintf(stderr, "dinovol-probe ft: --pair-w needs a head of 1..%d (--hd)\n", FAR_MAXD); return 2; }
-    int *pdum = malloc(sizeof(int) * Q), *pxall = malloc(sizeof(int) * 3 * Q), *ppi = malloc(sizeof(int) * PN), *ppj = malloc(sizeof(int) * PN), *pcode = malloc(sizeof(int) * 2 * PN), *pxyz = malloc(sizeof(int) * 6 * PN);
+    /* the pair term: with --pot-mesh rv-dinodist's potential head on the ABSOLUTE winding (src/dn_pot.h: Huber on u_j - u_i - dk / 18 / S;
+       1667 holds ~30 turns in 3 mm, mod 14 aliases), else the mod-14 dn_far head */
+    const int usepot = FD.cc[0] != nullptr; const double pscale = opt_atof("--pot-scale", opt(argc, argv, "--pot-scale", "16")), pdelta = opt_atof("--pot-delta", opt(argc, argv, "--pot-delta", "0.25"));
+    dn_far far = {0}; dn_pot pot = {0}; double spdk = 0, spe = 0;
+    if (pw > 0 && (!hd || hd > FAR_MAXD || (usepot ? pot_init(&pot, HD, 128, FD.rng ^ 0x77) : far_init(&far, HD, 64, FD.rng ^ 0x77)))) { fprintf(stderr, "dinovol-probe ft: --pair-w needs a head of 1..%d (--hd)\n", FAR_MAXD); return 2; }
+    if (pw > 0) fprintf(stderr, "dinovol-probe ft: pair term %s\n", usepot ? "dn_pot (absolute winding)" : "dn_far (mod 14 turns)");
+    int *pvid = malloc(sizeof(int) * Q), *pdum = malloc(sizeof(int) * Q), *pxall = malloc(sizeof(int) * 3 * Q), *ppi = malloc(sizeof(int) * PN), *ppj = malloc(sizeof(int) * PN), *pcode = malloc(sizeof(int) * 2 * PN), *pxyz = malloc(sizeof(int) * 6 * PN);
     float *pe = malloc((size_t)2 * PN * HD * 4), *pge = malloc((size_t)2 * PN * HD * 4); double spb[2 * FAR_NB] = {0};
     const uint8_t fill = (uint8_t)(S[0] < 0 ? 0 : S[0] > 255 ? 255 : lrintf(S[0]));
     uint64_t trng = FD.rng ^ 0xABCDEF; const double t0 = pnow(); double sl = 0, sacc = 0, snacc = 0, snn = 0, spl = 0, sperr = 0; long sn = 0, stile = 0, spn = 0;
@@ -799,7 +829,11 @@ static int cmd_ft(int argc, char **argv) {
         xh2d(u8d, blank > 0 ? u8h : it->ct, (size_t)T * T * T);
         const int nt = ft_triplets(it, A, (float)dmax, &trng, tri, nin ? ins : nullptr, nin);
         int npr = 0;
-        if (pw > 0) {   /* far_pairs on the labelled points (one dummy component: distance-matched only), the pair's codes are set below */
+        if (pw > 0 && usepot) {   /* pot_pairs on the points with an absolute winding (different k, distance-matched) */
+            int nv = 0; for (int i = 0; i < it->np; i++) if (it->ak[i] != INT32_MIN) { pvid[nv] = i; pdum[nv] = it->ak[i]; for (int d = 0; d < 3; d++) pxall[3 * nv + d] = (int)lrintf(it->pt[3 * i + d]); nv++; }
+            npr = pot_pairs(pdum, pxall, nv, pdmin, pdmax, PN, &trng, ppi, ppj);
+            for (int k = 0; k < npr; k++) { prs[2 * k] = pvid[ppi[k]]; prs[2 * k + 1] = pvid[ppj[k]]; }
+        } else if (pw > 0) {   /* far_pairs on the labelled points (one dummy component: distance-matched only), the pair's codes are set below */
             for (int i = 0; i < it->np; i++) { pdum[i] = 1 << 8; for (int d = 0; d < 3; d++) pxall[3 * i + d] = (int)lrintf(it->pt[3 * i + d]); }
             npr = far_pairs(pdum, pxall, it->np, pdmin, pdmax, PN, &trng, ppi, ppj);
             for (int k = 0; k < npr; k++) { prs[2 * k] = ppi[k]; prs[2 * k + 1] = ppj[k]; }
@@ -852,12 +886,14 @@ static int cmd_ft(int argc, char **argv) {
                 const int q = 3 * nt + 2 * k + side; const float *f = fv + (size_t)q * HD; double nn2 = 0; for (int o = 0; o < HD; o++) nn2 += f[o] * f[o];
                 const float inv = (float)(1 / (sqrt(nn2) + 1e-12)); float *e = pe + (size_t)(2 * k + side) * HD; for (int o = 0; o < HD; o++) e[o] = f[o] * inv;
                 const int pi = prs[2 * k + side]; for (int d = 0; d < 3; d++) pxyz[3 * (2 * k + side) + d] = (int)lrintf(it->pt[3 * pi + d]);
-                pcode[2 * k + side] = 1 << 8 | (side ? ((int)lrint(ft_dw(it->wr[prs[2 * k + 1]], it->wr[prs[2 * k]]) * 3.5) % 252 + 252) % 252 : 0);
+                pcode[2 * k + side] = usepot ? it->ak[prs[2 * k + side]] : 1 << 8 | (side ? ((int)lrint(ft_dw(it->wr[prs[2 * k + 1]], it->wr[prs[2 * k]]) * 3.5) % 252 + 252) % 252 : 0);
                 ppi[k] = 2 * k; ppj[k] = 2 * k + 1; }
-            memset(pge, 0, (size_t)2 * npr * HD * 4); double acc[2 + 2 * FAR_NB];
-            spl += far_loss_grad(&far, pe, pcode, pxyz, pdmin, pdmax, ppi, ppj, npr, (float)pw, pge, acc); spn++; sperr += acc[0] ? acc[1] / acc[0] : 0;
+            memset(pge, 0, (size_t)2 * npr * HD * 4); double acc[2 + 2 * POT_NB + 2 + 2 * FAR_NB] = {0};
+            if (usepot) { spl += pot_loss_grad(&pot, pe, pcode, pxyz, pdmin, pdmax, ppi, ppj, npr, (float)pw, (float)pscale, (float)pdelta, pge, acc); spdk += acc[0] ? acc[2 + 2 * POT_NB] / acc[0] : 0; spe += acc[0] ? acc[3 + 2 * POT_NB] / acc[0] : 0; }
+            else spl += far_loss_grad(&far, pe, pcode, pxyz, pdmin, pdmax, ppi, ppj, npr, (float)pw, pge, acc);
+            spn++; sperr += acc[0] ? acc[1] / acc[0] : 0;
             for (int b = 0; b < FAR_NB; b++) { spb[2 * b] += acc[2 + 2 * b]; spb[2 * b + 1] += acc[3 + 2 * b]; }
-            far_adam(&far, (float)(hlr * (step < warm ? (step + 1.0) / warm : 1.0)));
+            if (usepot) pot_adam(&pot, (float)(hlr * (step < warm ? (step + 1.0) / warm : 1.0))); else far_adam(&far, (float)(hlr * (step < warm ? (step + 1.0) / warm : 1.0)));
             for (int k = 0; k < 2 * npr; k++) {   /* through the normalisation: d f = (g - (g . e) e) / |f| */
                 const int q = 3 * nt + k; const float *f = fv + (size_t)q * HD, *e = pe + (size_t)k * HD, *ge = pge + (size_t)k * HD; float *g2 = gf + (size_t)q * HD;
                 double nn2 = 0, ge_e = 0; for (int o = 0; o < HD; o++) { nn2 += f[o] * f[o]; ge_e += ge[o] * e[o]; }
@@ -876,10 +912,12 @@ static int cmd_ft(int argc, char **argv) {
             nn_adamw(P, G, m1, v1, np, (float)(lr * ramp), 0.9f, 0.999f, 1e-8f, 0.f, step + 1); nn_sync(); }
         if (every > 0 && (step + 1) % every == 0) {
             fprintf(stderr, "dinovol-probe ft: step %d loss %.4f train acc %.3f near %.3f (%.0f)", step + 1, sl / sn, sacc / sn, snn ? snacc / snn : NAN, snn);
-            if (spn) { fprintf(stderr, " | far loss %.4f acc %.3f (thirds", spl / spn, sperr / spn);
+            if (spn) { fprintf(stderr, " | %s loss %.4f acc %.3f", usepot ? "pot" : "far", spl / spn, sperr / spn);
+                if (usepot) fprintf(stderr, " |dk| %.1f |err| %.2f turns", spdk / spn, spe / spn);
+                fprintf(stderr, " (thirds");
                 for (int b = 0; b < FAR_NB; b++) fprintf(stderr, " %.3f", spb[2 * b] ? spb[2 * b + 1] / spb[2 * b] : NAN); fprintf(stderr, ")"); memset(spb, 0, sizeof spb); }
             fprintf(stderr, " (%ld tiles, %d triplets, %d pairs, %d in blanks, %ld draws) %.2f s/step\n", stile, nt, npr, nin, FD.tried, (pnow() - t0) / (step + 1));
-            sl = sacc = snacc = snn = spl = sperr = 0; sn = spn = 0; }
+            sl = sacc = snacc = snn = spl = sperr = spdk = spe = 0; sn = spn = 0; }
     }
     pthread_mutex_lock(&FD.mu); if (FD.stop == 2) rc = 1; FD.stop = 1; pthread_cond_broadcast(&FD.cv); pthread_mutex_unlock(&FD.mu); pthread_join(th, nullptr);
     if (!rc) rc = dv_ft_save(net, out, hd ? Wh : nullptr, hd) ? 1 : 0;
