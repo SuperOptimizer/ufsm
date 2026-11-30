@@ -61,6 +61,7 @@ ufsm_exe(test_annotimport SUITE tests/test_annotimport.c OBJS annotimport fit fi
 ufsm_exe(test_annot SUITE tests/test_annot.c OBJS annot z3w zarr3 store json tfx imgops jpegpar tiffw tiff surfcomp LIBS LDLIBS)
 ufsm_exe(test_attn SUITE tests/test_attn.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_dinovol_bwd SUITE tests/test_dinovol_bwd.c OBJS NN LP LIBS LDLIBS CUDA m)
+ufsm_exe(test_dn_far SUITE tests/test_dn_far.c OBJS dn_far LIBS m)
 ufsm_exe(test_xnet_oom SUITE tests/test_xnet_oom.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_xnet_concat SUITE tests/test_xnet_concat.c OBJS NN LP LIBS LDLIBS CUDA)
 ufsm_exe(test_attn_dfm SUITE tests/test_attn_dfm.c OBJS NN LP LIBS LDLIBS CUDA)

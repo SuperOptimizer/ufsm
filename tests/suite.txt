@@ -215,6 +215,7 @@ test_head32                                    | gpu          |     2 | ./$B/tes
 test_sslstat                                   |              |     1 | ./$B/test_sslstat
 test_attn                                      | gpu          |    25 | ./$B/test_attn
 test_dinovol_bwd                               | gpu          |     8 | ./$B/test_dinovol_bwd
+test_dn_far                                    |              |     1 | ./$B/test_dn_far
 test_vwt                                       | gpu,smoke    |     3 | ./$B/test_vwt
 test_vwt_mv                                    | gpu          |     1 | ./$B/test_vwt_mv
 test_vwt_fast                                  | gpu          |     2 | ./$B/test_vwt_fast
