@@ -2410,16 +2410,22 @@ static void ctx_probe(gpu_state *d, shape5 ls, int P) {
     const size_t slab = (size_t)NZ * HW * HW; _Float16 *hb = malloc(slab * CH * 2), *fb = malloc(slab * W0 * 2), *h0 = malloc((size_t)NZ * NY * NY * C * 2), *f0 = malloc((size_t)NZ * NY * NY * W0 * 2);
     if (!xs0 || !xz || !hb || !fb || !h0 || !f0) { fprintf(stderr, "UFSM_ERF_CTX: host memory\n"); exit(2); }
     nn_sync(); nn_d2h(xs0, d->x, p3 * xb);
-    const int rs[] = {0, 32, 64, 128, 256, 512};
+    const int rs[] = {0, 1 << 30, 32, 64, 128, 256, 512};   /* (1 << 30: the full window again, the noise floor of the training forward) */
     fprintf(stderr, "erf-ctx: %s net, window %d x %d^2, centre %d^3 %s; CT zeroed outside a centred cube of side r\n", vox ? "voxel" : "latent", g_Pz, P, vox ? 16 : 4, vox ? "voxels" : "cells");
-    for (int k = 0; k < 6; k++) {
-        const int r = rs[k]; if (r >= P) continue;
-        if (r) { memcpy(xz, xs0, p3 * xb); const int a = zc - r / 2, b = yc - r / 2;
+    for (int k = 0; k < 7; k++) {
+        const int r = rs[k]; if (r >= P && r != 1 << 30) continue;
+        if (r && r < P) { memcpy(xz, xs0, p3 * xb); const int a = zc - r / 2, b = yc - r / 2;
                  for (int z = 0; z < g_Pz; z++) for (int y = 0; y < P; y++) for (int x = 0; x < P; x++)
                      if (z < a || z >= a + r || y < b || y >= b + r || x < b || x >= b + r) memset(xz + (((size_t)z * P + y) * P + x) * xb, 0, xb);
                  nn_h2d(d->x, xz, p3 * xb); }
         else nn_h2d(d->x, xs0, p3 * xb);
         unet_forward_x(d->u, d->x, ls, 1, g_xfmt != 0);
+        if (!r) {   /* GroupNorm frozen at the full window's statistics for the other passes (as UFSM_ERF_GNFROZEN): zeroing the CT outside the cube
+                       must change the centre only through the convolutions / attention, not through the window-wide normalisation */
+            float *gns = malloc(unet_gn_nstats(d->u) * sizeof(float));
+            if (!gns || unet_gn_stats_get(d->u, gns)) { fprintf(stderr, "UFSM_ERF_CTX: no GroupNorm statistics\n"); exit(2); }
+            unet_gn_freeze(d->u, gns); unet_gn_freeze_train(d->u, 1); free(gns);
+        }
         void *ob = vox ? d->hs_lg : d->lgc;
         if (unet_head_fwd_z(d->u, Z0, Z0 + NZ, ob)) { fprintf(stderr, "UFSM_ERF_CTX: the head is not covered\n"); exit(2); }
         nn_sync(); nn_d2h(hb, ob, slab * CH * 2);
@@ -2434,7 +2440,7 @@ static void ctx_probe(gpu_state *d, shape5 ls, int P) {
                     if (!r) f0[o * W0 + c] = (_Float16)a; else { const float b0 = (float)f0[o * W0 + c]; ab += a * b0; aa += a * a; bb += b0 * b0; } }
                 if (r && aa > 0 && bb > 0) { cs += ab / sqrt(aa * bb); nv++; } }
         }
-        if (r) fprintf(stderr, "erf-ctx r %4d: head relative change %.4f%s", r, n2 > 0 ? sqrt(e2 / n2) : 0, vox ? "" : "\n");
+        if (r) fprintf(stderr, "erf-ctx r %4d: head relative change %.4f%s", r < P ? r : 0, n2 > 0 ? sqrt(e2 / n2) : 0, vox ? "" : "\n");
         if (r && vox) fprintf(stderr, ", dec[0] feature cosine %.4f\n", nv ? cs / nv : 0);
     }
     exit(0);
