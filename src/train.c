@@ -2398,7 +2398,49 @@ static void gc_report(gpu_state *d, int step) {   /* the tasks' cosines at the h
    reach alone, no window-statistics coupling) */
 static float g_dmask; static int g_dmask_bv = 128;   /* mgpu: config -- --distill-mask / --distill-block (see run_batch) */
 static int g_erf_every, g_erf_step, g_erf_done = -1;   /* mgpu: main -- --erf-every N (config), the main loop's step, the last probed step (the probe runs on the first GPU only); --erf-every N (base model v0, 2026-11-29): the probe every N steps on the first GPU, logged, training goes on */
+/* UFSM_ERF=1 UFSM_ERF_CTX=1 (lead 11-29: a functional context test beside the gradient ERF): the window's forward with its CT channel as
+   sampled, then with the CT zeroed (0 = the window mean of the z-scored channel, as the --ssl / --distill masks) outside a centred cube of side
+   r voxels, r = 32, 64, 128, 256, 512 (< the window); at the central 16^3 voxels: the head channels' relative L2 change against the full
+   window, and (voxel nets) the cosine of the dec[0] features. A net that uses far context changes its centre output at small r. Exits. */
+static void ctx_probe(gpu_state *d, shape5 ls, int P) {
+    const int vox = !g_lat_hs && g_head_slab && d->hs_lg, CH = unet_cfg_of(d->u)->cout, C = CH < 16 ? CH : 16, W0 = unet_cfg_of(d->u)->widths[0];
+    if ((!vox && (!g_lat_hs || !d->lgc)) || ls.n != 1) { fprintf(stderr, "UFSM_ERF_CTX: --lat with the streamed head or a voxel net with head slabs, --B 1\n"); exit(2); }
+    const size_t xb = xbytes(), p3 = (size_t)g_Pz * P * P; uint8_t *xs0 = malloc(p3 * xb), *xz = malloc(p3 * xb);
+    const int zc = g_Pz / 2, yc = P / 2, Z0 = vox ? zc - 8 : g_Pz / 8 - 2, NZ = vox ? 16 : 4, HW = vox ? P : P / 4, Y0 = vox ? yc - 8 : P / 8 - 2, NY = vox ? 16 : 4;
+    const size_t slab = (size_t)NZ * HW * HW; _Float16 *hb = malloc(slab * CH * 2), *fb = malloc(slab * W0 * 2), *h0 = malloc((size_t)NZ * NY * NY * C * 2), *f0 = malloc((size_t)NZ * NY * NY * W0 * 2);
+    if (!xs0 || !xz || !hb || !fb || !h0 || !f0) { fprintf(stderr, "UFSM_ERF_CTX: host memory\n"); exit(2); }
+    nn_sync(); nn_d2h(xs0, d->x, p3 * xb);
+    const int rs[] = {0, 32, 64, 128, 256, 512};
+    fprintf(stderr, "erf-ctx: %s net, window %d x %d^2, centre %d^3 %s; CT zeroed outside a centred cube of side r\n", vox ? "voxel" : "latent", g_Pz, P, vox ? 16 : 4, vox ? "voxels" : "cells");
+    for (int k = 0; k < 6; k++) {
+        const int r = rs[k]; if (r >= P) continue;
+        if (r) { memcpy(xz, xs0, p3 * xb); const int a = zc - r / 2, b = yc - r / 2;
+                 for (int z = 0; z < g_Pz; z++) for (int y = 0; y < P; y++) for (int x = 0; x < P; x++)
+                     if (z < a || z >= a + r || y < b || y >= b + r || x < b || x >= b + r) memset(xz + (((size_t)z * P + y) * P + x) * xb, 0, xb);
+                 nn_h2d(d->x, xz, p3 * xb); }
+        else nn_h2d(d->x, xs0, p3 * xb);
+        unet_forward_x(d->u, d->x, ls, 1, g_xfmt != 0);
+        void *ob = vox ? d->hs_lg : d->lgc;
+        if (unet_head_fwd_z(d->u, Z0, Z0 + NZ, ob)) { fprintf(stderr, "UFSM_ERF_CTX: the head is not covered\n"); exit(2); }
+        nn_sync(); nn_d2h(hb, ob, slab * CH * 2);
+        if (vox) { if (unet_head_feat_z(d->u, Z0, Z0 + NZ, d->hs_lg)) { fprintf(stderr, "UFSM_ERF_CTX: no dec[0] features\n"); exit(2); } nn_sync(); nn_d2h(fb, d->hs_lg, slab * W0 * 2); }
+        double e2 = 0, n2 = 0, cs = 0; long nv = 0;
+        for (int z = 0; z < NZ; z++) for (int y = 0; y < NY; y++) for (int x = 0; x < NY; x++) {
+            const size_t v = ((size_t)z * HW + Y0 + y) * HW + Y0 + x, o = ((size_t)z * NY + y) * NY + x;
+            for (int c = 0; c < C; c++) { const float a = (float)hb[(size_t)c * slab + v];
+                if (!r) h0[o * C + c] = (_Float16)a; else { const float b0 = (float)h0[o * C + c]; e2 += (a - b0) * (a - b0); n2 += b0 * b0; } }
+            if (vox) { double ab = 0, aa = 0, bb = 0;
+                for (int c = 0; c < W0; c++) { const float a = (float)fb[(size_t)c * slab + v];
+                    if (!r) f0[o * W0 + c] = (_Float16)a; else { const float b0 = (float)f0[o * W0 + c]; ab += a * b0; aa += a * a; bb += b0 * b0; } }
+                if (r && aa > 0 && bb > 0) { cs += ab / sqrt(aa * bb); nv++; } }
+        }
+        if (r) fprintf(stderr, "erf-ctx r %4d: head relative change %.4f%s", r, n2 > 0 ? sqrt(e2 / n2) : 0, vox ? "" : "\n");
+        if (r && vox) fprintf(stderr, ", dec[0] feature cosine %.4f\n", nv ? cs / nv : 0);
+    }
+    exit(0);
+}
 static void erf_probe(gpu_state *d, shape5 ls, int P, int ret) {
+    if (!ret && ufsm_env_on("UFSM_ERF_CTX")) ctx_probe(d, ls, P);   /* (exits) */
     const int vox = !g_lat_hs && g_head_slab && d->hs_lg;   /* a voxel net with head slabs (base model v0, 2026-11-29): cells = 4^3 voxel blocks, each read at
                                                                its voxel (1, 1, 1) (the full per-voxel base would be 16 P^3 x 2 B on the host) */
     if ((!vox && (!g_lat_hs || !d->lgc)) || ls.n != 1) { fprintf(stderr, "UFSM_ERF: --lat with the streamed head or a voxel net with head slabs, --B 1\n"); exit(2); }
