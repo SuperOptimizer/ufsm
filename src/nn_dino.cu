@@ -204,7 +204,8 @@ template <int SD> static void supcon_t(const float *a, const int *code, const in
 extern "C" void dn_supcon_w(const float *a, const int *code, const int *xyz, int N, const float *t, const int *tcode, const int *txyz, int N2, int D,
                             float tau, float hw, float hr, float pr, const float *rad, const float *trad, float rr, int comp, int cpt, int per,
                             float *ga, float *out, float *scratch) {
-    if (D == 16) supcon_t<16>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
+    if (D == 8) supcon_t<8>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
+    else if (D == 16) supcon_t<16>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
     else if (D == 32) supcon_t<32>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
     else if (D == 64) supcon_t<64>(a, code, xyz, N, t, tcode, txyz, N2, tau, hw, hr, pr, rad, trad, rr, comp, cpt, per, ga, out, scratch);
     else fprintf(stderr, "dn_supcon: D %d (16, 32 or 64)\n", D);
@@ -456,4 +457,42 @@ extern "C" void dn_tile_out_z(const void *lg16, size_t ns, size_t vb, int P, int
     const int a = z0 > sz0 ? z0 : sz0, b = z1 < sz1 ? z1 : sz1;
     const long long n = (long long)(b - a) * (y1 - y0) * (x1 - x0);
     if (n > 0) k_tile_out_z<<<nb_of(n, 256), 256>>>((const __half *)lg16, ns, vb, P, D, ct, a, b, y0, y1, x0, x1, out, onz, ony, onx, ooz, ooy, oox, z0);
+}
+
+/* ---- train --distill-nce (2026-11-30): the head cells whose centre voxel has a winding label (unwrap2: w4 byte 0..251, component 0..14, phase mask), a
+   hashed subsample of at most cap of them. Pass 1 counts the valid cells, pass 2 keeps each with probability min(1, cap / valid) (the order of the
+   atomic slots is not deterministic: the SupCon sums are order-free up to float rounding). idx = the cell index (cz G G + cy G + cx), code =
+   component << 8 | w4 (dn_supcon_w), xyz = the cell centre voxel (z, y, x). ---- */
+__device__ __forceinline__ unsigned long long nce_mix(unsigned long long x) { x += 0x9E3779B97F4A7C15ull; x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull; x = (x ^ (x >> 27)) * 0x94D049BB133111EBull; return x ^ (x >> 31); }
+__device__ __forceinline__ bool nce_valid(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, size_t v) { return w4[v] < 252 && comp[v] < 15 && m[v] != 0; }
+__global__ void k_nce_count(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, int *cnt) {
+    const long long total = (long long)Gz * G * G;
+    for (long long q = blockIdx.x * (long long)blockDim.x + threadIdx.x; q < total; q += (long long)gridDim.x * blockDim.x) {
+        const int x = (int)(q % G), y = (int)((q / G) % G), z = (int)(q / ((long long)G * G));
+        if (nce_valid(w4, comp, m, ((size_t)(z * cs + cs / 2) * P + y * cs + cs / 2) * P + x * cs + cs / 2)) atomicAdd(cnt, 1);
+    }
+}
+__global__ void k_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Gz, int G, int cs, int Pz, int P, float keep, unsigned long long seed, int cap,
+                           int *cnt, int *idx, int *code, int *xyz) {
+    const long long total = (long long)Gz * G * G;
+    for (long long q = blockIdx.x * (long long)blockDim.x + threadIdx.x; q < total; q += (long long)gridDim.x * blockDim.x) {
+        const int x = (int)(q % G), y = (int)((q / G) % G), z = (int)(q / ((long long)G * G));
+        const int vz = z * cs + cs / 2, vy = y * cs + cs / 2, vx = x * cs + cs / 2; const size_t v = ((size_t)vz * P + vy) * P + vx;
+        if (!nce_valid(w4, comp, m, v)) continue;
+        if (keep < 1.f && (float)(nce_mix(seed ^ (unsigned long long)q) >> 40) * (1.f / 16777216.f) >= keep) continue;
+        const int k = atomicAdd(cnt, 1); if (k >= cap) continue;
+        idx[k] = (int)q; code[k] = ((int)comp[v] << 8) | (int)w4[v]; xyz[3 * k] = vz; xyz[3 * k + 1] = vy; xyz[3 * k + 2] = vx;
+    }
+}
+extern "C" int dn_nce_pick(const uint8_t *w4, const uint8_t *comp, const uint8_t *m, int Pz, int P, int cs, int cap, unsigned long long seed, int *idx, int *code, int *xyz, int *cnt_dev) {
+    const int Gz = Pz / cs, G = P / cs; const long long total = (long long)Gz * G * G;
+    int valid = 0, n = 0;
+    cudaMemsetAsync(cnt_dev, 0, 4);
+    k_nce_count<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, cnt_dev);
+    cudaMemcpy(&valid, cnt_dev, 4, cudaMemcpyDeviceToHost);
+    if (valid <= 1) return 0;
+    cudaMemsetAsync(cnt_dev, 0, 4);
+    k_nce_pick<<<nb_of(total, 256), 256>>>(w4, comp, m, Gz, G, cs, Pz, P, valid <= cap ? 1.f : (float)cap / (float)valid, seed, cap, cnt_dev, idx, code, xyz);
+    cudaMemcpy(&n, cnt_dev, 4, cudaMemcpyDeviceToHost);
+    return n < cap ? n : cap;
 }
