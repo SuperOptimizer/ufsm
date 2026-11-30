@@ -223,6 +223,8 @@ static uint8_t v_rvx(int z, int y, int x) { (void)z; (void)y; return x > 64 ? 20
 static uint8_t v_codes(int z, int y, int x) { (void)z; (void)y; return x == 65 ? 7 : 0; }
 static uint8_t v_p67(int z, int y, int x) { (void)z; (void)y; return x == 67 ? 200 : 1; }
 static uint8_t v_sheet(int z, int y, int x) { (void)z; (void)y; return x >= 60 && x <= 66 ? 100 : 10; }
+static uint8_t v_half(int z, int y, int x) { (void)z; (void)y; return x >= 60 && x <= 63 ? 200 : x >= 64 && x <= 66 ? 50 : 1; }   /* recto half / verso half of v_sheet */
+static uint8_t v_halfsw(int z, int y, int x) { (void)z; (void)y; return x >= 60 && x <= 63 ? 50 : x >= 64 && x <= 66 ? 200 : 1; }   /* the halves swapped */
 static uint8_t v_ph50(int z, int y, int x) { (void)y; (void)x; return z < 4 ? 255 : 50; }
 static uint8_t v_fh(int z, int y, int x) { (void)z; (void)y; return x >= 65 && x <= 67 ? 254 : 0; }
 static uint8_t v_zero(int z, int y, int x) { (void)z; (void)y; (void)x; return 0; }
@@ -270,22 +272,38 @@ static void test_rvscore(const char *tmp) {
     char *a7[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "verso", "--axis", axfar, "--tag", "gfv", "--out", out};
     char *a8[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--tag", "gfr", "--out", out};
     char *a9[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--shift", "-5", "--tag", "gfs", "--out", out};
+    /* --errors on gfr: p67 lies on the verso face (block x 64..95, no recto voxel there: a swapped block), so every surface voxel is
+       fp_swap_patch; the recto face x 60..61 (block 32..63) is missed in an open gap (void to x 48): fn_open 1 */
+    char *ae[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "p67", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--errors", "1", "--tag", "gfe", "--out", out};
     const int r7 = cmd_atlas_rvscore((int)(sizeof a7 / sizeof *a7), a7), r8 = cmd_atlas_rvscore((int)(sizeof a8 / sizeof *a8), a8), r9 = cmd_atlas_rvscore((int)(sizeof a9 / sizeof *a9), a9);
-    CHECK(r7 == 0 && r8 == 0 && r9 == 0, "atlas-rvscore --gt-face rc %d %d %d", r7, r8, r9);
+    const int re = cmd_atlas_rvscore((int)(sizeof ae / sizeof *ae), ae);
+    /* --half 1: the half map's recto face x 60 (void inward) and verso face x 66 (void outward) match the GT faces (F2 1); the swapped map's
+       recto half x 64..66 meets its verso half inward at x 64 (a contact face), 3 from the GT recto face: F2 0 */
+    char hz[600], hsz[600]; snprintf(hz, sizeof hz, "%s/half", tmp); write_vol(hz, v_half); snprintf(hsz, sizeof hsz, "%s/halfsw", tmp); write_vol(hsz, v_halfsw);
+    char *ah1[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "half", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--half", "1", "--tag", "hr", "--out", out};
+    char *ah2[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "half", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "verso", "--axis", axfar, "--half", "1", "--tag", "hv", "--out", out};
+    char *ah3[] = {"ufsm", "atlas-rvscore", "--probz", (char *)tmp, "halfsw", "--box", "16,16,16,96,96,96", "--phase", (char *)tmp, "ph50", "--ct", (char *)tmp, "sheet", "--gt-face", "recto", "--axis", axfar, "--half", "1", "--thr", "0.5", "--tag", "hs", "--out", out};
+    const int rh1 = cmd_atlas_rvscore((int)(sizeof ah1 / sizeof *ah1), ah1), rh2 = cmd_atlas_rvscore((int)(sizeof ah2 / sizeof *ah2), ah2), rh3 = cmd_atlas_rvscore((int)(sizeof ah3 / sizeof *ah3), ah3);
+    CHECK(rh1 == 0 && rh2 == 0 && rh3 == 0, "atlas-rvscore --half rc %d %d %d", rh1, rh2, rh3);
+    CHECK(r7 == 0 && r8 == 0 && r9 == 0 && re == 0, "atlas-rvscore --gt-face rc %d %d %d %d", r7, r8, r9, re);
     CHECK(r1 == 0 && r2 == 0 && r3 == 0 && r4 == 1 && r6 == 0, "atlas-rvscore rc %d %d %d %d %d", r1, r2, r3, r4, r6);
-    f = fopen(out, "r"); char ln[2048]; int ok1 = 0, ok2 = 0, ok3 = 0, ok4 = 0, ok5 = 0, ok6 = 0, ok8 = 0, okv = 0, okr = 0, oks = 0;
+    f = fopen(out, "r"); char ln[2048]; int ok1 = 0, ok2 = 0, ok3 = 0, ok4 = 0, ok5 = 0, ok6 = 0, ok8 = 0, okv = 0, okr = 0, oks = 0, oke = 0, okh1 = 0, okh2 = 0, okh3 = 0;
     while (f && fgets(ln, sizeof ln, f)) {
         double rr, vr, bal, o, iv, b, dm, rc2, P, R, F;
         const char *p = strstr(ln, "recto_recall\t"); if (p && sscanf(p, "recto_recall\t%lf\tverso_recall\t%lf\tbalanced\t%lf", &rr, &vr, &bal) == 3) ok1 = fabs(rr - 44.0 / 48) < 1e-3 && vr == 1;
         p = strstr(ln, "outer_recto\t"); if (p && sscanf(p, "outer_recto\t%lf\tinner_verso\t%lf\tboth\t%lf\tmean_out_minus_in\t%lf\trecall2\t%lf", &o, &iv, &b, &dm, &rc2) == 5) ok2 = o == 1 && iv == 1 && b == 1 && fabs(dm - 150) < 1e-6 && rc2 == 1;
         p = strstr(ln, "\tP2\t");
         if (p && sscanf(p, "\tP2\t%lf\tR2\t%lf\tF2\t%lf", &P, &R, &F) == 3) { if (strstr(ln, "\tatlas\t")) ok3 = F == 1; if (strstr(ln, "\tnpy\t")) ok4 = F == 1; if (strstr(ln, "\tprobz\t")) ok8 = F == 1;
+                                                              if (strstr(ln, "\thr\tf1\t")) okh1 = F == 1; if (strstr(ln, "\thv\tf1\t")) okh2 = F == 1; if (strstr(ln, "\ths\tf1\t")) okh3 = F == 0;
                                                               if (strstr(ln, "\tgfv\tf1\t")) okv = F == 1; if (strstr(ln, "\tgfr\tf1\t")) okr = F == 0; if (strstr(ln, "\tgfs\tf1\t")) oks = F == 1; }
         if (strstr(ln, "\tnpy\tpatches\t") && (p = strstr(ln, "recall2\t")) && sscanf(p, "recall2\t%lf", &rc2) == 1) ok5 = rc2 == 0;   /* x = 67 is 3 voxels from the nodes */
         if (strstr(ln, "\tnpy9\tf1\t") && strstr(ln, "pred_vox\t0")) ok6 = 1;
+        if (strstr(ln, "\tgfe\terrors\t")) { double tpv, fsp, fno; const char *q1 = strstr(ln, "\ttp\t"), *q2 = strstr(ln, "\tfp_swap_patch\t"), *q3 = strstr(ln, "\tfn_open\t");
+            oke = q1 && q2 && q3 && sscanf(q1, "\ttp\t%lf", &tpv) == 1 && sscanf(q2, "\tfp_swap_patch\t%lf", &fsp) == 1 && sscanf(q3, "\tfn_open\t%lf", &fno) == 1 && tpv == 0 && fsp == 1 && fno == 1; }
     }
     if (f) fclose(f);
-    CHECK(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok8 && okv && okr && oks, "atlas-rvscore rows (%d %d %d %d %d %d %d | gt-face %d %d %d), see %s", ok1, ok2, ok3, ok4, ok5, ok6, ok8, okv, okr, oks, out);
+    CHECK(okh1 && okh2 && okh3, "atlas-rvscore --half rows %d %d %d, see %s", okh1, okh2, okh3, out);
+    CHECK(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok8 && okv && okr && oks && oke, "atlas-rvscore rows (%d %d %d %d %d %d %d | gt-face %d %d %d | errors %d), see %s", ok1, ok2, ok3, ok4, ok5, ok6, ok8, okv, okr, oks, oke, out);
     /* atlas-face: rvx as the CT (200 outward of x = 64, 50 inward): the patch faces the axis on every node */
     char fo[700]; snprintf(fo, sizeof fo, "%s/face.txt", tmp);
     char fhp[600], fvp[600]; snprintf(fhp, sizeof fhp, "%s/fh", tmp); write_vol(fhp, v_fh); snprintf(fvp, sizeof fvp, "%s/fv", tmp); write_vol(fvp, v_zero);

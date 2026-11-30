@@ -197,8 +197,15 @@ static void arr_generation(const char *dir, int depth, long long *nf, long long 
    "known" voxels (a cube) of one, 255 (unknown) beyond, so the unlabelled sheets around a patch are never taught "not recto". */
 /* neg (2026-11-28, atlas verso sources): a second mesh-codes volume (the ATLAS recto faces) whose band is a known negative (0) where the
    positives do not reach (both: 255), for the reversed-direction verso windows (sources "radial_sign": -1) */
-typedef struct { int thick, known; z3 *neg; } mrecto_ctx;
-static void mrecto_free(void *p) { mrecto_ctx *c = p; if (c && c->neg) z3_close(c->neg); free(c); }
+/* half (2026-11-29, atlas: the user's dense recto / verso formulation): "onfly": {"meshes": {recto faces}, "half": {"dir": the same sheets'
+   verso faces (atlas-verso (a) meshes), "value", "reach" (12)}} labels EVERY papyrus voxel (CT >= the source's iso) of a sheet whose two faces
+   are both meshed: 254 in the recto (axis-facing) half, 0 in the verso half, 255 elsewhere (void, unmeshed sheets). A voxel belongs to a
+   sheet when, along the radial direction (the source's axis), the recto face is reached inward and the verso face outward through papyrus
+   (one void voxel allowed past the papyrus: a stamp on the first void voxel) within "reach" voxels and the two distances sum to at most
+   "maxsum" (14 = above atlas-verso's thickness q90 11.5 at level 0: a sheet in contact with the next one, whose own verso face is unmeshed,
+   would otherwise reach the next sheet's); the nearer face names the half (a tie: 255). Balanced by construction: each meshed sheet splits at its mid-surface. Faces then follow from the labels (atlas-rvscore --half). */
+typedef struct { int thick, known; z3 *neg; int half, reach, maxsum, iso, L; z3 *ct; const axis *ax; } mrecto_ctx;
+static void mrecto_free(void *p) { mrecto_ctx *c = p; if (c && c->neg) z3_close(c->neg); if (c && c->ct) z3_close(c->ct); free(c); }
 static int mrecto_codes(z3 *base, const int64_t po[3], const int64_t pn[3], uint8_t *S, int nthreads) {   /* S (pn, zeroed) = code != 0 */
     const z3_meta *m = z3_meta_of(base); int64_t lo[3], ln[3];
     for (int k = 0; k < 3; k++) { lo[k] = po[k] < 0 ? 0 : po[k]; const int64_t e = po[k] + pn[k] > m->shape[k] ? m->shape[k] : po[k] + pn[k]; ln[k] = e - lo[k]; }
@@ -211,8 +218,100 @@ static int mrecto_codes(z3 *base, const int64_t po[3], const int64_t pn[3], uint
     }
     return 0;
 }
+static int mrecto_vals(z3 *a, const int64_t po[3], const int64_t pn[3], uint8_t *S, int nthreads) {   /* S (pn, zeroed) = the array's values */
+    const z3_meta *m = z3_meta_of(a); int64_t lo[3], ln[3];
+    for (int k = 0; k < 3; k++) { lo[k] = po[k] < 0 ? 0 : po[k]; const int64_t e = po[k] + pn[k] > m->shape[k] ? m->shape[k] : po[k] + pn[k]; ln[k] = e - lo[k]; }
+    if (ln[0] <= 0 || ln[1] <= 0 || ln[2] <= 0) return 0;
+    uint8_t *rb = malloc((size_t)ln[0] * ln[1] * ln[2]);
+    if (!rb || z3_read(a, lo, ln, rb, nthreads)) { free(rb); return -1; }
+    for (int64_t z = 0; z < ln[0]; z++) for (int64_t y = 0; y < ln[1]; y++)
+        memcpy(S + ((size_t)(z + lo[0] - po[0]) * pn[1] + (y + lo[1] - po[1])) * pn[2] + (lo[2] - po[2]), rb + ((size_t)z * ln[1] + y) * ln[2], (size_t)ln[2]);
+    free(rb);
+    return 0;
+}
+/* the half labels (see mrecto_ctx): S recto stamps, G verso stamps, both dilated by one voxel (a cube) so a voxel-stepped ray cannot slip
+   between the stamps of an oblique mesh */
+static int mhalf_read(const mrecto_ctx *c, z3 *base, const int64_t o[3], const int64_t n[3], uint8_t *out, int nthreads) {
+    if (!c->ax || c->ax->n == 0) { fprintf(stderr, "sources: onfly \"half\" needs the source's \"axis\"\n"); return -1; }
+    const int R = c->reach + 2; int64_t po[3], pn[3];
+    for (int k = 0; k < 3; k++) { po[k] = o[k] - R; pn[k] = n[k] + 2 * R; }
+    const size_t np = (size_t)pn[0] * pn[1] * pn[2];
+    uint8_t *S = calloc(np, 1), *G = calloc(np, 1), *C = calloc(np, 1), *A = malloc(np), *B = malloc(np);
+    int bad = !S || !G || !C || !A || !B || mrecto_codes(base, po, pn, S, nthreads) || mrecto_codes(c->neg, po, pn, G, nthreads) || mrecto_vals(c->ct, po, pn, C, nthreads);
+    const int64_t st[3] = {pn[1] * pn[2], pn[2], 1};
+    for (int w = 0; w < 2 && !bad; w++) {   /* the one-voxel cube dilation of S, then G (separable max, three passes: the result back in place) */
+        uint8_t *M = w ? G : S; const uint8_t *src = M; uint8_t *dst = A;
+        for (int ax = 2; ax >= 0; ax--) {
+            for (size_t i = 0; i < np; i++) {
+                const int64_t q = (int64_t)(i / st[ax]) % pn[ax]; uint8_t v = src[i];
+                if (!v && q > 0) v = src[i - st[ax]];
+                if (!v && q + 1 < pn[ax]) v = src[i + st[ax]];
+                dst[i] = v;
+            }
+            src = dst; dst = dst == A ? B : A;
+        }
+        memcpy(M, src, np);
+    }
+    if (bad) { free(S); free(G); free(C); free(A); free(B); return -1; }
+    /* the candidates: within a cube of radius reach of a recto stamp AND of a verso stamp (running counts along each axis, O(1) a voxel;
+       the march then runs on the few percent of the papyrus near both: the half dry run was sampler-bound at 27 s a window) */
+    for (int w = 0; w < 2; w++) {
+        const uint8_t *src0 = w ? G : S; uint8_t *res = w ? B : A; uint8_t *tmp = malloc(np), *t2 = malloc(np);
+        if (!tmp || !t2) { free(tmp); free(t2); free(S); free(G); free(C); free(A); free(B); return -1; }
+        const uint8_t *src = src0; uint8_t *bufs[3] = {tmp, t2, res};
+        for (int ax = 2, pass = 0; ax >= 0; ax--, pass++) {
+            uint8_t *dst = bufs[pass]; const int64_t L = pn[ax], sa = st[ax];
+            const int64_t na = ax == 0 ? pn[1] : pn[0], nb = ax == 2 ? pn[1] : pn[2];
+            for (int64_t a = 0; a < na; a++) for (int64_t b = 0; b < nb; b++) {
+                const size_t base = ax == 0 ? (size_t)a * pn[2] + b : ax == 1 ? (size_t)a * pn[1] * pn[2] + b : ((size_t)a * pn[1] + b) * pn[2];
+                int cnt = 0;
+                for (int64_t q = 0; q < L && q < c->reach; q++) cnt += src[base + q * sa] != 0;
+                for (int64_t q = 0; q < L; q++) {
+                    if (q + c->reach < L) cnt += src[base + (q + c->reach) * sa] != 0;
+                    if (q - c->reach - 1 >= 0) cnt -= src[base + (q - c->reach - 1) * sa] != 0;
+                    dst[base + q * sa] = cnt > 0;
+                }
+            }
+            src = dst;
+        }
+        free(tmp); free(t2);
+    }
+    const double sc = (double)(1 << c->L);   /* (the axis is in level-0 voxels) */
+    for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++) {
+        const int64_t Z = z + R, Y = y + R, X = x + R; uint8_t v = 255;
+        const size_t ic = ((size_t)Z * pn[1] + Y) * pn[2] + X;
+        if (A[ic] && B[ic] && C[ic] >= c->iso) {
+            double cy, cx; axis_at(c->ax, (o[0] + z + 0.5) * sc, &cy, &cx); cy = cy / sc - 0.5; cx = cx / sc - 0.5;
+            const double dy = o[1] + y - cy, dx = o[2] + x - cx, l = sqrt(dy * dy + dx * dx);
+            if (l > 0) {
+                int dist[2] = {-1, -1};
+                for (int w = 0; w < 2; w++) {   /* w 0: inward to a recto stamp, 1: outward to a verso stamp */
+                    const double sg = w ? 1.0 : -1.0; const uint8_t *M = w ? G : S; int voids = 0;
+                    for (int k = 0; k <= c->reach; k++) {
+                        const int64_t yy = Y + (int64_t)llround(sg * k * dy / l), xx = X + (int64_t)llround(sg * k * dx / l);
+                        const size_t i = ((size_t)Z * pn[1] + yy) * pn[2] + xx;
+                        if (M[i]) { dist[w] = k; break; }
+                        if (C[i] < c->iso && ++voids > 1) break;
+                    }
+                }
+                if (dist[0] >= 0 && dist[1] >= 0 && dist[0] != dist[1] && dist[0] + dist[1] <= c->maxsum) v = dist[0] < dist[1] ? 254 : 0;
+            }
+        }
+        out[((size_t)z * n[1] + y) * n[2] + x] = v;
+    }
+    if (getenv("UFSM_HALF_STATS")) {   /* (dry runs: the label shares of each read) */
+        size_t h[3] = {0, 0, 0}, pap = 0; const size_t nn = (size_t)n[0] * n[1] * n[2];
+        for (size_t i = 0; i < nn; i++) h[out[i] == 254 ? 0 : out[i] == 0 ? 1 : 2]++;
+        for (int64_t z = 0; z < n[0]; z++) for (int64_t y = 0; y < n[1]; y++) for (int64_t x = 0; x < n[2]; x++) pap += C[((size_t)(z + R) * pn[1] + (y + R)) * pn[2] + (x + R)] >= c->iso;
+        fprintf(stderr, "half stats: %zu voxels, papyrus %.4f, recto half %.4f, verso half %.4f (of papyrus: labelled %.4f, recto / verso %.3f)\n", nn, (double)pap / nn,
+                (double)h[0] / nn, (double)h[1] / nn, pap ? (double)(h[0] + h[1]) / pap : 0.0, h[1] ? (double)h[0] / h[1] : 0.0);
+    }
+    free(S); free(G); free(C); free(A); free(B);
+    return 0;
+}
 static int mrecto_read(void *ctx, z3 *base, const int64_t o[3], const int64_t n[3], uint8_t *out, int nthreads) {
-    const mrecto_ctx *c = ctx; const int R = c->known > c->thick ? c->known : c->thick, T = c->thick;
+    const mrecto_ctx *c = ctx; if (c->half) return mhalf_read(c, base, o, n, out, nthreads);
+    const int R = c->known > c->thick ? c->known : c->thick, T = c->thick;
     int64_t po[3], pn[3];
     for (int k = 0; k < 3; k++) { po[k] = o[k] - R; pn[k] = n[k] + 2 * R; }
     const size_t np = (size_t)pn[0] * pn[1] * pn[2]; uint8_t *S = calloc(np, 1), *A = malloc(np), *B = malloc(np), *G = c->neg ? calloc(np, 1) : nullptr;
@@ -462,11 +561,20 @@ static sources *sources_load_(const char *path) {
                 const json *of = json_get(t, "onfly"), *mj = json_get(of, "meshes");
                 const char *md = json_str(json_get(mj, "dir"), nullptr), *mv = json_str(json_get(mj, "value"), "q.tif"), *mm = json_str(json_get(mj, "map"), nullptr);
                 const int L = (int)json_num(json_get(mj, "level"), json_num(json_get(of, "level"), 0));
-                mrecto_ctx *mc = malloc(sizeof *mc); if (mc) { mc->thick = (int)json_num(json_get(of, "thick"), 1); mc->known = (int)json_num(json_get(of, "known"), 4); mc->neg = nullptr; }
+                mrecto_ctx *mc = calloc(1, sizeof *mc); if (mc) { mc->thick = (int)json_num(json_get(of, "thick"), 1); mc->known = (int)json_num(json_get(of, "known"), 4); }
+                const json *hj = json_get(of, "half");
                 const char *nd = json_str(json_get(json_get(of, "neg"), "dir"), nullptr), *nv = json_str(json_get(json_get(of, "neg"), "value"), "q.tif");
+                if (hj && mc) {   /* the half labels: the verso faces take the negatives' slot */
+                    if (nd) { fprintf(stderr, "sources: %s/%s: onfly \"half\" and \"neg\" exclude each other\n", s->name, CHNAME[c]); free(mc); json_free(j); sources_free(S); return nullptr; }
+                    nd = json_str(json_get(hj, "dir"), nullptr); nv = json_str(json_get(hj, "value"), "q.tif");
+                    mc->half = 1; mc->reach = (int)json_num(json_get(hj, "reach"), 12); mc->maxsum = (int)json_num(json_get(hj, "maxsum"), 14); mc->iso = s->iso > 0 ? s->iso : 64; mc->L = L;
+                    mc->ax = &s->ax;   /* (loaded after the targets; checked below) */
+                    if (!nd || mc->reach < 1 || mc->reach > 32 || mc->maxsum < 2) { fprintf(stderr, "sources: %s/%s: onfly \"half\" needs a \"dir\", reach 1..32, maxsum >= 2\n", s->name, CHNAME[c]); free(mc); json_free(j); sources_free(S); return nullptr; }
+                    if (!(mc->ct = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache))) { fprintf(stderr, "sources: %s/%s: onfly \"half\": cannot open CT level %d\n", s->name, CHNAME[c], L); free(mc); json_free(j); sources_free(S); return nullptr; }
+                }
                 if (c != CH_RECTO || !md || !mc || L < 0 || L >= MAXLEV || mc->thick < 0 || mc->known < 1 || mc->known > 32 || !mesh_codes_open) {
                     fprintf(stderr, "sources: %s/%s: an onfly \"meshes\" target is \"recto\" with a \"dir\", level 0..%d, thick >= 0, known 1..32 (and meshcodes.o)\n", s->name, CHNAME[c], MAXLEV - 1);
-                    free(mc); json_free(j); sources_free(S); return nullptr; }
+                    mrecto_free(mc); json_free(j); sources_free(S); return nullptr; }
                 z3 *ct = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache), *cz = ct ? mesh_codes_open(md, mv, mm, L, ct, 0) : nullptr;
                 if (cz && nd) {   /* (its own CT handle: a mesh-codes array owns and closes its base) */
                     z3 *ct2 = pyramid_open_level(s->s, s->ct_key, L, s->um, g_cache);
@@ -474,7 +582,9 @@ static sources *sources_load_(const char *path) {
                 }
                 z3 *z = cz ? z3_open_derived(cz, 255, mrecto_read, mc, mrecto_free) : nullptr;
                 if (!z) { if (cz) z3_close(cz); mrecto_free(mc); fprintf(stderr, "sources: %s/%s: cannot open the onfly meshes %s (level %d of the CT)\n", s->name, CHNAME[c], md, L); json_free(j); sources_free(S); return nullptr; }
-                fprintf(stderr, "sources: %s/%s: recto on the fly from the meshes %s (value %s, level %d): 254 within %d voxels, 0 within %d, unknown beyond%s%s\n",
+                if (mc->half) fprintf(stderr, "sources: %s/%s: recto / verso HALVES on the fly: recto faces %s, verso faces %s (level %d): papyrus (CT >= %d) of the sheets with both faces "
+                                      "within %d radial voxels each (sum <= %d): 254 recto half, 0 verso half, 255 elsewhere\n", s->name, CHNAME[c], md, nd, L, mc->iso, mc->reach, mc->maxsum);
+                else fprintf(stderr, "sources: %s/%s: recto on the fly from the meshes %s (value %s, level %d): 254 within %d voxels, 0 within %d, unknown beyond%s%s\n",
                         s->name, CHNAME[c], md, mv, L, mc->thick, mc->known, nd ? "; 0 on the negatives " : "", nd ? nd : "");
                 s->tgt_prob[c] = s->tgt_prob254[c] = 1; s->tgt_min_level[c] = L; s->tgt_key[c] = strdup("onfly");
                 for (int l = 0; l < MAXLEV; l++) s->tgt_present[c][l] = 0;

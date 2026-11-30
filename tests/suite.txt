@@ -469,6 +469,7 @@ test_codes_onfly                               | gpu,smoke    |    10 | tests/te
 test_codes_grid                                |              |     2 | ./$B/test_codes_grid $TMPDIR/codesgrid
 test_mesh_phase                                | gpu          |     8 | tests/test_mesh_phase.sh ./$B/ufsm ./$B/test_mesh_phase $TMPDIR/meshphase
 test_mesh_recto                                |              |     8 | tests/test_mesh_recto.sh ./$B/ufsm ./$B/test_mesh_recto $TMPDIR/meshrecto
+test_mesh_half                                 |              |     4 | ./$B/test_mesh_half $TMPDIR/meshhalf
 test_lldec                                     | gpu,smoke    |     3 | ./$B/test_lldec $TMPDIR/lldec
 test_echo                                      | gpu          |    40 | tests/test_echo.sh ./$B/ufsm ./$B/make_wind_fixture $TMPDIR/echo
 test_train_devcheck                            |              |     2 | tests/test_train_devcheck.sh ./$B/ufsm $TMPDIR/devcheck
