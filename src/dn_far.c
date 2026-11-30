@@ -21,16 +21,16 @@ int far_init(dn_far *k, int D, int H, uint64_t seed) {
     return 0;
 }
 void far_free(dn_far *k) { free(k->p); free(k->g); free(k->m); free(k->v); memset(k, 0, sizeof *k); }
-double far_angle(int ci, int cj) {
-    if (ci < 0 || cj < 0 || (ci >> 8) != (cj >> 8) || (ci & 255) >= 252 || (cj & 255) >= 252) return NAN;
-    int d = (((cj & 255) - (ci & 255)) % 252 + 252) % 252;   /* 0..251 codes = 0..4 turns */
+double far_angle(int ci, int cj) {   /* codes 1..251 = 1 + round(18 q) mod 252 (train's "wpts": the mesh codes): the winding difference q_j - q_i mod 14 turns as an angle */
+    if (ci < 1 || cj < 1 || ci > 252 || cj > 252) return NAN;
+    const int d = ((cj - ci) % 252 + 252) % 252;   /* 0..251 codes = 0..14 turns */
     return 2.0 * M_PI * d / 252.0;
 }
 int far_pairs(const int *code, const int *xyz, int n, float dmin, float dmax, int npairs, uint64_t *rs, int *pi, int *pj) {
     /* per pair a target distance r ~ U[dmin, dmax] and the closest (to r) of 24 random partners that is labelled, in the component, inside the range */
     int m = 0; if (n < 2) return 0;
     for (int t = 0; t < npairs * 6 && m < npairs; t++) {
-        const int i = (int)(fr_rng(rs) % (uint64_t)n); if (code[i] < 0 || (code[i] & 255) >= 252) continue;
+        const int i = (int)(fr_rng(rs) % (uint64_t)n); if (code[i] < 1 || code[i] > 252) continue;
         const double r = dmin + (dmax - dmin) * fr_u(rs); int best = -1; double bd = 1e30;
         for (int c = 0; c < 24; c++) {
             const int j = (int)(fr_rng(rs) % (uint64_t)n); if (j == i || isnan(far_angle(code[i], code[j]))) continue;
@@ -62,7 +62,7 @@ double far_loss_grad(dn_far *k, const float *e, const int *code, const int *xyz,
         if (acc) {
             const double dz = xyz[3 * pj[q]] - xyz[3 * pi[q]], dy = xyz[3 * pj[q] + 1] - xyz[3 * pi[q] + 1], dx = xyz[3 * pj[q] + 2] - xyz[3 * pi[q] + 2], d = sqrt(dz * dz + dy * dy + dx * dx);
             int b = (int)(FAR_NB * (d - dmin) / (dmax - dmin)); if (b < 0) b = 0; if (b >= FAR_NB) b = FAR_NB - 1;
-            const int ok = dot > cos(M_PI / 4.0);   /* |error| < pi / 4 = half a turn of the 4-turn circle */
+            const int ok = dot > cos(M_PI / 14.0);   /* |error| < pi / 14 = half a turn of the 14-turn circle */
             acc[0] += 1; acc[1] += ok; acc[2 + 2 * b] += 1; acc[3 + 2 * b] += ok;
         }
         for (int a = 0; a < H; a++) gh[a] = 0;

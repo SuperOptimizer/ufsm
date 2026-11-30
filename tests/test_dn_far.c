@@ -16,13 +16,13 @@ static double ur(void) { s0 = s0 * 6364136223846793005ull + 1442695040888963407u
 int main(void) {
     const double tol = 1e-9;
     CHECK(fabs(far_angle(5, 5)) < tol, "same code: 0");
-    CHECK(fabs(far_angle(0, 63) - M_PI / 2) < tol, "+1 turn of 4: pi / 2");
-    CHECK(fabs(far_angle(250, 3) - 2 * M_PI * 5 / 252.0) < tol, "wraps the mod-4 seam: 5 codes");
-    CHECK(isnan(far_angle(5 | (1 << 8), 7 | (2 << 8))), "different components: none");
-    CHECK(isnan(far_angle(255, 3)) && isnan(far_angle(3, 252)) && isnan(far_angle(-1, 3)), "unlabelled: none");
+    CHECK(fabs(far_angle(1, 19) - 2 * M_PI / 14) < tol, "+1 turn of 14");
+    CHECK(fabs(far_angle(250, 3) - 2 * M_PI * 5 / 252.0) < tol, "wraps the mod-14 seam: 5 codes");
+    CHECK(fabs(far_angle(3, 250) - 2 * M_PI * 247 / 252.0) < tol, "the reverse pair: the negative difference mod 252");
+    CHECK(isnan(far_angle(255, 3)) && isnan(far_angle(0, 3)) && isnan(far_angle(-1, 3)) && isnan(far_angle(3, 253)), "unlabelled: none");
     enum { N = 800, D = 16, M = 3000 };
     int *code = malloc(N * 4), *xyz = malloc(N * 12), *pi = malloc(M * 4), *pj = malloc(M * 4);
-    for (int i = 0; i < N; i++) { for (int d = 0; d < 3; d++) xyz[3 * i + d] = (int)(ur() * 320); code[i] = i % 41 == 0 ? 255 : (((int)(ur() * 3)) << 8) | (int)(ur() * 252); }
+    for (int i = 0; i < N; i++) { for (int d = 0; d < 3; d++) xyz[3 * i + d] = (int)(ur() * 320); code[i] = i % 41 == 0 ? 255 : 1 + (int)(ur() * 252); }
     uint64_t rs = 9; const int m = far_pairs(code, xyz, N, 104.f, 312.f, M, &rs, pi, pj);
     CHECK(m > M / 3, "pairs: %d of %d", m, M);
     int bins[FAR_NB] = {0};
@@ -56,7 +56,7 @@ int main(void) {
     }
     CHECK(bade <= 3 && we < 0.2, "embedding gradients: %d of 60 above 2e-2, worst %.3g", bade, we);
     /* toy: e = (cos, sin of the point's code angle, ...): the target is a function of the pair's embeddings */
-    for (int i = 0; i < N; i++) { const double a = 2 * M_PI * ((code[i] & 255) % 252) / 252.0; for (int c = 0; c < D; c++) e[(size_t)i * D + c] = c == 0 ? (float)cos(a) : c == 1 ? (float)sin(a) : 0.05f * (float)(2 * ur() - 1); }
+    for (int i = 0; i < N; i++) { const double a = 2 * M_PI * ((code[i] - 1) % 252) / 252.0; for (int c = 0; c < D; c++) e[(size_t)i * D + c] = c == 0 ? (float)cos(a) : c == 1 ? (float)sin(a) : 0.05f * (float)(2 * ur() - 1); }
     const double l0 = far_loss_grad(&k, e, code, xyz, 104.f, 312.f, pi, pj, m, 1.f, ge2, acc); double l1 = l0;
     for (int it = 0; it < 1500; it++) { l1 = far_loss_grad(&k, e, code, xyz, 104.f, 312.f, pi, pj, m, 1.f, ge2, acc); far_adam(&k, 3e-3f); }
     const double a1 = acc[1] / acc[0];

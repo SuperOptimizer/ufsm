@@ -23,6 +23,8 @@ _Static_assert(PHASE_PERIOD == 252, "draw_ counts known phase as (b & 0xfc) != 0
 #include "view.h"
 #include "scrollaug.h"
 #include "sample_emb.h"
+#include "dino_pts.h"
+static uint64_t wpt_rnext(uint64_t *s) { *s += 0x9E3779B97F4A7C15ull; uint64_t z = *s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); }
 #include "sample_cond.h"
 #include "nn_latvol.h"
 /* (latvol_read.c: weak, so binaries without it link; --lat-direct-p then draws no direct window) */
@@ -421,11 +423,12 @@ static batch alloc_batch(const sample_cfg *c, uint8_t *c255, int bank_own) {   /
         fprintf(stderr, "sampler: out of host memory (batch slot records)\n"); abort(); }   /* (audit mini/alloc #8) */
 #undef RHALLOC
     b.cnd = c->cnd_div ? halloc((size_t)c->B * COND_K * (size_t)(PZ(c) / c->cnd_div) * (c->P / c->cnd_div) * (c->P / c->cnd_div)) : nullptr;
+    b.wpt = c->wpt_n ? halloc((size_t)c->B * c->wpt_n * 16) : nullptr; b.nwpt = c->wpt_n ? calloc((size_t)c->B, sizeof(int)) : nullptr;
     b.emb = c->emb_ch ? halloc((size_t)c->B * c->emb_ch * (size_t)(PZ(c) / c->emb_div) * (c->P / c->emb_div) * (c->P / c->emb_div)) : nullptr;
     return b;
 }
 
-static void free_batch(batch *b, int B) { free(b->latd); free(b->lvc); free(b->lvr); free(b->nlvr); free(b->lvn); free(b->lvz); if (b->nbank) { b->side = b->w4 = b->wcomp = b->ink = nullptr; for (int j = 0; j < 4; j++) b->aux[j] = nullptr; for (int q = 0; q < b->nbank; q++) hfree(b->bank[q]); b->nbank = 0; } if (b->mil) { for (int q = 0; q < B; q++) { free(b->mil[q]); free(b->mil0[q]); } free(b->mil); free(b->nmil); free(b->mil0); free(b->nmil0); } if (b->w4r) { for (int q = 0; q < B; q++) { w4runs *r = (w4runs *)b->w4r + q; free(r->off); free(r->ro); free(r->cb); } free(b->w4r); } if (b->ink) hfree(b->ink); for (int j = 0; j < 4; j++) if (b->aux[j]) hfree(b->aux[j]); if (b->inkb) hfree(b->inkb); free(b->ink_it); if (b->ct8) hfree(b->ct8); if (b->aug) hfree(b->aug); free(b->four); if (b->auxc) hfree(b->auxc); if (b->emb) hfree(b->emb); if (b->cnd) hfree(b->cnd); if (b->xv) hfree(b->xv); free(b->vok); free(b->chid); free(b->chidx); free(b->choff); if (b->w4) hfree(b->w4); if (b->wcomp) hfree(b->wcomp); if (b->tm) hfree(b->tm); if (b->rad) hfree(b->rad); if (b->axr) hfree(b->axr); if (b->pap) hfree(b->pap); if (b->wind) hfree(b->wind); if (b->band) hfree(b->band); if (b->side) hfree(b->side); if (b->pm) hfree(b->pm); if (b->x) hfree(b->x); if (b->x16) hfree(b->x16); if (b->t) hfree(b->t); if (b->m) hfree(b->m); hfree(b->w); free(b->src); free(b->level); free(b->um); free(b->corner); if (b->sheet) { sheet_batch_free(b->sheet[0]); free(b->sheet); } }
+static void free_batch(batch *b, int B) { free(b->latd); free(b->lvc); free(b->lvr); free(b->nlvr); free(b->lvn); free(b->lvz); if (b->nbank) { b->side = b->w4 = b->wcomp = b->ink = nullptr; for (int j = 0; j < 4; j++) b->aux[j] = nullptr; for (int q = 0; q < b->nbank; q++) hfree(b->bank[q]); b->nbank = 0; } if (b->mil) { for (int q = 0; q < B; q++) { free(b->mil[q]); free(b->mil0[q]); } free(b->mil); free(b->nmil); free(b->mil0); free(b->nmil0); } if (b->w4r) { for (int q = 0; q < B; q++) { w4runs *r = (w4runs *)b->w4r + q; free(r->off); free(r->ro); free(r->cb); } free(b->w4r); } if (b->ink) hfree(b->ink); for (int j = 0; j < 4; j++) if (b->aux[j]) hfree(b->aux[j]); if (b->inkb) hfree(b->inkb); free(b->ink_it); if (b->ct8) hfree(b->ct8); if (b->aug) hfree(b->aug); free(b->four); if (b->auxc) hfree(b->auxc); if (b->emb) hfree(b->emb); if (b->wpt) hfree(b->wpt); free(b->nwpt); if (b->cnd) hfree(b->cnd); if (b->xv) hfree(b->xv); free(b->vok); free(b->chid); free(b->chidx); free(b->choff); if (b->w4) hfree(b->w4); if (b->wcomp) hfree(b->wcomp); if (b->tm) hfree(b->tm); if (b->rad) hfree(b->rad); if (b->axr) hfree(b->axr); if (b->pap) hfree(b->pap); if (b->wind) hfree(b->wind); if (b->band) hfree(b->band); if (b->side) hfree(b->side); if (b->pm) hfree(b->pm); if (b->x) hfree(b->x); if (b->x16) hfree(b->x16); if (b->t) hfree(b->t); if (b->m) hfree(b->m); hfree(b->w); free(b->src); free(b->level); free(b->um); free(b->corner); if (b->sheet) { sheet_batch_free(b->sheet[0]); free(b->sheet); } }
 
 /* Level choice for a source: restrict cfg.level_p to levels the CT has and every target of the source
    can provide (pyramid: same level; regions: levels 0..1). Returns -1 if nothing is usable. */
@@ -3722,6 +3725,25 @@ static int draw_(sampler *sp, batch *b, int i, rng *r, float *xtmp, uint8_t *ttm
         inkray *rs = b->mil[i]; size_t k2 = (size_t)sample_mil_map(rs, b->nmil[i], y.perm, y.flip, &spatial, Pz, P);
         if (c->mil_max > 0 && k2 > (size_t)c->mil_max) { for (int k = 0; k < c->mil_max; k++) rs[k] = rs[(size_t)k * k2 / c->mil_max]; k2 = c->mil_max; }   /* (an even subsample: the device buffers' cap) */
         b->nmil[i] = (int)k2;
+    }
+    if (c->wpt_n) {   /* train --distill-nce / --distill-far: the GT winding points (mesh codes 1..254 on papyrus), a reservoir of the window's labelled voxels, through the symmetry */
+        int32_t *wo = b->wpt + (size_t)i * c->wpt_n * 4; int nw = 0; b->nwpt[i] = 0;
+        if (s->wcodes && Pz == P && !spatial.active && !crushed && !torn && !curved && !delam) {
+            uint8_t *cw = tp_get(p3, 0); int *sel = malloc((size_t)c->wpt_n * 4), *cd = malloc((size_t)c->wpt_n * 4); if (!cw || !sel || !cd) { tp_put(cw, p3); free(sel); free(cd); return -1; }
+            if (z3_read(s->wcodes, o, n, cw, g_rt)) { tp_put(cw, p3); free(sel); free(cd); return -1; }
+            uint64_t wr = (uint64_t)tile_index * 0x9E3779B97F4A7C15ull ^ c->seed ^ r->s[1] ^ 0xC0DEull;
+            const long seen = dn_gt_reservoir(cw, ctu, P, 0, (float)(s->pap_level > 0 ? s->pap_level : s->iso), c->wpt_n, &wr, wpt_rnext, sel, cd);
+            nw = seen < c->wpt_n ? (int)seen : c->wpt_n;
+            for (int k = 0; k < nw; k++) {
+                const int sv[3] = {sel[k] / (P * P), sel[k] / P % P, sel[k] % P}; int w[3];
+                for (int d = 0; d < 3; d++) w[d] = y.flip[d] ? P - 1 - sv[y.perm[d]] : sv[y.perm[d]];
+                wo[4 * k] = w[0]; wo[4 * k + 1] = w[1]; wo[4 * k + 2] = w[2]; wo[4 * k + 3] = cd[k];
+            }
+            tp_put(cw, p3); free(sel); free(cd);
+        }
+        b->nwpt[i] = nw;
+        { static _Atomic unsigned wk, wsum; const unsigned k = atomic_fetch_add(&wk, 1) + 1, ts = atomic_fetch_add(&wsum, (unsigned)nw) + (unsigned)nw;
+          if (k % 64 == 1) fprintf(stderr, "sampler: GT winding points: window %u has %d (mean %.0f of <= %d over %u windows)\n", k, nw, (double)ts / k, c->wpt_n, k); }
     }
     if (c->emb_ch) {   /* train --distill: the feature targets through the same symmetry and warp (none on crushed / torn / re-bent windows) */
         const size_t ge = (size_t)(Pz / c->emb_div) * (P / c->emb_div) * (P / c->emb_div);

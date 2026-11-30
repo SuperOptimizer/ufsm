@@ -204,6 +204,7 @@ typedef struct {
                                 window voxels per cell through the window's symmetry and warp; a window keeps none (all 0) with probability cnd_drop (one draw
                                 per window, only when cnd_div > 0), on crushed / torn / re-bent windows and outside the sets. 0: off */
     float emb_pap;           /* train --distill-papyrus F: targets only on head cells >= F papyrus (sources "papyrus" / "iso"; sample_emb.h); 0 off */
+    int wpt_n;               /* train --distill-nce / --distill-far: batch.wpt, up to wpt_n GT winding points per window (sources "wpts": the mesh codes 1..254 on papyrus), no warps */
     int emb_ch, emb_div;     /* train --distill: batch.emb, the sources' "emb" feature targets (emb_ch channels, sources.h) on the grid of emb_div^3 window
                                 voxels per cell (the head's level), pulled at each cell centre through the window's symmetry and warp (trilinear,
                                 renormalised); none (0) on crushed / torn / re-bent windows, sources without "emb" and cells outside its groups */
@@ -268,6 +269,8 @@ typedef struct {
     int *nlvr; size_t *lvn;  /* B: the streams and bytes of each direct window */
     const void **lvz;        /* B: the latvol array (z3 *) of each direct window (its codec: z3_latvol) */
     int8_t *cnd;             /* cfg.cnd_div: B x COND_K x (Pz / cnd_div) x (P / cnd_div)^2 conditioning planes (sample_cond.h) */
+    int32_t *wpt;            /* cfg.wpt_n: B x wpt_n x 4 (z, y, x in the window, code 1..254), the first nwpt[i] rows of window i (the symmetry applied; none under a warp) */
+    int *nwpt;               /* cfg.wpt_n: B counts */
     int8_t *emb;             /* cfg.emb_ch: B x emb_ch x (Pz / emb_div) x (P / emb_div)^2 feature targets (int8 x 127 unit vectors, channel planes; a cell
                                 with all channels 0 has none) */
 } batch;

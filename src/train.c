@@ -178,7 +178,8 @@ typedef struct {
     uint8_t *ds_t[UNET_MAXLEV], *ds_m[UNET_MAXLEV]; float *ds_gl[UNET_MAXLEV], *ds_scr[UNET_MAXLEV], ds_out[UNET_MAXLEV][2 * 8 + 2]; double ds_loss; int ds_fresh;   /* --deep-sup (fresh: the last batch computed them) */
     int8_t *cndb[2], *cndt;   /* --cond-fields: the conditioning planes (double-buffered unless lean; unet_set_cond_input) */
     int8_t *embb[2], *embt; float *embg; double *embds, embh[2], emb_loss, emb_cells; int emb_fresh;
-    dn_far far; int *fari, *farc, *farx, *farcnt, *hfi, *hfc, *hfx, *hpi, *hpj; float *far_e, *far_nrm, *hfe, *hfge; double far_loss, far_acc[2 + 2 * FAR_NB]; uint64_t far_rs;   /* --distill-far: the pair head, its anchors (device / host), pairs, embeddings and gradient */
+    int32_t *wpth[2]; int wptn[2]; int *hni, *hnc, *hnx;   /* --distill-nce / -far: the batch's GT winding points per buffer (z, y, x, code), host staging of the picked anchors */
+    dn_far far; int *fari, *farc, *farx, *farcnt, *hfi, *hfc, *hfx, *hpi, *hpj; float *far_e, *far_nrm, *far_ge, *hfe, *hfge; double far_loss, far_acc[2 + 2 * FAR_NB]; uint64_t far_rs;   /* --distill-far: the pair head, its anchors (device / host), pairs, embeddings and gradient */
     int *ncei, *ncec, *ncex, *ncecnt; float *nce_e, *nce_ge, *nce_nrm, *nce_scr, *nce_out; double nce_loss, nce_anch; uint64_t nce_step;   /* --distill-nce: the anchors' cells / codes / voxels, unit embeddings, gradient, norms, SupCon scratch / out (loss, pos cos, neg cos, anchors) */
     uint8_t *sslht; unsigned long long *sslhc, sslhch[32]; double *sslhs, sslhsh[2 * SSLH_MAX], sslh_loss[SSLH_MAX], ssl_heads_loss; size_t sslh_n[SSLH_MAX]; int sslh_on;   /* --ssl-heads: the teacher's
                                          per-cell targets [slot][cell] (255 none), targeted cells per slot, the student's BCE sums per head; per head its loss and targeted entries */
@@ -404,6 +405,7 @@ static int g_hs_z;         /* its planes per slab */
 static int g_ds; static float g_ds_w = 0.5f, g_ds_frac = 1.f; static int g_ds_anneal = 1;   /* --deep-sup K: decoder levels 1..K, weight w^j x frac */
 static const int8_t *emb_host(batch *b);
 static int g_cnd, g_cnd_g[3]; static float g_cnd_drop = 0.5f; static size_t g_cnd_n;   /* mgpu: config.  --cond-fields 1 [--cond-drop 0.5]: unet_cfg.cond_ch = COND_K planes (sample_cond.h) of g_cnd_n bytes a batch */   /* (below: an echo's / replay's distill targets cleared) */
+static int g_wpt_cap;   /* sample_cfg.wpt_n: the GT winding points per window (--distill-nce / --distill-far) */
 static float g_centre; static int g_dmask_bv1, g_steps_total;   /* --centre-margin F: the losses only >= F P from every window face; --distill-block A,B: the blanked block grows A -> B (x4 log-linear) over the run */
 static float g_nce_w, g_nce_tau = 0.1f, g_nce_hw = 3.f, g_nce_hr = 21.f, g_nce_pr = 96.f; static int g_nce_n = 4096;
 static float g_far_w, g_far_dmin = 104.f, g_far_dmax = 312.f, g_far_lr = 1e-3f; static int g_far_n = 2048, g_far_pairs = 2048, g_far_h = 128;   /* --distill-far W: the far-pair winding-difference head on the distill head's cells (far_step) */   /* --distill-nce W: SupCon of the distill head's cells over the winding mod 4 labels (nce_loss) */
@@ -744,6 +746,12 @@ static void ssl2_upload(gpu_state *d, const batch *b, int i, int P, int async) {
     const long nm = ssl2_map(b->rad, d->radth[i], P, ssl_cell(), d->maph[i]); d->ssl2_cells = (double)nm / g_ssl_S;
     if (async) nn_h2d_copy_stream(d->mapb[i], d->maph[i], g_ssl_S * 3 * sizeof(float)); else nn_h2d(d->mapb[i], d->maph[i], g_ssl_S * 3 * sizeof(float));
     d->ssl2b[i] = 1;
+}
+static void wpt_take(gpu_state *d, int i, batch *b) {   /* the batch's GT winding points into this buffer's host copy (an echo / replay re-draws on the device: none) */
+    if (!d->wpth[i]) return;
+    const int n = !b->wpt || !b->nwpt || b->use > 0 ? 0 : b->nwpt[0];
+    if (n) memcpy(d->wpth[i], b->wpt, (size_t)n * 16);
+    d->wptn[i] = n;
 }
 static void select_buf(gpu_state *d, int i) {
     d->rad = d->radb[i]; if (g_gpu_in) { unet_set_input_rad(d->u, d->rad); unet_set_input_aux(d->u, g_aux_nc > 0 ? (const char *)d->rad + aux_off(g_auxB) : nullptr); }
@@ -1185,7 +1193,7 @@ static void upload(gpu_state *d, const batch *b, int B, int P) {
     if (g_cond) nn_h2d(d->wd, b->wind, (size_t)B * p3);
     if (g_unwrap2 && !g_single && (!g_lstream || g_lcheck)) lab_upload(2, b, d->w4, d->wc, b->w4, b->wcomp, d->rad, B, P, 0);
     if (!g_lstream || g_lcheck) for (int j = 0; j < g_naux; j++) lab_upload(3, b, d->aux[j], nullptr, AUXH(b, j), nullptr, d->rad, B, P, 0);
-    if (g_distill) nn_h2d(d->embt, emb_host(b), g_distill_n);
+    if (g_distill) { nn_h2d(d->embt, emb_host(b), g_distill_n); wpt_take(d, d->cur, b); }
     if (g_cnd) nn_h2d(d->cndt, cnd_host(b), g_cnd_n);
     if (g_pap_head) nn_h2d(d->pap, b->pap, (size_t)B * p3);
     if (b->ct8) nn_sync();   /* (--gpu-aug: nn_aug_ct / nn_label_warp copy from the pinned batch asynchronously; the caller may release it now) */
@@ -1254,7 +1262,7 @@ static void upload_async(gpu_state *d, const batch *b, int i, int B, int P) {
         if (g_cond) nn_h2d_copy_stream(d->wdb[i], b->wind, (size_t)B * p3);
         if (g_unwrap2 && !g_single && (!g_lstream || g_lcheck)) lab_upload(2, b, d->w4b[i], d->wcb[i], b->w4, b->wcomp, d->radb[i], B, P, 1);
         if (!g_lstream || g_lcheck) for (int j = 0; j < g_naux; j++) lab_upload(3, b, d->auxb[j][i], nullptr, AUXH(b, j), nullptr, d->radb[i], B, P, 1);
-        if (g_distill) nn_h2d_copy_stream(d->embb[i], emb_host(b), g_distill_n);
+        if (g_distill) { nn_h2d_copy_stream(d->embb[i], emb_host(b), g_distill_n); wpt_take(d, i, b); }
         if (g_cnd) nn_h2d_copy_stream(d->cndb[i], cnd_host(b), g_cnd_n);
         if (g_pap_head) nn_h2d_copy_stream(d->papb[i], b->pap, (size_t)B * p3);
     }
@@ -1302,7 +1310,7 @@ static void upload_tail(gpu_state *d, int B, int P) {
         nn_h2d_copy_stream(d->mb[i], b->m, (size_t)B * p3);
     }
     nn_h2d_copy_stream(d->wb[i], trow_w(b, B, d->hwh[i]), (size_t)B * g_tc);
-    if (g_distill) nn_h2d_copy_stream(d->embb[i], emb_host(b), g_distill_n);
+    if (g_distill) { nn_h2d_copy_stream(d->embb[i], emb_host(b), g_distill_n); wpt_take(d, i, b); }
     if (g_cnd) nn_h2d_copy_stream(d->cndb[i], cnd_host(b), g_cnd_n);
     nn_event_record(d->ev_up[i], 1);
     /* lab_early (perf2 2026-11-13): the label warp after the input, into hs_lg + lsc instead of the input buffer, so the next forward starts
@@ -2623,37 +2631,50 @@ static int ssl_proto_load(gpu_state *d, const char *ckpt) {   /* 1 loaded, 0 no 
     nn_h2d(d->pW, h, kd * 4); nn_h2d(d->pWt, h + kd, kd * 4); nn_h2d(d->pWm, h + 2 * kd, kd * 4); nn_h2d(d->pWv, h + 3 * kd, kd * 4); nn_h2d(d->pcen, h + 4 * kd, (size_t)K * 4);
     d->pstep = st; free(h); return 1;
 }
-/* --distill-nce W (2026-11-30): a sheet-identity SupCon on the distill head's cells (the same 64 channels the teacher's cosine loss trains): anchors = head cells
-   whose centre voxel has a winding label (unwrap2 w4 + component, phase mask), at most --nce-n of them; positives the same turn within one component, negatives
-   the other turns, the adjacent turn (|dk| 1) closer than --nce-hr voxels weighted --nce-hw (the sheets < 50 um apart: the 0-50 um triplet bin), pairs
-   farther than --nce-pr voxels or of another component left out (dn_supcon_w). The head's fp32 gradient (embg) takes the term before the backward (B == 1). */
+/* the GT winding points of the current buffer (window voxels z, y, x and the mesh code 1..254 = 1 + round(18 q) mod 252) as head-cell anchors: the cell index, the
+   code and the voxel, those at least margin voxels from every face, at most cap; returns the count */
+static int wpt_build(gpu_state *d, int P, int cs, int margin, int cap, int *idx, int *code, int *xyz) {
+    const int32_t *w = d->wpth[d->cur]; const int n = d->wptn[d->cur], G = P / cs; int m = 0;
+    if (!w) return 0;
+    for (int k = 0; k < n && m < cap; k++) {
+        const int z = w[4 * k], y = w[4 * k + 1], x = w[4 * k + 2];
+        if (margin > 0 && (z < margin || z >= P - margin || y < margin || y >= P - margin || x < margin || x >= P - margin)) continue;
+        idx[m] = ((z / cs) * G + y / cs) * G + x / cs; code[m] = w[4 * k + 3]; xyz[3 * m] = z; xyz[3 * m + 1] = y; xyz[3 * m + 2] = x; m++;
+    }
+    return m;
+}
+/* --distill-nce W (2026-11-30): a sheet-identity SupCon (dn_supcon_r, the dino-train rule: codes 1 + round(18 q) mod 252, positives the same turn, the adjacent
+   turn within --nce-hr voxels weighted --nce-hw, pairs farther than --nce-pr left out) on the distill head's cells at the GT winding points (the sources' "wpts":
+   mesh codes on papyrus, absolute winding mod 14), only points >= --centre-margin from the faces. The head's fp32 gradient (embg) takes the term (B == 1). */
 static void nce_loss(gpu_state *d, int P) {
     shape5 se; const float *ye = unet_emb_logits(d->u, &se);
     const int cs = P / se.w, C = se.c; const size_t nc = (size_t)se.d * se.h * se.w;
-    const int n = dn_nce_pick(d->w4, d->wc, d->sidem, g_Pz, P, cs, (int)(g_centre * (float)P), g_nce_n, ((uint64_t)d->dev << 48) ^ (d->nce_step++ * 0x9E3779B97F4A7C15ull), d->ncei, d->ncec, d->ncex, d->ncecnt);
-    if (n < 2) { dn_supcon_w(d->nce_e, d->ncec, d->ncex, 0, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, 1, 63, 252, d->nce_ge, d->nce_out, d->nce_scr); return; }
+    const int n = wpt_build(d, P, cs, (int)(g_centre * (float)P), g_nce_n, d->hni, d->hnc, d->hnx);
+    if (n < 2) { dn_supcon_r(d->nce_e, d->ncec, d->ncex, 0, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, d->nce_ge, d->nce_out, d->nce_scr); return; }
+    nn_h2d(d->ncei, d->hni, (size_t)n * 4); nn_h2d(d->ncec, d->hnc, (size_t)n * 4); nn_h2d(d->ncex, d->hnx, (size_t)n * 12);
     dn_gather(ye, 0, nc, C, d->ncei, n, d->nce_e, d->nce_nrm);
-    dn_supcon_w(d->nce_e, d->ncec, d->ncex, n, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, 1, 63, 252, d->nce_ge, d->nce_out, d->nce_scr);
+    dn_supcon_r(d->nce_e, d->ncec, d->ncex, n, nullptr, nullptr, nullptr, 0, C, g_nce_tau, g_nce_hw, g_nce_hr, g_nce_pr, nullptr, nullptr, 0.f, d->nce_ge, d->nce_out, d->nce_scr);
     dn_scatter_grad(d->nce_e, d->nce_ge, d->nce_nrm, d->ncei, n, C, nc, g_nce_w, d->embg);
 }
-/* --distill-far W (2026-11-30): pairs of the anchors 1-3 mm apart (--far-dmin / --far-dmax voxels: 104 / 312 at 9.6 um) in one winding component; a host MLP on the two
-   cells' unit embeddings (no positions) predicts their winding difference mod 4 turns on the circle (dn_far.c): solvable only from far context. Anchors from the whole
-   window (not only the --centre-margin centre: the pair's point is that its partner is far). The MLP trains on the host (Adam --far-lr), its embedding gradient joins embg. */
+/* --distill-far W (2026-11-30): pairs of the GT winding points 1-3 mm apart (--far-dmin / --far-dmax voxels: 104 / 312 at 9.6 um); a host MLP on the two cells' unit
+   embeddings (no positions) predicts their winding difference mod 14 turns on the circle (dn_far.c): solvable only from far context. Points from the whole window
+   (not the --centre-margin centre: a partner 1-3 mm away is outside it). The MLP trains on the host (Adam --far-lr), its embedding gradient joins embg. */
 static void far_step(gpu_state *d, int P) {
     shape5 se; const float *ye = unet_emb_logits(d->u, &se);
     const int cs = P / se.w, C = se.c; const size_t nc = (size_t)se.d * se.h * se.w;
     memset(d->far_acc, 0, sizeof d->far_acc); d->far_loss = 0;
-    const int n = dn_nce_pick(d->w4, d->wc, d->sidem, g_Pz, P, cs, 0, g_far_n, ((uint64_t)d->dev << 48) ^ 0xFA5ull ^ (d->far_rs++ * 0x9E3779B97F4A7C15ull), d->fari, d->farc, d->farx, d->farcnt);
+    const int n = wpt_build(d, P, cs, 0, g_far_n, d->hfi, d->hfc, d->hfx);
     if (n < 2) return;
+    nn_h2d(d->fari, d->hfi, (size_t)n * 4);
     dn_gather(ye, 0, nc, C, d->fari, n, d->far_e, d->far_nrm);
-    nn_sync(); nn_d2h(d->hfe, d->far_e, (size_t)n * C * 4); nn_d2h(d->hfc, d->farc, (size_t)n * 4); nn_d2h(d->hfx, d->farx, (size_t)n * 12);
+    nn_sync(); nn_d2h(d->hfe, d->far_e, (size_t)n * C * 4);
     const int m = far_pairs(d->hfc, d->hfx, n, g_far_dmin, g_far_dmax, g_far_pairs, &d->far_rs, d->hpi, d->hpj);
     if (m < 8) return;
     memset(d->hfge, 0, (size_t)n * C * 4);
     d->far_loss = far_loss_grad(&d->far, d->hfe, d->hfc, d->hfx, g_far_dmin, g_far_dmax, d->hpi, d->hpj, m, g_far_w, d->hfge, d->far_acc);
     far_adam(&d->far, g_far_lr);
-    nn_h2d(d->nce_ge, d->hfge, (size_t)n * C * 4);   /* (the NCE's gradient buffer: its scatter ran before; reused as scratch here) */
-    dn_scatter_grad(d->far_e, d->nce_ge, d->far_nrm, d->fari, n, C, nc, 1.f, d->embg);
+    nn_h2d(d->far_ge, d->hfge, (size_t)n * C * 4);
+    dn_scatter_grad(d->far_e, d->far_ge, d->far_nrm, d->fari, n, C, nc, 1.f, d->embg);
 }
 static int dmask_block(int P) {   /* --distill-block A[,B]: the blanked block edge of this step (multiple of 8, >= 8, <= P): A, or growing to B log-linearly over the run */
     double b = g_dmask_bv;
@@ -4266,6 +4287,12 @@ int cmd_train(int argc, char **argv) {
         if (g_nce_n < 16 || g_nce_n > 65536 || !(g_nce_tau > 0.f)) { fprintf(stderr, "--nce-n 16..65536, --nce-tau > 0\n"); return 2; }
         fprintf(stderr, "distill-nce: SupCon weight %g on the head's cells (<= %d anchors, tau %g, adjacent turns within %g voxels x%g, pairs within %g voxels)\n", g_nce_w, g_nce_n, g_nce_tau, g_nce_hr, g_nce_hw, g_nce_pr);
     }
+    g_wpt_cap = (g_far_w > 0.f || g_nce_w > 0.f) ? (g_far_w > 0.f && g_far_n > g_nce_n ? g_far_n : g_nce_n) : 0;
+    if (g_wpt_cap) {   /* --distill-nce / --distill-far: which sources carry the GT winding points ("wpts": mesh codes of the phase onfly) */
+        int nw = 0; for (int i = 0; i < S->n; i++) nw += S->src[i].wcodes != nullptr;
+        if (!nw) { fprintf(stderr, "--distill-nce / --distill-far: no source has \"wpts\" (a phase \"onfly\" source with {\"wpts\": {\"set\": K}}: the mesh codes of its set K)\n"); return 2; }
+        fprintf(stderr, "distill: %d of %d sources carry GT winding points (<= %d per window, symmetry only: windows with a warp / crush / tear have none)\n", nw, S->n, g_wpt_cap);
+    }
     if (g_distill) {   /* --distill: which sources have feature targets, and whether their groups open with the head's channel count */
         int ns = 0, bad = 0;
         for (int i = 0; i < S->n; i++) {
@@ -4377,7 +4404,7 @@ int cmd_train(int argc, char **argv) {
       if (g_naux && g_aux_role[0] >= AUX_FIBH) sc.ink_ch = slot[g_aux_role[0]]; }   /* (plane 0 = the fibre H plane: fibre head alone) */   /* the registry's extra planes (batch.aux) */
     sc.rv_iso = g_rv ? opt_atoi("--rv-iso", opt(argc, argv, "--rv-iso", "60")) : 0;
     sc.wind4 = g_unwrap2; sc.wind4_step = opt_atoi("--wind4-step", opt(argc, argv, "--wind4-step", "80")); sc.wind4_min = opt_atoi("--wind4-min", opt(argc, argv, "--wind4-min", "512"));   /* unwrap2: band_wind4's join limit (phase codes) and smallest component */
-    sc.emb_ch = g_distill; sc.emb_div = g_distill_div; sc.emb_pap = g_distill_pap;   /* --distill: the feature targets per head cell */
+    sc.wpt_n = g_wpt_cap; sc.emb_ch = g_distill; sc.emb_div = g_distill_div; sc.emb_pap = g_distill_pap;   /* --distill: the feature targets per head cell */
     sc.cnd_div = g_cnd ? 8 : 0; sc.cnd_drop = g_cnd_drop;   /* --cond-fields */
     { const int t = opt_atoi("--wind4-tile", opt(argc, argv, "--wind4-tile", "64")); sc.wind4_tile = t > 0 ? t : -1; }   /* unwrap2: one gauge per tile of T voxels (>= P / 6), 0 = per window */
     {   /* --holdout-mode mask (default): a training window over a held-out box keeps its surroundings, every label unknown in the box +
@@ -5463,13 +5490,14 @@ int cmd_train(int argc, char **argv) {
         if (g_distill) {   /* --distill: int8 targets (double-buffered unless lean), the head's fp32 gradient, the loss sums */
             d->embb[0] = nn_malloc(g_distill_n); d->embb[1] = lean ? d->embb[0] : nn_malloc(g_distill_n); d->embt = d->embb[d->cur];
             d->embg = nn_malloc(g_distill_n * 4); d->embds = nn_malloc(2 * sizeof(double));
+            if (g_wpt_cap) for (int q = 0; q < 2; q++) { d->wpth[q] = malloc((size_t)g_wpt_cap * 16); if (!d->wpth[q]) abort(); }
             if (g_far_w > 0.f) { const size_t N = (size_t)g_far_n, C = (size_t)g_distill;
-                d->fari = nn_malloc(N * 4); d->farc = nn_malloc(N * 4); d->farx = nn_malloc(N * 12); d->farcnt = nn_malloc(4); d->far_e = nn_malloc(N * C * 4); d->far_nrm = nn_malloc(N * 4);
+                d->fari = nn_malloc(N * 4); d->far_e = nn_malloc(N * C * 4); d->far_nrm = nn_malloc(N * 4); d->far_ge = nn_malloc(N * C * 4); d->hfi = malloc(N * 4);
                 d->hfe = malloc(N * C * 4); d->hfge = malloc(N * C * 4); d->hfc = malloc(N * 4); d->hfx = malloc(N * 12); d->hpi = malloc((size_t)g_far_pairs * 4); d->hpj = malloc((size_t)g_far_pairs * 4);
                 if (!d->hfe || !d->hfge || !d->hfc || !d->hfx || !d->hpi || !d->hpj || far_init(&d->far, g_distill, g_far_h, 17 + (uint64_t)d->dev)) { fprintf(stderr, "--distill-far: host buffers\n"); abort(); }
-                if (!g_nce_w) { d->nce_ge = nn_malloc(N * C * 4); } d->far_rs = 0x5EEDull + (uint64_t)d->dev; }
+                d->far_rs = 0x5EEDull + (uint64_t)d->dev; }
             if (g_nce_w > 0.f) { const size_t N = (size_t)g_nce_n, C = (size_t)g_distill;
-                d->ncei = nn_malloc(N * 4); d->ncec = nn_malloc(N * 4); d->ncex = nn_malloc(N * 12); d->ncecnt = nn_malloc(4); d->nce_e = nn_malloc(N * C * 4); d->nce_ge = nn_malloc(N * C * 4);
+                d->ncei = nn_malloc(N * 4); d->ncec = nn_malloc(N * 4); d->ncex = nn_malloc(N * 12); d->hni = malloc(N * 4); d->hnc = malloc(N * 4); d->hnx = malloc(N * 12); d->nce_e = nn_malloc(N * C * 4); d->nce_ge = nn_malloc(N * C * 4);
                 d->nce_nrm = nn_malloc(N * 4); d->nce_scr = nn_malloc((2 * N + 16) * 4); d->nce_out = nn_malloc(16); }
         }
         for (int j = 1; j <= g_ds; j++) {   /* deep supervision: pooled targets / mask, fp32 logit gradient and loss scratch per level */

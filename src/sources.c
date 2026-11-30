@@ -739,6 +739,15 @@ static sources *sources_load_(const char *path) {
                     if (!(s->phase = onfly_phase_open(s, of, 0, (int)json_num(json_get(pt, "level"), 1), &rmx))) { json_free(j); sources_free(S); return nullptr; }
                     s->phase_onfly = rmx;
                 }
+                const json *wp = json_get(e, "wpts");   /* the GT winding points: the codes of set K (or of the plain onfly spec) at the phase's level */
+                    if (wp) {
+                        const json *sj2 = of ? json_get(of, "sets") : nullptr; const int kk = (int)json_num(json_get(wp, "set"), 0); char wkey[1024];
+                        const json *e2 = sj2 && sj2->type == J_ARR ? json_at(sj2, (size_t)kk) : of;
+                        const char *wr2 = json_str(json_get(wp, "root"), nullptr);   /* {"root", "key"}: a stored u8 codes array on the window level's grid (tests) */
+                        if (wr2) { store *ws2 = store_open(wr2); s->wcodes = ws2 ? z3_open(ws2, json_str(json_get(wp, "key"), "0"), nullptr) : nullptr; }
+                        else s->wcodes = e2 && of ? onfly_codes_open(s, e2, of, 0, (int)json_num(json_get(pt, "level"), 1), wkey, sizeof wkey) : nullptr;
+                        if (!s->wcodes) { fprintf(stderr, "sources: %s: \"wpts\": cannot open the codes of onfly set %d\n", s->name, kk); json_free(j); sources_free(S); return nullptr; }
+                    }
                 s->phase_level = (int)json_num(json_get(pt, "level"), 1); s->phase_direct = json_get(pt, "level") != nullptr;
                 if (of && s->phase_onfly > 0 && s->phase_level + 1 < MAXLEV) {   /* the next coarser level (the scale rungs): the same rule on the codes
                     pooled once more at half rmax (byte-identical to phase-raster --gs 4 of a 2x coarser raster), not the phase pooled */
@@ -960,7 +969,7 @@ void sources_free(sources *S) {
         for (int l = 0; l < MAXLEV; l++) z3_close(s->ct[l]);
         for (int l = 0; l < MAXLEV; l++) z3_close(s->lv[l]);
         for (int l = MAXLEV - 1; l >= 0; l--) { z3_close(s->phase_pl[l]); z3_close(s->phase_ign_pl[l]); }   /* (the pooled views borrow phase / ignore: closed first) */
-        if (s->band != s->phase) z3_close(s->band); z3_close(s->phase); z3_close(s->wind); z3_close(s->aux); z3_close(s->phase_ign); z3_close(s->phase_wt); free(s->box); free(s->hold); free(s->hold_rej); free(s->hold_nos); free(s->focus); free(s->mask); free(s->hard); srpair_free(s->srp);
+        if (s->band != s->phase) z3_close(s->band); z3_close(s->phase); z3_close(s->wind); z3_close(s->wcodes); z3_close(s->aux); z3_close(s->phase_ign); z3_close(s->phase_wt); free(s->box); free(s->hold); free(s->hold_rej); free(s->hold_nos); free(s->focus); free(s->mask); free(s->hard); srpair_free(s->srp);
         for (int c = 0; c < NTG; c++) {
             for (int l = 0; l < MAXLEV; l++) z3_close(s->tgt[c][l]);
             for (int l = 0; l < MAXLEV; l++) z3_close(s->tgt_val[c][l]);
